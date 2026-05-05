@@ -1,0 +1,32 @@
+From 5e9e24fb98aa0f0e9da96e242001ef0ed3468ce1 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Sat, 26 Feb 2022 04:15:11 +0300
+Subject: [PATCH 073/127] Add custom toaster encoders to jsonbz
+
+---
+ src/backend/utils/adt/jsonb_util.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 0f212a72ff..b21b4715c4 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -2624,6 +2624,7 @@ jsonbzInitContainer(JsonContainerData *jc, CompressedJsonb *cjb, int len)
+ 
+ 	jc->ops = &jsonbzContainerOps;
+ 	jc->len = len;
++	jc->toasterid = InvalidOid;
+ 	jsonbInitContainerFromHeader(jc, jbc);
+ }
+ 
+@@ -3007,6 +3008,7 @@ jsonbzContainerOps =
+ 	JsonbToCStringRaw,
+ 	JsonCopyFlat,	// FIXME
+ 	jsonbzFree,
++	NULL
+ };
+ 
+ Json *
+-- 
+2.43.0
+

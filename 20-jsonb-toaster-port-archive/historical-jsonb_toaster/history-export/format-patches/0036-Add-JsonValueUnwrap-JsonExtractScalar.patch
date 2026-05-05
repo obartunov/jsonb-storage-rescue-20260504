@@ -1,0 +1,136 @@
+From f168b8b28647aa6f83058d1ef24c880f82c116db Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Sat, 17 Sep 2016 00:17:43 +0400
+Subject: [PATCH 036/127] Add JsonValueUnwrap(), JsonExtractScalar()
+
+---
+ src/backend/utils/adt/json_generic.c | 46 ++++++++++++++++++++++++++++
+ src/backend/utils/adt/jsonb.c        |  8 ++---
+ src/backend/utils/adt/jsonb_util.c   | 10 ++++++
+ src/include/utils/json_generic.h     |  2 ++
+ 4 files changed, 60 insertions(+), 6 deletions(-)
+
+diff --git a/src/backend/utils/adt/json_generic.c b/src/backend/utils/adt/json_generic.c
+index fda90c1ae2..a26c659324 100644
+--- a/src/backend/utils/adt/json_generic.c
++++ b/src/backend/utils/adt/json_generic.c
+@@ -103,6 +103,52 @@ JsonValueCopy(JsonValue *res, const JsonValue *val)
+ 	return res;
+ }
+ 
++JsonValue *
++JsonExtractScalar(JsonContainer *jc, JsonValue *scalar)
++{
++	JsonIterator   *it;
++	JsonValue		val;
++
++	Assert(JsonContainerIsScalar(jc));
++
++	it = JsonIteratorInit(jc);
++
++	if (JsonIteratorNext(&it, &val, false) != WJB_BEGIN_ARRAY ||
++		JsonIteratorNext(&it, scalar, false) != WJB_ELEM ||
++		JsonIteratorNext(&it, &val, false) != WJB_END_ARRAY)
++		elog(ERROR, "unexpected structure of scalar json container");
++
++	return scalar;
++}
++
++const JsonValue *
++JsonValueUnwrap(const JsonValue *val, JsonValue *valbuf)
++{
++	if (val->type == jbvBinary)
++	{
++		JsonContainer *jc = val->val.binary.data;
++
++		if (jc->ops == &jsonvContainerOps)
++		{
++			val = (JsonbValue *) jc->data;
++			Assert(val->type != jbvBinary);
++		}
++		else if (JsonContainerIsScalar(jc))
++		{
++			val = JsonExtractScalar(jc, valbuf);
++			Assert(IsAJsonbScalar(val));
++		}
++	}
++
++	if (val->type == jbvArray && val->val.array.rawScalar)
++	{
++		val = &val->val.array.elems[0];
++		Assert(IsAJsonbScalar(val));
++	}
++
++	return val;
++}
++
+ static inline JsonValue *
+ jsonFindKeyInObjectInternal(JsonContainer *obj, const char *key, int len,
+ 							bool last)
+diff --git a/src/backend/utils/adt/jsonb.c b/src/backend/utils/adt/jsonb.c
+index 9908b8175c..ebeb88248e 100644
+--- a/src/backend/utils/adt/jsonb.c
++++ b/src/backend/utils/adt/jsonb.c
+@@ -846,15 +846,10 @@ datum_to_jsonb(Datum val, bool is_null, JsonbInState *result,
+ 			case JSONBTYPE_JSONB:
+ 				{
+ 					Jsonb	   *jsonb = DatumGetJsonbP(val);
+-					JsonbIterator *it;
+-
+-					it = JsonbIteratorInit(&jsonb->root);
+ 
+ 					if (JB_ROOT_IS_SCALAR(jsonb))
+ 					{
+-						(void) JsonbIteratorNext(&it, &jb, true);
+-						Assert(jb.type == jbvArray);
+-						(void) JsonbIteratorNext(&it, &jb, true);
++						JsonExtractScalar(&jsonb->root, &jb);
+ 						break;
+ 					}
+ 
+@@ -866,6 +861,7 @@ datum_to_jsonb(Datum val, bool is_null, JsonbInState *result,
+ 					else
+ 					{
+ 						JsonbIteratorToken type;
++						JsonbIterator *it = JsonbIteratorInit(&jsonb->root);
+ 
+ 						while ((type = JsonbIteratorNext(&it, &jb, false))
+ 							   != WJB_DONE)
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index bd10af9330..c3f0866785 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -747,6 +747,16 @@ pushJsonbValueExt(JsonbParseState **pstate, JsonbIteratorToken seq,
+ 		jbval->type != jbvBinary || !unpackBinary)
+ 	{
+ 		/* drop through */
++		if (jbval && (seq == WJB_ELEM || seq == WJB_VALUE))
++			jbval = JsonValueUnwrap(jbval, &v);
++
++		return pushJsonbValueScalar(pstate, seq, jbval);
++	}
++
++	if (*pstate && JsonContainerIsScalar(jbval->val.binary.data))
++	{
++		jbval = JsonExtractScalar(jbval->val.binary.data, &v);
++		Assert(IsAJsonbScalar(jbval));
+ 		return pushJsonbValueScalar(pstate, seq, jbval);
+ 	}
+ 
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index 3386d4ed65..7edc67a7b5 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -271,7 +271,9 @@ extern JsonValue *JsonToJsonValue(Json *json, JsonValue *jv);
+ extern JsonValue *JsonValueUnpackBinary(const JsonValue *jbv);
+ extern JsonContainer *JsonValueToContainer(const JsonValue *val);
+ extern JsonValue *JsonValueCopy(JsonValue *res, const JsonValue *val);
++extern const JsonValue *JsonValueUnwrap(const JsonValue *val, JsonValue *buf);
+ extern JsonContainer *JsonCopyFlat(JsonContainer *flatContainer);
++extern JsonValue *JsonExtractScalar(JsonContainer *jc, JsonValue *scalar);
+ 
+ extern Jsonb *JsonbMakeEmptyArray(void);
+ extern Jsonb *JsonbMakeEmptyObject(void);
+-- 
+2.43.0
+

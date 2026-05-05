@@ -1,0 +1,42 @@
+From 9429f3fd48cd22e4a5e68bbcf4104b64934b19bd Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Mon, 28 Feb 2022 19:09:02 +0300
+Subject: [PATCH 063/127] Return back JsonInit()
+
+This reverts commit 7fbff1afd2632039d28122cd852001957884134e.
+---
+ src/backend/utils/adt/json_generic.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/src/backend/utils/adt/json_generic.c b/src/backend/utils/adt/json_generic.c
+index e896f1d80a..100b7bb12d 100644
+--- a/src/backend/utils/adt/json_generic.c
++++ b/src/backend/utils/adt/json_generic.c
+@@ -69,6 +69,24 @@ JsonToJsonValue(Json *json, JsonValue *jv)
+ 	return JsonValueInitBinary(jv, &json->root);
+ }
+ 
++static void
++JsonInit(Json *json)
++{
++	const void *data = DatumGetPointer(json->obj.value);
++	struct varlena *detoasted_data;
++
++	Assert(JsonContainerDataPtr(&json->root) || data);
++
++	if (JsonContainerDataPtr(&json->root) || !data) /* FIXME */
++		return;
++
++	detoasted_data = PG_DETOAST_DATUM(json->obj.value);
++	json->obj.value = PointerGetDatum(detoasted_data);
++	json->obj.freeValue |= data != detoasted_data;
++
++	json->root.ops->init(&json->root, json->obj.value);
++}
++
+ static Json *
+ JsonExpand(Json *tmp, Datum value, bool freeValue, JsonContainerOps *ops)
+ {
+-- 
+2.43.0
+

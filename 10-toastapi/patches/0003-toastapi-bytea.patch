@@ -1,0 +1,2022 @@
+From 13752f3569a4bd3fe98e8beac36798d1346932a3 Mon Sep 17 00:00:00 2001
+From: Nikita Malakhov <n.malakhov@postgrespro.ru>
+Date: Fri, 24 Apr 2026 23:48:30 +0300
+Subject: [PATCH] Pluggable TOAST API - core patch [3/3] - bytea appendable
+ toaster
+
+---
+ contrib/bytea_toaster/Makefile                |  28 +
+ contrib/bytea_toaster/README.bytea_toaster    |  21 +
+ contrib/bytea_toaster/bytea_toaster--1.0.sql  |  22 +
+ contrib/bytea_toaster/bytea_toaster.c         | 410 +++++++++
+ contrib/bytea_toaster/bytea_toaster.control   |   6 +
+ .../bytea_toaster/expected/bytea_toaster.out  | 321 +++++++
+ .../expected/bytea_toaster_syntax.out         |  26 +
+ contrib/bytea_toaster/meson.build             |  26 +
+ contrib/bytea_toaster/sql/bytea_toaster.sql   | 123 +++
+ .../sql/bytea_toaster_syntax.sql              |  20 +
+ contrib/bytea_toaster/toast_extended.c        | 858 ++++++++++++++++++
+ contrib/bytea_toaster/toast_extended.h        |  51 ++
+ 12 files changed, 1912 insertions(+)
+ create mode 100644 contrib/bytea_toaster/Makefile
+ create mode 100644 contrib/bytea_toaster/README.bytea_toaster
+ create mode 100644 contrib/bytea_toaster/bytea_toaster--1.0.sql
+ create mode 100644 contrib/bytea_toaster/bytea_toaster.c
+ create mode 100644 contrib/bytea_toaster/bytea_toaster.control
+ create mode 100644 contrib/bytea_toaster/expected/bytea_toaster.out
+ create mode 100644 contrib/bytea_toaster/expected/bytea_toaster_syntax.out
+ create mode 100644 contrib/bytea_toaster/meson.build
+ create mode 100644 contrib/bytea_toaster/sql/bytea_toaster.sql
+ create mode 100644 contrib/bytea_toaster/sql/bytea_toaster_syntax.sql
+ create mode 100644 contrib/bytea_toaster/toast_extended.c
+ create mode 100644 contrib/bytea_toaster/toast_extended.h
+
+diff --git a/contrib/bytea_toaster/Makefile b/contrib/bytea_toaster/Makefile
+new file mode 100644
+index 00000000000..2c28076192f
+--- /dev/null
++++ b/contrib/bytea_toaster/Makefile
+@@ -0,0 +1,28 @@
++# contrib/bytea_toaster/Makefile
++
++MODULE_big = bytea_toaster
++OBJS = \
++	$(WIN32RES) \
++	bytea_toaster.o \
++	toast_extended.o
++
++EXTENSION = bytea_toaster
++DATA = bytea_toaster--1.0.sql
++PGFILEDESC = "bytea_toaster - appendable bytea toaster"
++
++REGRESS_OPTS = --temp-config $(top_srcdir)/contrib/toastapi/toastapi.conf
++REGRESS = bytea_toaster
++EXTRA_INSTALL = contrib/toastapi
++
++ifdef USE_PGXS
++PG_CPPFLAGS = -I$(top_srcdir)/contrib/toastapi
++PG_CONFIG = pg_config
++PGXS := $(shell $(PG_CONFIG) --pgxs)
++include $(PGXS)
++else
++PG_CPPFLAGS = -I$(top_srcdir)/contrib/toastapi
++subdir = contrib/bytea_toaster
++top_builddir = ../..
++include $(top_builddir)/src/Makefile.global
++include $(top_srcdir)/contrib/contrib-global.mk
++endif
+diff --git a/contrib/bytea_toaster/README.bytea_toaster b/contrib/bytea_toaster/README.bytea_toaster
+new file mode 100644
+index 00000000000..e91a44887d0
+--- /dev/null
++++ b/contrib/bytea_toaster/README.bytea_toaster
+@@ -0,0 +1,21 @@
++Appendable BYTEA Toaster
++
++I. The Pluggable TOAST
++
++On Pluggable TOAST please check contrib/toastapi/README.toastapi
++
++The Appendable BYTEA Toaster is a part of a Pluggable TOAST extension
++pack for PostgreSQL. Appendable BYTEA Toaster is a Toaster for BYTEA
++data type with implemented APPEND opration ('||'). Modified Toaster
++stores tail of the TOASTed BYTEA value inline inside Toast Pointer,
++and uses it in APPEND. The UPDATE and APPEND operations instead of
++default TOAST mechanics actually update stored value, without
++invalidating existing and creating a new one.
++
++Note:
++BYTEA Toaster modifies PostgreSQL core to alter byteacat function
++to introduce new implemetation of APPEND for BYTEA.
++
++II. Installation
++
++BYTEA Toaster requires TOAST API (toastapi extension) to be installed.
+\ No newline at end of file
+diff --git a/contrib/bytea_toaster/bytea_toaster--1.0.sql b/contrib/bytea_toaster/bytea_toaster--1.0.sql
+new file mode 100644
+index 00000000000..bdd55874560
+--- /dev/null
++++ b/contrib/bytea_toaster/bytea_toaster--1.0.sql
+@@ -0,0 +1,22 @@
++/* contrib/bytea_toaster/bytea_toaster--1.0.sql */
++
++-- complain if script is sourced in psql, rather than via CREATE EXTENSION
++\echo Use "CREATE EXTENSION bytea_toaster" to load this file. \quit
++
++CREATE FUNCTION bytea_toaster_handler(internal)
++RETURNS internal
++AS 'MODULE_PATHNAME'
++LANGUAGE C;
++
++DO
++$$
++BEGIN
++ IF to_regclass('pg_catalog.pg_toaster') IS NOT NULL
++ THEN
++   EXECUTE 'CREATE TOASTER bytea_toaster  HANDLER bytea_toaster_handler';
++   EXECUTE 'COMMENT ON TOASTER bytea_toaster IS ''bytea_toaster is a appendable bytea toaster''';
++ ELSE
++   PERFORM pgpro_toast.add_toaster('bytea_toaster', 'bytea_toaster_handler');
++ END IF;
++END
++$$;
+diff --git a/contrib/bytea_toaster/bytea_toaster.c b/contrib/bytea_toaster/bytea_toaster.c
+new file mode 100644
+index 00000000000..6505d79fa23
+--- /dev/null
++++ b/contrib/bytea_toaster/bytea_toaster.c
+@@ -0,0 +1,410 @@
++/*-------------------------------------------------------------------------
++ *
++ * bytea_toaster.c
++ *		Appendable bytea toaster.
++ *
++ * Portions Copyright (c) 2016-2021, PostgreSQL Global Development Group
++ * Portions Copyright (c) 1990-1993, Regents of the University of California
++ * Copyright (c) 2016-2023, Postgres Professional
++ *
++ * IDENTIFICATION
++ *	  contrib/bytea_toaster/bytea_toaster.c
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#include "postgres.h"
++
++#include "access/detoast.h"
++#include "access/genam.h"
++#include "access/heapam.h"
++#include "access/table.h"
++#include "access/toast_internals.h"
++#include "access/toast_compression.h"
++#include "executor/tuptable.h"
++#include "toast_extended.h"
++#include "catalog/pg_type.h"
++#include "fmgr.h"
++#include "storage/bufmgr.h"
++#include "utils/builtins.h"
++#include "utils/bytea.h"
++#include "utils/memutils.h"
++
++#include "toastapi.h"
++#include "varatt_custom.h"
++
++PG_MODULE_MAGIC;
++
++#define BYTEA_INVALID_VERSION	0
++#define BYTEA_FIRST_VERSION		1
++
++typedef struct AppendableToastData
++{
++	varatt_external ptr;
++	AppendableToastVersion version;
++	int32		inline_tail_size;
++	char	   *inline_tail_data; /* [FLEXIBLE_ARRAY_MEMBER]; */
++} AppendableToastData;
++
++#define VARATT_CUSTOM_APPENDABLE_HDRSZ \
++	offsetof(AppendableToastData, inline_tail_size) + sizeof(int32)
++
++#define VARATT_CUSTOM_APPENDABLE_SIZE(inline_size) \
++	VARATT_CUSTOM_SIZE(VARATT_CUSTOM_APPENDABLE_HDRSZ + (inline_size))
++
++#define VARATT_CUSTOM_GET_APPENDABLE_DATA(attr, data) \
++do { \
++	varattrib_1b_e *attrc = (varattrib_1b_e *)(attr); \
++	Assert(VARATT_IS_CUSTOM(attrc)); \
++	Assert(VARSIZE_CUSTOM(attrc) >= VARATT_CUSTOM_APPENDABLE_SIZE(0)); \
++	memcpy(&(data), VARATT_CUSTOM_GET_DATA(attrc), VARATT_CUSTOM_APPENDABLE_HDRSZ); \
++	(data).inline_tail_data = VARATT_CUSTOM_GET_DATA(attrc) + VARATT_CUSTOM_APPENDABLE_HDRSZ; \
++} while (0)
++
++static bool
++bytea_toaster_validate(Oid toasteroid, Oid typeoid, char storage, char compression,
++					   Oid amoid, bool false_ok)
++
++{
++	if (typeoid == BYTEAOID &&
++		storage == TYPSTORAGE_EXTERNAL)
++		return true;
++
++	if (!false_ok)
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("\"%s\" supports only type \"%s\" and uncompressed storage",
++						"bytea_toaster", "bytea")));
++
++	return false;
++}
++
++static Datum
++bytea_toaster_make_pointer(Oid toasterid, struct varatt_external *ptr,
++						   AppendableToastVersion version,
++						   Size inline_tail_size, char **pdata)
++{
++	Size		size = VARATT_CUSTOM_APPENDABLE_SIZE(inline_tail_size);
++	struct varlena *result = palloc0(size);
++	AppendableToastData result_data = {0};
++
++	SET_VARTAG_EXTERNAL(result, VARTAG_CUSTOM);
++
++	if (ptr->va_rawsize + inline_tail_size > MaxAllocSize)
++		ereport(ERROR,
++				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
++				 errmsg("atribute length too large")));
++
++	VARATT_CUSTOM_SET_TOASTERID(result, toasterid);
++	VARATT_CUSTOM_SET_DATA_RAW_SIZE(result, ptr->va_rawsize + inline_tail_size);
++	VARATT_CUSTOM_SET_DATA_SIZE(result, VARATT_CUSTOM_APPENDABLE_HDRSZ + inline_tail_size);
++
++	result_data.ptr = *ptr;
++	result_data.version = version;
++	result_data.inline_tail_size = inline_tail_size;
++	memcpy(VARATT_CUSTOM_GET_DATA(result), &result_data, VARATT_CUSTOM_APPENDABLE_HDRSZ);
++	if (pdata)
++		*pdata = VARATT_CUSTOM_GET_DATA(result) + VARATT_CUSTOM_APPENDABLE_HDRSZ;
++
++	return PointerGetDatum(result);
++}
++
++static bool
++bytea_toaster_check_visibility(SysScanDesc toastscan, AppendableToastVersion attrversion,
++							   char **chunkdata, int32 *chunksize)
++{
++	AppendableToastVersion chunkversion;
++	BufferHeapTupleTableSlot *bslot = (BufferHeapTupleTableSlot *)(toastscan->slot);
++	TM_Result res;
++
++	Assert(*chunksize > sizeof(chunkversion));
++	memcpy(&chunkversion, *chunkdata, sizeof(chunkversion));
++
++	Assert(TTS_IS_BUFFERTUPLE(toastscan->slot));
++	Assert(BufferIsValid(bslot->buffer));
++
++	LockBuffer(bslot->buffer, BUFFER_LOCK_SHARE);
++	res = HeapTupleSatisfiesUpdate(bslot->base.tuple, GetCurrentCommandId(false),
++									   bslot->buffer);
++	LockBuffer(bslot->buffer, BUFFER_LOCK_UNLOCK);
++
++	if (res == TM_Ok || res == TM_SelfModified || res == TM_BeingModified)
++		return chunkversion <= attrversion ? true : false;
++	else if (res == TM_Invisible) /* the tail chunk may become invisible after update */
++		return chunkversion == attrversion ? true : false;
++	else
++		return false;
++}
++
++static void
++bytea_toaster_delete(ToasterContext tcxt, Datum val, bool is_speculative)
++{
++	AppendableToastData data;
++	char		ptr[TOAST_POINTER_SIZE];
++
++	Assert(VARATT_IS_CUSTOM(DatumGetPointer(val)));
++	VARATT_CUSTOM_GET_APPENDABLE_DATA(val, data);
++
++	SET_VARTAG_EXTERNAL(ptr, VARTAG_ONDISK);
++	memcpy(VARDATA_EXTERNAL(ptr), &data.ptr, sizeof(data.ptr));
++
++	toast_delete_datum_ext(PointerGetDatum(ptr), is_speculative,
++						   sizeof(AppendableToastVersion),
++						   bytea_toaster_check_visibility, data.version);
++}
++
++static Datum
++bytea_toaster_copy(ToasterContext tcxt, Datum newval, int options)
++{
++	Datum		detoasted_newval;
++	Datum		toasted_newval;
++	struct varatt_external toast_ptr;
++	AppendableToastVersion version = BYTEA_FIRST_VERSION;
++
++	detoasted_newval = PointerGetDatum(detoast_attr((struct varlena *) DatumGetPointer(newval)));
++
++	toasted_newval = toast_save_datum_ext(tcxt->rel,
++										  tcxt->toastreloid,
++										  tcxt->toasterid,
++										  detoasted_newval, NULL,
++										  options, tcxt->attnum,
++										  &version, sizeof(version));
++
++	Assert(VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(toasted_newval)));
++	VARATT_EXTERNAL_GET_POINTER(toast_ptr, DatumGetPointer(toasted_newval));
++
++	pfree(DatumGetPointer(toasted_newval));
++	if (detoasted_newval != newval)
++		pfree(DatumGetPointer(detoasted_newval));
++
++	return bytea_toaster_make_pointer(tcxt->toasterid, &toast_ptr, version, 0, NULL);
++}
++
++static Datum
++bytea_toaster_toast_append(ToasterContext tcxt, AppendableToastData *new_data, int options)
++{
++	char		ptr[TOAST_POINTER_SIZE];
++	AppendableToastVersion version = new_data->version + 1;
++	struct varatt_external toast_ptr = new_data->ptr;
++	Size		toasted_size = VARATT_EXTERNAL_GET_EXTSIZE(toast_ptr);
++	Size		new_size = toasted_size + new_data->inline_tail_size;
++
++	SET_VARTAG_EXTERNAL(ptr, VARTAG_ONDISK);
++	memcpy(VARDATA_EXTERNAL(ptr), &toast_ptr, sizeof(toast_ptr));
++
++	toast_update_datum(PointerGetDatum(ptr),
++					   new_data->inline_tail_data,
++					   toasted_size,
++					   new_data->inline_tail_size,
++					   &version, sizeof(version),
++					   bytea_toaster_check_visibility, new_data->version, options);
++
++	toast_ptr.va_rawsize = new_size + VARHDRSZ;
++	VARATT_EXTERNAL_SET_SIZE_AND_COMPRESS_METHOD(toast_ptr, new_size, TOAST_PGLZ_COMPRESSION_ID);
++
++	return bytea_toaster_make_pointer(tcxt->toasterid, &toast_ptr, version, 0, NULL);
++}
++
++static Datum
++bytea_toaster_toast(ToasterContext tcxt, Datum newval, Datum oldval,
++					int max_inline_size, int options,
++					char attstorage, ToastCompressionId cmid)
++{
++	Assert(attstorage == TYPSTORAGE_EXTERNAL);
++	Assert(cmid == TOAST_INVALID_COMPRESSION_ID);
++
++	if (VARATT_CUSTOM_APPENDABLE_SIZE(0) > max_inline_size)	/* FIXME */
++		return (Datum) 0;
++
++	if (VARATT_IS_CUSTOM(DatumGetPointer(newval)) &&
++		VARATT_CUSTOM_GET_TOASTERID(DatumGetPointer(newval)) == tcxt->toasterid)
++	{
++		AppendableToastData new_data;
++
++		VARATT_CUSTOM_GET_APPENDABLE_DATA(newval, new_data);
++
++		if (new_data.ptr.va_toastrelid == tcxt->toastreloid)
++			return bytea_toaster_toast_append(tcxt, &new_data, options);
++	}
++
++	return bytea_toaster_copy(tcxt, newval, options);
++}
++
++static Datum
++bytea_toaster_update(ToasterContext tcxt, Datum newval, Datum oldval, int options)
++{
++	AppendableToastData old_data;
++	AppendableToastData new_data;
++	Oid			toastrelid = tcxt->toastreloid;
++
++	Assert(VARATT_IS_CUSTOM(DatumGetPointer(newval)) && VARATT_IS_CUSTOM(DatumGetPointer(oldval)));
++	VARATT_CUSTOM_GET_APPENDABLE_DATA(oldval, old_data);
++	VARATT_CUSTOM_GET_APPENDABLE_DATA(newval, new_data);
++
++	/*
++	 * Append new chunks, if new value is from current toast relation
++	 * and new value's pointer/version matches old's ones.
++	 */
++	if (new_data.ptr.va_toastrelid == toastrelid &&
++		new_data.ptr.va_toastrelid == old_data.ptr.va_toastrelid &&
++		new_data.ptr.va_valueid == old_data.ptr.va_valueid &&
++		new_data.version == old_data.version &&
++		memcmp(&old_data.ptr, &new_data.ptr, sizeof(old_data.ptr)) == 0)
++	{
++#if 1
++		/*
++		 * bytea_toaster_toast_append() will be called later from
++		 * bytea_toaster_toast()
++		 */
++		return newval;
++#else
++		return bytea_toaster_toast_append(tcxt, &new_data, options);
++#endif
++	}
++
++	/* Use default update algorithm with full retoast */
++	return (Datum) 0;
++}
++
++static Datum
++bytea_toaster_detoast(ToasterContext tcxt, Datum toastptr,
++					  int sliceoffset, int slicelength)
++{
++	AppendableToastData data;
++	struct varlena *result;
++	int32		attrsize;
++	int32		inline_size;
++	int32		toasted_size;
++
++	Assert(VARATT_IS_CUSTOM(DatumGetPointer(toastptr)));
++	VARATT_CUSTOM_GET_APPENDABLE_DATA(toastptr, data);
++
++	toasted_size = VARATT_EXTERNAL_GET_EXTSIZE(data.ptr);
++	inline_size = data.inline_tail_size;
++
++	attrsize = toasted_size + inline_size;
++
++	if (sliceoffset >= attrsize)
++	{
++		sliceoffset = 0;
++		slicelength = 0;
++	}
++
++	/*
++	 * When fetching a prefix of a compressed external datum, account for the
++	 * space required by va_tcinfo, which is stored at the beginning as an
++	 * int32 value.
++	 */
++	if (VARATT_EXTERNAL_IS_COMPRESSED(data.ptr) && slicelength > 0)
++		slicelength = slicelength + sizeof(int32);
++
++	/*
++	 * Adjust length request if needed.  (Note: our sole caller,
++	 * detoast_attr_slice, protects us against sliceoffset + slicelength
++	 * overflowing.)
++	 */
++	if (((sliceoffset + slicelength) > attrsize) || slicelength < 0)
++		slicelength = attrsize - sliceoffset;
++
++	result = (struct varlena *) palloc(slicelength + VARHDRSZ);
++
++	if (VARATT_EXTERNAL_IS_COMPRESSED(data.ptr))
++		SET_VARSIZE_COMPRESSED(result, slicelength + VARHDRSZ);
++	else
++		SET_VARSIZE(result, slicelength + VARHDRSZ);
++
++	if (sliceoffset + slicelength > attrsize - inline_size)
++	{
++		int32		size = Min(sliceoffset + slicelength - (attrsize - inline_size), inline_size);
++		int32		inline_offset = Max(0, sliceoffset - (attrsize - inline_size));
++
++		size = Min(size, slicelength);
++
++		memcpy(VARDATA(result) + slicelength - size,
++			   data.inline_tail_data + inline_offset, size);
++
++		slicelength -= size;
++	}
++
++	if (slicelength > 0)
++	{
++		toast_fetch_toast_slice(data.ptr.va_toastrelid, data.ptr.va_valueid,
++								(struct varlena *) toastptr,	/* XXX */
++								toasted_size, sliceoffset, slicelength,
++								result, sizeof(AppendableToastVersion),
++								bytea_toaster_check_visibility, data.version);
++	}
++
++	return PointerGetDatum(result);
++}
++
++static Datum
++bytea_toaster_append(Datum d1, Datum d2)
++{
++	AppendableToastData t1_data;
++	bytea	   *t1;
++	bytea	   *t2 = DatumGetByteaPP(d2);
++	char	   *t2_data = VARDATA_ANY(t2);
++	int32		t2_size = VARSIZE_ANY_EXHDR(t2);
++
++	Assert(VARATT_IS_CUSTOM(DatumGetPointer(d1)));
++	VARATT_CUSTOM_GET_APPENDABLE_DATA(d1, t1_data);
++
++	if (t2_size <= 0)
++		return d1;
++
++	/* Simply append inline TOAST data if not compressed */
++	if (!VARATT_EXTERNAL_IS_COMPRESSED(t1_data.ptr))
++	{
++		Oid			toasterid = VARATT_CUSTOM_GET_TOASTERID(DatumGetPointer(d1));
++		char	   *res_inline_tail_data;
++		Datum		result =
++			bytea_toaster_make_pointer(toasterid, &t1_data.ptr,
++									   t1_data.version,
++									   (Size) t1_data.inline_tail_size + t2_size,
++									   &res_inline_tail_data);
++
++		if (t1_data.inline_tail_size)
++			memcpy(res_inline_tail_data,
++				   t1_data.inline_tail_data,
++				   t1_data.inline_tail_size);
++
++		memcpy(res_inline_tail_data + t1_data.inline_tail_size,
++			   t2_data, t2_size);
++
++		return result;
++	}
++
++	/* Detoast first arg and call ordinary byteacat() */
++	t1 = DatumGetByteaPP(d1);
++
++	return DirectFunctionCall2(byteacat, PointerGetDatum(t1), PointerGetDatum(t2));
++}
++
++static void *
++bytea_toaster_vtable(ToasterContext tcxt, Datum toast_ptr)
++{
++	ByteaToastRoutine *routine = palloc0(sizeof(*routine));
++
++	routine->magic = BYTEA_TOASTER_MAGIC;
++	routine->append = bytea_toaster_append;
++
++	return routine;
++}
++
++PG_FUNCTION_INFO_V1(bytea_toaster_handler);
++Datum
++bytea_toaster_handler(PG_FUNCTION_ARGS)
++{
++	TsrRoutine *tsr = MakeTsrRoutine();
++
++	tsr->tsr_validate = bytea_toaster_validate;
++	tsr->tsr_toast = bytea_toaster_toast;
++	tsr->tsr_detoast = bytea_toaster_detoast;
++	tsr->tsr_delete = bytea_toaster_delete;
++	tsr->tsr_copy = bytea_toaster_copy;
++	tsr->tsr_update = bytea_toaster_update;
++	tsr->tsr_vtable = bytea_toaster_vtable;
++
++	PG_RETURN_POINTER(tsr);
++}
+diff --git a/contrib/bytea_toaster/bytea_toaster.control b/contrib/bytea_toaster/bytea_toaster.control
+new file mode 100644
+index 00000000000..28cbe541ecc
+--- /dev/null
++++ b/contrib/bytea_toaster/bytea_toaster.control
+@@ -0,0 +1,6 @@
++# bytea_toaster extension
++comment = 'bytea_toaster - appendable bytea toaster'
++default_version = '1.0'
++module_pathname = '$libdir/bytea_toaster'
++relocatable = true
++requires = 'toastapi'
+\ No newline at end of file
+diff --git a/contrib/bytea_toaster/expected/bytea_toaster.out b/contrib/bytea_toaster/expected/bytea_toaster.out
+new file mode 100644
+index 00000000000..5b885337a38
+--- /dev/null
++++ b/contrib/bytea_toaster/expected/bytea_toaster.out
+@@ -0,0 +1,321 @@
++CREATE EXTENSION toastapi;
++CREATE EXTENSION bytea_toaster;
++--
++-- Test failure
++--
++CREATE TABLE tst_fail (t bytea);
++-- Must fail
++SELECT pgpro_toast.set_toaster('bytea_toaster', 'tst_fail', 't');
++ERROR:  "bytea_toaster" supports only type "bytea" and uncompressed storage
++DROP TABLE tst_fail;
++--
++-- Test bytea_toaster
++--
++-- Get bytea_toaster OID
++SELECT pgpro_toast.get_toaster_id('bytea_toaster') AS bytea_toaster_oid
++\gset
++CREATE TABLE test_bytea_append (id int, a bytea);
++ALTER TABLE test_bytea_append ALTER a SET STORAGE external;
++-- Must return bytea_toaster OID
++SELECT pgpro_toast.set_toaster('bytea_toaster', 'test_bytea_append', 'a') = :bytea_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++INSERT INTO test_bytea_append SELECT i, repeat('a', 10000)::bytea FROM generate_series(1, 10) i;
++SELECT id, a = repeat('a', 10000)::bytea FROM test_bytea_append ORDER BY id;
++ id | ?column? 
++----+----------
++  1 | t
++  2 | t
++  3 | t
++  4 | t
++  5 | t
++  6 | t
++  7 | t
++  8 | t
++  9 | t
++ 10 | t
++(10 rows)
++
++SELECT id, convert_from(substr(a,    1, 100), 'UTF8') FROM test_bytea_append ORDER BY id;
++ id |                                             convert_from                                             
++----+------------------------------------------------------------------------------------------------------
++  1 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  2 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  3 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  4 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  5 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  6 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  7 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  8 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  9 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++ 10 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++(10 rows)
++
++SELECT id, convert_from(substr(a, 9901, 200), 'UTF8') FROM test_bytea_append ORDER BY id;
++ id |                                             convert_from                                             
++----+------------------------------------------------------------------------------------------------------
++  1 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  2 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  3 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  4 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  5 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  6 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  7 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  8 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++  9 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++ 10 | aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
++(10 rows)
++
++BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
++SAVEPOINT p1;
++UPDATE test_bytea_append SET a = a || repeat('b', 3000)::bytea;
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 12990, 20), 'UTF8') FROM test_bytea_append;
++ id | length |          convert_from           
++----+--------+---------------------------------
++  1 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  2 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  3 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  4 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  5 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  6 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  7 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  8 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  9 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++ 10 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++(10 rows)
++
++SAVEPOINT p2;
++UPDATE test_bytea_append SET a = a || repeat('c', 2000)::bytea;
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 12990, 20) ||  substr(a, 14990, 20), 'UTF8') FROM test_bytea_append;
++ id | length |                    convert_from                     
++----+--------+-----------------------------------------------------
++  1 |  15000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  2 |  15000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  3 |  15000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  4 |  15000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  5 |  15000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  6 |  15000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  7 |  15000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  8 |  15000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  9 |  15000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++ 10 |  15000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++(10 rows)
++
++ROLLBACK TO SAVEPOINT p2;
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 12990, 20), 'UTF8') FROM test_bytea_append;
++ id | length |          convert_from           
++----+--------+---------------------------------
++  1 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  2 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  3 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  4 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  5 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  6 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  7 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  8 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  9 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++ 10 |  13000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++(10 rows)
++
++UPDATE test_bytea_append SET a = a || repeat('d', 4000)::bytea;
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 12990, 20) || substr(a, 16990, 20), 'UTF8') FROM test_bytea_append;
++ id | length |                    convert_from                     
++----+--------+-----------------------------------------------------
++  1 |  17000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbdddddddddddddddddddd
++  2 |  17000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbdddddddddddddddddddd
++  3 |  17000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbdddddddddddddddddddd
++  4 |  17000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbdddddddddddddddddddd
++  5 |  17000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbdddddddddddddddddddd
++  6 |  17000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbdddddddddddddddddddd
++  7 |  17000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbdddddddddddddddddddd
++  8 |  17000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbdddddddddddddddddddd
++  9 |  17000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbdddddddddddddddddddd
++ 10 |  17000 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbdddddddddddddddddddd
++(10 rows)
++
++ROLLBACK TO SAVEPOINT p1;
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 12990, 20), 'UTF8') FROM test_bytea_append;
++ id | length | convert_from 
++----+--------+--------------
++  1 |  10000 | aaaaaaaaaaa
++  2 |  10000 | aaaaaaaaaaa
++  3 |  10000 | aaaaaaaaaaa
++  4 |  10000 | aaaaaaaaaaa
++  5 |  10000 | aaaaaaaaaaa
++  6 |  10000 | aaaaaaaaaaa
++  7 |  10000 | aaaaaaaaaaa
++  8 |  10000 | aaaaaaaaaaa
++  9 |  10000 | aaaaaaaaaaa
++ 10 |  10000 | aaaaaaaaaaa
++(10 rows)
++
++UPDATE test_bytea_append SET a = a || repeat('e', 5000)::bytea;
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 14990, 20), 'UTF8') FROM test_bytea_append;
++ id | length |          convert_from           
++----+--------+---------------------------------
++  1 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  2 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  3 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  4 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  5 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  6 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  7 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  8 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  9 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++ 10 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++(10 rows)
++
++COMMIT;
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 14990, 20), 'UTF8') FROM test_bytea_append;
++ id | length |          convert_from           
++----+--------+---------------------------------
++  1 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  2 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  3 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  4 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  5 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  6 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  7 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  8 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  9 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++ 10 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++(10 rows)
++
++UPDATE test_bytea_append SET a = NULL WHERE id < 3;
++UPDATE test_bytea_append SET a = 'foo' WHERE id < 5;
++VACUUM FULL test_bytea_append;
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 14990, 20), 'UTF8') FROM test_bytea_append ORDER BY id;
++ id | length |          convert_from           
++----+--------+---------------------------------
++  1 |      3 | 
++  2 |      3 | 
++  3 |      3 | 
++  4 |      3 | 
++  5 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  6 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  7 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  8 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++  9 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++ 10 |  15000 | aaaaaaaaaaaeeeeeeeeeeeeeeeeeeee
++(10 rows)
++
++TRUNCATE test_bytea_append;
++INSERT INTO test_bytea_append SELECT i, repeat('a', 10000)::bytea FROM generate_series(1, 10) i;
++BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
++UPDATE test_bytea_append SET a = a || repeat('b', 3000)::bytea;
++SELECT id, convert_from(substr(a, 9990, 20) || substr(a, 12990, 20), 'UTF8') FROM test_bytea_append;
++ id |          convert_from           
++----+---------------------------------
++  1 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  2 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  3 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  4 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  5 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  6 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  7 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  8 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++  9 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++ 10 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++(10 rows)
++
++UPDATE test_bytea_append SET a = a || repeat('c', 2000)::bytea;
++SELECT id, convert_from(substr(a, 9990, 20) || substr(a, 12990, 20) || substr(a, 14990, 20), 'UTF8') FROM test_bytea_append;
++ id |                    convert_from                     
++----+-----------------------------------------------------
++  1 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  2 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  3 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  4 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  5 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  6 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  7 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  8 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++  9 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++ 10 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++(10 rows)
++
++UPDATE test_bytea_append SET a = a || repeat('d', 4000)::bytea;
++SELECT id, convert_from(substr(a, 9990, 20) || substr(a, 12990, 20) || substr(a, 14990, 20) || substr(a, 18990, 20), 'UTF8') FROM test_bytea_append;
++ id |                              convert_from                               
++----+-------------------------------------------------------------------------
++  1 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbccccccccccccccccccccdddddddddddddddddddd
++  2 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbccccccccccccccccccccdddddddddddddddddddd
++  3 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbccccccccccccccccccccdddddddddddddddddddd
++  4 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbccccccccccccccccccccdddddddddddddddddddd
++  5 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbccccccccccccccccccccdddddddddddddddddddd
++  6 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbccccccccccccccccccccdddddddddddddddddddd
++  7 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbccccccccccccccccccccdddddddddddddddddddd
++  8 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbccccccccccccccccccccdddddddddddddddddddd
++  9 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbccccccccccccccccccccdddddddddddddddddddd
++ 10 | aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbccccccccccccccccccccdddddddddddddddddddd
++(10 rows)
++
++CREATE FUNCTION test_bytea_append_func() RETURNS void AS
++$$
++DECLARE
++  a0 bytea;
++  a1 bytea;
++  a2 bytea;
++  a3 bytea;
++BEGIN
++  TRUNCATE test_bytea_append;
++  INSERT INTO test_bytea_append SELECT i, repeat('a', 10000)::bytea FROM generate_series(1, 10) i;
++  SELECT a INTO a0 FROM test_bytea_append LIMIT 1;
++
++  UPDATE test_bytea_append SET a = a || repeat('b', 3000)::bytea;
++  SELECT a INTO a1 FROM test_bytea_append LIMIT 1;
++
++  UPDATE test_bytea_append SET a = a || repeat('c', 2000)::bytea;
++  SELECT a INTO a2 FROM test_bytea_append LIMIT 1;
++
++  UPDATE test_bytea_append SET a = a || repeat('d', 4000)::bytea;
++  SELECT a INTO a3 FROM test_bytea_append LIMIT 1;
++
++  RAISE NOTICE '%', convert_from(substr(a0, 9990, 20), 'UTF8');
++  RAISE NOTICE '%', convert_from(substr(a1, 9990, 20) || substr(a1, 12990, 20), 'UTF8');
++  RAISE NOTICE '%', convert_from(substr(a2, 9990, 20) || substr(a2, 12990, 20) || substr(a2, 14990, 20), 'UTF8');
++  RAISE NOTICE '%', convert_from(substr(a3, 9990, 20) || substr(a3, 12990, 20) || substr(a3, 14990, 20) || substr(a3, 18990, 20), 'UTF8');
++END;
++$$ LANGUAGE plpgsql;
++SELECT test_bytea_append_func();
++NOTICE:  aaaaaaaaaaa
++NOTICE:  aaaaaaaaaaabbbbbbbbbbbbbbbbbbbb
++NOTICE:  aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbcccccccccccccccccccc
++NOTICE:  aaaaaaaaaaabbbbbbbbbbbbbbbbbbbbccccccccccccccccccccdddddddddddddddddddd
++ test_bytea_append_func 
++------------------------
++ 
++(1 row)
++
++COMMIT;
++-- Must return bytea_toaster OID
++SELECT pgpro_toast.get_toaster('test_bytea_append', 'a') = :bytea_toaster_oid;
++NOTICE:  bytea_toaster
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT pgpro_toast.reset_toaster('test_bytea_append', 'a');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++--
++-- Cleanup
++--
++DROP TABLE test_bytea_append;
++-- Must return bytea_toaster OID
++SELECT pgpro_toast.drop_toaster('bytea_toaster') = :bytea_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++DROP FUNCTION test_bytea_append_func;
++DROP EXTENSION bytea_toaster;
++DROP EXTENSION toastapi;
+diff --git a/contrib/bytea_toaster/expected/bytea_toaster_syntax.out b/contrib/bytea_toaster/expected/bytea_toaster_syntax.out
+new file mode 100644
+index 00000000000..317e88dcbcb
+--- /dev/null
++++ b/contrib/bytea_toaster/expected/bytea_toaster_syntax.out
+@@ -0,0 +1,26 @@
++CREATE EXTENSION bytea_toaster;
++CREATE TABLE tst_failed (
++	t jsonb TOASTER bytea_toaster
++);
++ERROR:  syntax error at or near "TOASTER"
++LINE 2:  t jsonb TOASTER bytea_toaster
++                 ^
++CREATE TABLE tst1 (
++	t bytea TOASTER bytea_toaster
++);
++ERROR:  syntax error at or near "TOASTER"
++LINE 2:  t bytea TOASTER bytea_toaster
++                 ^
++DROP TABLE tst_failed;
++ERROR:  table "tst_failed" does not exist
++DROP TABLE tst1;
++ERROR:  table "tst1" does not exist
++SELECT pgpro_toast.get_toaster_id('bytea_toaster') AS bytea_toaster_oid
++\gset
++SELECT pgpro_toast.drop_toaster('bytea_toaster') = :bytea_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++DROP EXTENSION bytea_toaster;
+diff --git a/contrib/bytea_toaster/meson.build b/contrib/bytea_toaster/meson.build
+new file mode 100644
+index 00000000000..73486e73f87
+--- /dev/null
++++ b/contrib/bytea_toaster/meson.build
+@@ -0,0 +1,26 @@
++bytea_toaster = shared_module('bytea_toaster',
++  files(
++    'bytea_toaster.c',
++    'toast_extended.c'
++  ),
++
++  kwargs: contrib_mod_args,
++)
++contrib_targets += bytea_toaster
++
++install_data(
++  'bytea_toaster.control',
++  'bytea_toaster--1.0.sql',
++  kwargs: contrib_data_args,
++)
++
++tests += {
++  'name': 'bytea_toaster',
++  'sd': meson.current_source_dir(),
++  'bd': meson.current_build_dir(),
++  'regress': {
++    'sql': [
++      'bytea_toaster',
++    ],
++  },
++}
+diff --git a/contrib/bytea_toaster/sql/bytea_toaster.sql b/contrib/bytea_toaster/sql/bytea_toaster.sql
+new file mode 100644
+index 00000000000..73b2dc6f0f0
+--- /dev/null
++++ b/contrib/bytea_toaster/sql/bytea_toaster.sql
+@@ -0,0 +1,123 @@
++CREATE EXTENSION toastapi;
++CREATE EXTENSION bytea_toaster;
++
++--
++-- Test failure
++--
++
++CREATE TABLE tst_fail (t bytea);
++-- Must fail
++SELECT pgpro_toast.set_toaster('bytea_toaster', 'tst_fail', 't');
++DROP TABLE tst_fail;
++
++--
++-- Test bytea_toaster
++--
++
++-- Get bytea_toaster OID
++SELECT pgpro_toast.get_toaster_id('bytea_toaster') AS bytea_toaster_oid
++\gset
++
++CREATE TABLE test_bytea_append (id int, a bytea);
++ALTER TABLE test_bytea_append ALTER a SET STORAGE external;
++-- Must return bytea_toaster OID
++SELECT pgpro_toast.set_toaster('bytea_toaster', 'test_bytea_append', 'a') = :bytea_toaster_oid;
++
++INSERT INTO test_bytea_append SELECT i, repeat('a', 10000)::bytea FROM generate_series(1, 10) i;
++
++SELECT id, a = repeat('a', 10000)::bytea FROM test_bytea_append ORDER BY id;
++SELECT id, convert_from(substr(a,    1, 100), 'UTF8') FROM test_bytea_append ORDER BY id;
++SELECT id, convert_from(substr(a, 9901, 200), 'UTF8') FROM test_bytea_append ORDER BY id;
++
++BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
++
++SAVEPOINT p1;
++UPDATE test_bytea_append SET a = a || repeat('b', 3000)::bytea;
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 12990, 20), 'UTF8') FROM test_bytea_append;
++
++SAVEPOINT p2;
++UPDATE test_bytea_append SET a = a || repeat('c', 2000)::bytea;
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 12990, 20) ||  substr(a, 14990, 20), 'UTF8') FROM test_bytea_append;
++
++ROLLBACK TO SAVEPOINT p2;
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 12990, 20), 'UTF8') FROM test_bytea_append;
++UPDATE test_bytea_append SET a = a || repeat('d', 4000)::bytea;
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 12990, 20) || substr(a, 16990, 20), 'UTF8') FROM test_bytea_append;
++
++ROLLBACK TO SAVEPOINT p1;
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 12990, 20), 'UTF8') FROM test_bytea_append;
++UPDATE test_bytea_append SET a = a || repeat('e', 5000)::bytea;
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 14990, 20), 'UTF8') FROM test_bytea_append;
++
++COMMIT;
++
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 14990, 20), 'UTF8') FROM test_bytea_append;
++
++UPDATE test_bytea_append SET a = NULL WHERE id < 3;
++UPDATE test_bytea_append SET a = 'foo' WHERE id < 5;
++
++VACUUM FULL test_bytea_append;
++
++SELECT id, length(convert_from(a, 'UTF8')), convert_from(substr(a, 9990, 20) || substr(a, 14990, 20), 'UTF8') FROM test_bytea_append ORDER BY id;
++
++TRUNCATE test_bytea_append;
++INSERT INTO test_bytea_append SELECT i, repeat('a', 10000)::bytea FROM generate_series(1, 10) i;
++
++BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
++
++UPDATE test_bytea_append SET a = a || repeat('b', 3000)::bytea;
++SELECT id, convert_from(substr(a, 9990, 20) || substr(a, 12990, 20), 'UTF8') FROM test_bytea_append;
++
++UPDATE test_bytea_append SET a = a || repeat('c', 2000)::bytea;
++SELECT id, convert_from(substr(a, 9990, 20) || substr(a, 12990, 20) || substr(a, 14990, 20), 'UTF8') FROM test_bytea_append;
++
++UPDATE test_bytea_append SET a = a || repeat('d', 4000)::bytea;
++SELECT id, convert_from(substr(a, 9990, 20) || substr(a, 12990, 20) || substr(a, 14990, 20) || substr(a, 18990, 20), 'UTF8') FROM test_bytea_append;
++
++CREATE FUNCTION test_bytea_append_func() RETURNS void AS
++$$
++DECLARE
++  a0 bytea;
++  a1 bytea;
++  a2 bytea;
++  a3 bytea;
++BEGIN
++  TRUNCATE test_bytea_append;
++  INSERT INTO test_bytea_append SELECT i, repeat('a', 10000)::bytea FROM generate_series(1, 10) i;
++  SELECT a INTO a0 FROM test_bytea_append LIMIT 1;
++
++  UPDATE test_bytea_append SET a = a || repeat('b', 3000)::bytea;
++  SELECT a INTO a1 FROM test_bytea_append LIMIT 1;
++
++  UPDATE test_bytea_append SET a = a || repeat('c', 2000)::bytea;
++  SELECT a INTO a2 FROM test_bytea_append LIMIT 1;
++
++  UPDATE test_bytea_append SET a = a || repeat('d', 4000)::bytea;
++  SELECT a INTO a3 FROM test_bytea_append LIMIT 1;
++
++  RAISE NOTICE '%', convert_from(substr(a0, 9990, 20), 'UTF8');
++  RAISE NOTICE '%', convert_from(substr(a1, 9990, 20) || substr(a1, 12990, 20), 'UTF8');
++  RAISE NOTICE '%', convert_from(substr(a2, 9990, 20) || substr(a2, 12990, 20) || substr(a2, 14990, 20), 'UTF8');
++  RAISE NOTICE '%', convert_from(substr(a3, 9990, 20) || substr(a3, 12990, 20) || substr(a3, 14990, 20) || substr(a3, 18990, 20), 'UTF8');
++END;
++$$ LANGUAGE plpgsql;
++
++SELECT test_bytea_append_func();
++
++COMMIT;
++
++-- Must return bytea_toaster OID
++SELECT pgpro_toast.get_toaster('test_bytea_append', 'a') = :bytea_toaster_oid;
++
++SELECT pgpro_toast.reset_toaster('test_bytea_append', 'a');
++
++--
++-- Cleanup
++--
++
++DROP TABLE test_bytea_append;
++-- Must return bytea_toaster OID
++SELECT pgpro_toast.drop_toaster('bytea_toaster') = :bytea_toaster_oid;
++DROP FUNCTION test_bytea_append_func;
++DROP EXTENSION bytea_toaster;
++DROP EXTENSION toastapi;
+diff --git a/contrib/bytea_toaster/sql/bytea_toaster_syntax.sql b/contrib/bytea_toaster/sql/bytea_toaster_syntax.sql
+new file mode 100644
+index 00000000000..5b9efd8ae08
+--- /dev/null
++++ b/contrib/bytea_toaster/sql/bytea_toaster_syntax.sql
+@@ -0,0 +1,20 @@
++CREATE EXTENSION bytea_toaster;
++
++CREATE TABLE tst_failed (
++	t jsonb TOASTER bytea_toaster
++);
++
++CREATE TABLE tst1 (
++	t bytea TOASTER bytea_toaster
++);
++
++DROP TABLE tst_failed;
++
++DROP TABLE tst1;
++
++SELECT pgpro_toast.get_toaster_id('bytea_toaster') AS bytea_toaster_oid
++\gset
++
++SELECT pgpro_toast.drop_toaster('bytea_toaster') = :bytea_toaster_oid;
++
++DROP EXTENSION bytea_toaster;
+diff --git a/contrib/bytea_toaster/toast_extended.c b/contrib/bytea_toaster/toast_extended.c
+new file mode 100644
+index 00000000000..6d0b79aa636
+--- /dev/null
++++ b/contrib/bytea_toaster/toast_extended.c
+@@ -0,0 +1,858 @@
++/*-------------------------------------------------------------------------
++ *
++ * toast_extended.c
++ *	  Functions for internal use by appendable bytea toaster.
++ *
++ * Copyright (c) 2000-2022, PostgreSQL Global Development Group
++ * Copyright (c) 2016-2023, Postgres Professional
++ *
++ * IDENTIFICATION
++ *	  contrib/bytea_toaster/toast_extended.c
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#include "postgres.h"
++#include "access/detoast.h"
++#include "access/genam.h"
++#include "access/heapam.h"
++#include "access/heaptoast.h"
++#include "access/toast_internals.h"
++#include "toast_extended.h"
++#include "catalog/catalog.h"
++#include "miscadmin.h"
++#include "storage/procarray.h"
++#include "utils/fmgroids.h"
++#include "utils/lsyscache.h"
++#include "utils/snapmgr.h"
++
++typedef struct ToastExtContext
++{
++	Relation	toastrel;
++	Relation   *toastidxs;
++	ScanKeyData toastkey[3];
++	SysScanDesc toastscan;
++	HeapTuple	toasttup;
++
++	Oid			valueid;
++	int			valid_index;
++	int			num_indexes;
++	int			nscankeys;
++
++	int32		expectedchunk;
++	int			startchunk;
++	int			endchunk;
++	int			totalchunks;
++
++	int32		total_size;
++	int32		chunk_data_size;
++	int32		chunk_header_size;
++	ToastChunkVisibilityCheck visibility_check;
++	AppendableToastVersion attrversion;
++} ToastExtContext;
++
++
++static void
++toast_write_slice(ToastExtContext *cxt,
++				  int32 slice_offset, int32 slice_length, char *slice_data, int options,
++				  void *chunk_header);
++
++/* Open TOAST relation and indexes, start scan if needed. */
++static void
++toast_init_context(ToastExtContext *cxt, Oid toastrelid, Oid valueid,
++				   LOCKMODE	lockmode,
++				   int start_offset, int end_offset, int total_size,
++				   int32 chunk_header_size,
++				   ToastChunkVisibilityCheck visibility_check,
++				   AppendableToastVersion attrversion)
++{
++	int			nscankeys;
++	int			chunk_data_size = TOAST_MAX_CHUNK_SIZE - chunk_header_size;
++
++	cxt->toastrel = table_open(toastrelid, lockmode);
++	cxt->valueid = valueid;
++	cxt->total_size = total_size;
++
++	/* Look for the valid index of toast relation */
++	cxt->valid_index = toast_open_indexes(cxt->toastrel, lockmode,
++										  &cxt->toastidxs, &cxt->num_indexes);
++
++	cxt->startchunk = start_offset / chunk_data_size;
++	cxt->endchunk = end_offset > 0 ? (end_offset - 1) / chunk_data_size : -1;
++	cxt->totalchunks = (total_size + chunk_data_size - 1) / chunk_data_size;
++
++	cxt->expectedchunk = cxt->startchunk;
++
++	cxt->chunk_data_size = chunk_data_size;
++	cxt->chunk_header_size = chunk_header_size;
++	cxt->visibility_check = visibility_check;
++	cxt->attrversion = attrversion;
++
++	cxt->toasttup = NULL;
++
++	/*
++	 * Don't need scan if valueid is not known (toast_save_datum()) or
++	 * first fetched chunk is past the data end (toast_update_datum()).
++	 */
++	if (!OidIsValid(valueid) ||
++		cxt->startchunk * chunk_data_size >= total_size)
++	{
++		cxt->toastscan = NULL;
++		return;
++	}
++
++	/* Setup a scan key to find chunks with matching va_valueid */
++	ScanKeyInit(&cxt->toastkey[0],
++				(AttrNumber) 1,
++				BTEqualStrategyNumber, F_OIDEQ,
++				ObjectIdGetDatum(valueid));
++
++	/*
++	 * No additional condition if fetching all chunks. Otherwise, use an
++	 * equality condition for one chunk, and a range condition otherwise.
++	 */
++	if (cxt->startchunk == 0 && cxt->endchunk == cxt->totalchunks - 1)
++		nscankeys = 1;
++	else if (cxt->startchunk == cxt->endchunk)
++	{
++		ScanKeyInit(&cxt->toastkey[1],
++					(AttrNumber) 2,
++					BTEqualStrategyNumber, F_INT4EQ,
++					Int32GetDatum(cxt->startchunk));
++		nscankeys = 2;
++	}
++	else
++	{
++		ScanKeyInit(&cxt->toastkey[1],
++					(AttrNumber) 2,
++					BTGreaterEqualStrategyNumber, F_INT4GE,
++					Int32GetDatum(cxt->startchunk));
++		nscankeys = 2;
++
++		if (cxt->endchunk >= 0)
++		{
++			ScanKeyInit(&cxt->toastkey[2],
++						(AttrNumber) 2,
++						BTLessEqualStrategyNumber, F_INT4LE,
++						Int32GetDatum(cxt->endchunk));
++			nscankeys = 3;
++		}
++	}
++
++	/*
++	 * Prepare for scan.
++	 *
++	 * Find all the chunks.  (We don't actually care whether we see them in
++	 * sequence or not, but since we've already locked the index we might as
++	 * well use systable_beginscan_ordered.)
++	 */
++	cxt->toastscan = systable_beginscan_ordered(cxt->toastrel,
++												cxt->toastidxs[cxt->valid_index],
++												get_toast_snapshot(),
++												nscankeys,
++												cxt->toastkey);
++}
++
++/* End scan, close relation and indexes. */
++static void
++toast_free_context(ToastExtContext *cxt, LOCKMODE lockmode)
++{
++	if (cxt->toastscan)
++		systable_endscan_ordered(cxt->toastscan);
++	toast_close_indexes(cxt->toastidxs, cxt->num_indexes, lockmode);
++	table_close(cxt->toastrel, lockmode);
++}
++
++/* ----------
++ * toast_save_datum -
++ *
++ *	Save one single datum into the secondary relation and return
++ *	a Datum reference for it.
++ *
++ * rel: the main relation we're working with (not the toast rel!)
++ * value: datum to be pushed to toast storage
++ * oldexternal: if not NULL, toast pointer previously representing the datum
++ * options: options to be passed to heap_insert() for toast rows
++ * ----------
++ */
++Datum
++toast_save_datum_ext(Relation rel, Oid toastrelid, Oid toasteroid, Datum value,
++					 struct varlena *oldexternal, int options, int attnum,
++					 void *chunk_header, int chunk_header_size)
++{
++	ToastExtContext cxt;
++	struct varlena *result;
++	struct varatt_external toast_pointer;
++	char	   *data_p;
++	int32		data_todo;
++	Pointer		dval = DatumGetPointer(value);
++
++	Assert(!(VARATT_IS_EXTERNAL(DatumGetPointer(value))));
++
++	Assert(OidIsValid(toastrelid));
++
++	/*
++	 * Open the toast relation and its indexes.  We can use the index to check
++	 * uniqueness of the OID we assign to the toasted item, even though it has
++	 * additional columns besides OID.
++	 */
++	toast_init_context(&cxt, toastrelid, InvalidOid, RowExclusiveLock,
++					   0, 0, 0, chunk_header_size, NULL, 0);
++
++	/*
++	 * Get the data pointer and length, and compute va_rawsize and va_extinfo.
++	 *
++	 * va_rawsize is the size of the equivalent fully uncompressed datum, so
++	 * we have to adjust for short headers.
++	 *
++	 * va_extinfo stored the actual size of the data payload in the toast
++	 * records and the compression method in first 2 bits if data is
++	 * compressed.
++	 */
++	if (VARATT_IS_SHORT(dval))
++	{
++		data_p = VARDATA_SHORT(dval);
++		data_todo = VARSIZE_SHORT(dval) - VARHDRSZ_SHORT;
++		toast_pointer.va_rawsize = data_todo + VARHDRSZ;	/* as if not short */
++		toast_pointer.va_extinfo = data_todo;
++	}
++	else if (VARATT_IS_COMPRESSED(dval))
++	{
++		data_p = VARDATA(dval);
++		data_todo = VARSIZE(dval) - VARHDRSZ;
++		/* rawsize in a compressed datum is just the size of the payload */
++		toast_pointer.va_rawsize = VARDATA_COMPRESSED_GET_EXTSIZE(dval) + VARHDRSZ;
++
++		/* set external size and compression method */
++		VARATT_EXTERNAL_SET_SIZE_AND_COMPRESS_METHOD(toast_pointer, data_todo,
++													 VARDATA_COMPRESSED_GET_COMPRESS_METHOD(dval));
++		/* Assert that the numbers look like it's compressed */
++		Assert(VARATT_EXTERNAL_IS_COMPRESSED(toast_pointer));
++	}
++	else
++	{
++		data_p = VARDATA(dval);
++		data_todo = VARSIZE(dval) - VARHDRSZ;
++		toast_pointer.va_rawsize = VARSIZE(dval);
++		toast_pointer.va_extinfo = data_todo;
++	}
++
++	/*
++	 * Insert the correct table OID into the result TOAST pointer.
++	 *
++	 * Normally this is the actual OID of the target toast table, but during
++	 * table-rewriting operations such as CLUSTER, we have to insert the OID
++	 * of the table's real permanent toast table instead.  rd_toastoid is set
++	 * if we have to substitute such an OID.
++	 */
++	if (OidIsValid(rel->rd_toastoid))
++		toast_pointer.va_toastrelid = rel->rd_toastoid;
++	else
++		toast_pointer.va_toastrelid = toastrelid;
++
++	/*
++	 * Choose an OID to use as the value ID for this toast value.
++	 *
++	 * Normally we just choose an unused OID within the toast table.  But
++	 * during table-rewriting operations where we are preserving an existing
++	 * toast table OID, we want to preserve toast value OIDs too.  So, if
++	 * rd_toastoid is set and we had a prior external value from that same
++	 * toast table, re-use its value ID.  If we didn't have a prior external
++	 * value (which is a corner case, but possible if the table's attstorage
++	 * options have been changed), we have to pick a value ID that doesn't
++	 * conflict with either new or existing toast value OIDs.
++	 */
++	if (!OidIsValid(rel->rd_toastoid))
++	{
++		/* normal case: just choose an unused OID */
++		toast_pointer.va_valueid =
++			GetNewOidWithIndex(cxt.toastrel,
++							   RelationGetRelid(cxt.toastidxs[cxt.valid_index]),
++							   (AttrNumber) 1);
++	}
++	else
++	{
++		/*
++		 * We can't reuse and share value ids because of possible
++		 * existence of multiple versions of the chunks.
++		 */
++#if 0
++		/* rewrite case: check to see if value was in old toast table */
++		toast_pointer.va_valueid = InvalidOid;
++
++		if (oldexternal != NULL)
++		{
++			struct varatt_external old_toast_pointer;
++
++			Assert(VARATT_IS_EXTERNAL_ONDISK(oldexternal) || VARATT_IS_CUSTOM(oldexternal));
++
++			/* Must copy to access aligned fields */
++			VARATT_EXTERNAL_GET_POINTER(old_toast_pointer, oldexternal);
++
++			if (old_toast_pointer.va_toastrelid == rel->rd_toastoid)
++			{
++				/* This value came from the old toast table; reuse its OID */
++				toast_pointer.va_valueid = old_toast_pointer.va_valueid;
++
++				/*
++				 * There is a corner case here: the table rewrite might have
++				 * to copy both live and recently-dead versions of a row, and
++				 * those versions could easily reference the same toast value.
++				 * When we copy the second or later version of such a row,
++				 * reusing the OID will mean we select an OID that's already
++				 * in the new toast table.  Check for that, and if so, just
++				 * fall through without writing the data again.
++				 *
++				 * While annoying and ugly-looking, this is a good thing
++				 * because it ensures that we wind up with only one copy of
++				 * the toast value when there is only one copy in the old
++				 * toast table.  Before we detected this case, we'd have made
++				 * multiple copies, wasting space; and what's worse, the
++				 * copies belonging to already-deleted heap tuples would not
++				 * be reclaimed by VACUUM.
++				 */
++				if (toastrel_valueid_exists(cxt.toastrel,
++											toast_pointer.va_valueid))
++				{
++					/* Match, so short-circuit the data storage loop below */
++					data_todo = 0;
++				}
++			}
++		}
++
++		if (toast_pointer.va_valueid == InvalidOid)
++#endif
++		{
++
++			/*
++			 * new value; must choose an OID that doesn't conflict in either
++			 * old or new toast table
++			 */
++			do
++			{
++				toast_pointer.va_valueid =
++					GetNewOidWithIndex(cxt.toastrel,
++									   RelationGetRelid(cxt.toastidxs[cxt.valid_index]),
++									   (AttrNumber) 1);
++			} while (toastid_valueid_exists(rel->rd_toastoid,
++											toast_pointer.va_valueid));
++		}
++	}
++
++	cxt.valueid = toast_pointer.va_valueid;
++
++	toast_write_slice(&cxt, 0, data_todo, data_p, options, chunk_header);
++
++	/*
++	 * Done - close toast relation and its indexes but keep the lock until
++	 * commit, so as a concurrent reindex done directly on the toast relation
++	 * would be able to wait for this transaction.
++	 */
++	toast_free_context(&cxt, NoLock);
++
++	/*
++	 * Create the TOAST pointer value that we'll return
++	 */
++	result = (struct varlena *) palloc(TOAST_POINTER_SIZE);
++	SET_VARTAG_EXTERNAL(result, VARTAG_ONDISK);
++	memcpy(VARDATA_EXTERNAL(result), &toast_pointer, sizeof(toast_pointer));
++
++	return PointerGetDatum(result);
++}
++
++/* Fetch chunk attributes: chunk_id, chunk_seq, chunk_data */
++static void
++toast_extract_chunk_fields(Relation toastrel, TupleDesc toasttupDesc,
++						   Oid valueid, HeapTuple ttup, int32 *seqno,
++						   char **chunkdata, int *chunksize)
++{
++	Pointer		chunk;
++	bool		isnull;
++
++	/*
++	 * Have a chunk, extract the sequence number and the data
++	 */
++	*seqno = DatumGetInt32(fastgetattr(ttup, 2, toasttupDesc, &isnull));
++	Assert(!isnull);
++
++	chunk = DatumGetPointer(fastgetattr(ttup, 3, toasttupDesc, &isnull));
++	Assert(!isnull);
++
++	if (!VARATT_IS_EXTENDED(chunk))
++	{
++		*chunksize = VARSIZE(chunk) - VARHDRSZ;
++		*chunkdata = VARDATA(chunk);
++	}
++	else if (VARATT_IS_SHORT(chunk))
++	{
++		/* could happen due to heap_form_tuple doing its thing */
++		*chunksize = VARSIZE_SHORT(chunk) - VARHDRSZ_SHORT;
++		*chunkdata = VARDATA_SHORT(chunk);
++	}
++	else
++	{
++		/* should never happen */
++		elog(ERROR, "found toasted toast chunk for toast value %u in %s",
++			 valueid, RelationGetRelationName(toastrel));
++		*chunksize = 0;		/* keep compiler quiet */
++		*chunkdata = NULL;
++	}
++}
++
++/*
++ * Check if toast chunk was aborted.
++ *
++ * We always need to skip such chunks, other possibly visible chunks
++ * are checked by ToastChunkVisibilityCheck.
++ */
++static bool
++toast_tuple_is_aborted(HeapTupleHeader htup)
++{
++	TransactionId xmin;
++
++	if (HeapTupleHeaderXminCommitted(htup))
++		return false;
++
++	if (HeapTupleHeaderXminInvalid(htup))
++		return true;	/* aborted or crashed */
++
++	xmin = HeapTupleHeaderGetXmin(htup);
++
++	Assert(!HeapTupleHeaderXminInvalid(htup));
++
++	if (TransactionIdIsInProgress(xmin)) /* FIXME TransactionIdIsCurrentTransactionId(xmin) */
++		return false;
++
++	if (TransactionIdDidCommit(xmin))
++		return false;
++
++	return true;	/* TransactionIdDidAbort(xmin) or crashed */
++}
++
++static void
++toast_report_missing_chunk(ToastExtContext *cxt, int32 expectedchunk)
++{
++	ereport(ERROR,
++			(errcode(ERRCODE_DATA_CORRUPTED),
++			 errmsg_internal("missing chunk number %d for toast value %u in %s",
++							 expectedchunk, cxt->valueid,
++							 RelationGetRelationName(cxt->toastrel))));
++}
++
++/* Fetch next visible chunk from scan */
++static bool
++toast_fetch_next_chunk(ToastExtContext *cxt, char **chunkdata_ver,
++					   int32 *chunksize_ver, ItemPointer chunk_tid)
++{
++	TupleDesc	toasttupDesc = cxt->toastrel->rd_att;
++	HeapTuple	ttup;
++	bool		versioned = cxt->chunk_header_size != 0;
++	int32		curchunk;
++	int32		expected_size;
++	bool 		have_chunk = false;
++
++	/*
++	 * Catalog snapshots can be returned by GetOldestSnapshot() even if not
++	 * registered or active. That easily hides bugs around not having a
++	 * snapshot set up - most of the time there is a valid catalog snapshot.
++	 * So additionally insist that the current snapshot is registered or
++	 * active.
++	 * Read the chunks by index
++	 *
++	 * The index is on (valueid, chunkidx) so they will come in order
++	 */
++	while ((ttup = systable_getnext_ordered(cxt->toastscan, ForwardScanDirection)) != NULL)
++	{
++		char	   *chunkdata;
++		int32		chunksize;
++
++		/* Have a chunk, extract the sequence number and the data */
++		toast_extract_chunk_fields(cxt->toastrel, toasttupDesc, cxt->valueid, ttup,
++								   &curchunk, &chunkdata, &chunksize);
++
++		if (versioned)
++		{
++			/* Skip aborted chunks */
++			if (toast_tuple_is_aborted(ttup->t_data))	// FIXME move upper
++				continue;
++
++			/*
++			 * This is *not* MVCC visibility. This is special chunk visibility
++			 * based on version numbers located at the beginning of the chunks.
++			 */
++			if (!cxt->visibility_check(cxt->toastscan, cxt->attrversion,
++									   &chunkdata, &chunksize))
++				continue;
++
++			have_chunk = true;
++
++			chunkdata += cxt->chunk_header_size;
++			chunksize -= cxt->chunk_header_size;
++		}
++
++		*chunkdata_ver = chunkdata;
++		*chunksize_ver = chunksize;
++
++		if (chunk_tid)
++			*chunk_tid = ttup->t_self;
++
++		/*
++		* Some checks on the data we've found
++		*/
++		if (curchunk != cxt->expectedchunk)
++			ereport(ERROR,
++					(errcode(ERRCODE_DATA_CORRUPTED),
++					errmsg_internal("unexpected chunk number %d (expected %d) for toast value %u in %s",
++									curchunk, cxt->expectedchunk, cxt->valueid,
++									RelationGetRelationName(cxt->toastrel))));
++
++		if (curchunk > cxt->endchunk)
++			ereport(ERROR,
++					(errcode(ERRCODE_DATA_CORRUPTED),
++					errmsg_internal("unexpected chunk number %d (out of range %d..%d) for toast value %u in %s",
++									curchunk,
++									cxt->startchunk, cxt->endchunk, cxt->valueid,
++									RelationGetRelationName(cxt->toastrel))));
++
++		expected_size = curchunk < cxt->totalchunks - 1 ? cxt->chunk_data_size
++			: cxt->total_size - ((cxt->totalchunks - 1) * cxt->chunk_data_size);
++
++		Assert(*chunksize_ver == expected_size);
++
++		if (*chunksize_ver != expected_size)
++			ereport(ERROR,
++					(errcode(ERRCODE_DATA_CORRUPTED),
++					errmsg_internal("unexpected chunk size %d (expected %d) in chunk %d of %d for toast value %u in %s",
++									*chunksize_ver, expected_size,
++									curchunk, cxt->totalchunks, cxt->valueid,
++									RelationGetRelationName(cxt->toastrel))));
++
++		cxt->expectedchunk++;
++
++		return true;
++	}
++
++	if (have_chunk)
++	{
++		/*
++		 * Final checks that we successfully fetched the datum
++		 */
++		if (cxt->expectedchunk != (cxt->endchunk + 1))
++			toast_report_missing_chunk(cxt, cxt->expectedchunk);
++	}
++
++	return false;
++}
++
++/*
++ * Fetch a TOAST slice from a toast table.
++ *
++ * toastrel is the relation from which chunks are to be fetched.
++ * valueid identifies the TOAST value from which chunks are being fetched.
++ * attrsize is the total size of the TOAST value.
++ * slice_offset is the byte offset within the TOAST value from which to fetch.
++ * slice_length is the number of bytes to be fetched from the TOAST value.
++ * result is the varlena into which the results should be written.
++ */
++void
++toast_fetch_toast_slice(Oid toastrelid, Oid valueid,
++						struct varlena *attr, int32 attrsize,
++						int32 slice_offset, int32 slice_length,
++						struct varlena *result, int32 chunk_header_size,
++						ToastChunkVisibilityCheck visibility_check,
++						AppendableToastVersion attrversion)
++{
++	ToastExtContext cxt;
++	char	   *chunk_data;
++	int			chunk_size;
++
++	/* Open relation and indexes, start scan */
++	toast_init_context(&cxt, toastrelid, valueid, AccessShareLock,
++					   slice_offset, slice_offset + slice_length, attrsize,
++					   chunk_header_size, visibility_check, attrversion);
++
++	while (toast_fetch_next_chunk(&cxt, &chunk_data, &chunk_size, NULL))
++	{
++		/* Copy the data into proper place in our result */
++		int32		chunk_offset = (cxt.expectedchunk - 1) * cxt.chunk_data_size;
++		int32		copy_start;
++		int32		copy_end;
++
++		/* Skip unrelated chunk (should not happen) */
++		if (slice_offset >= chunk_offset + chunk_size ||
++			slice_offset + slice_length <= chunk_offset)
++			elog(ERROR, "toast_fetch_next_chunk returned unrelated chunk for toast value %u in %s",
++				 valueid, get_rel_name(toastrelid));
++
++		copy_start = Max(0, slice_offset - chunk_offset);
++		copy_end = Min(chunk_size, slice_offset + slice_length - chunk_offset);
++
++		memcpy(VARDATA(result) +
++			   chunk_offset - slice_offset + copy_start,
++			   chunk_data + copy_start,
++			   copy_end - copy_start);
++	}
++
++	/* End scan and close indexes */
++	toast_free_context(&cxt, AccessShareLock);
++}
++
++/* Rewrite some chunks and/or append new chunks */
++void
++toast_update_datum(Datum value,
++				   void *slice_data, int slice_offset, int slice_length,
++				   void *chunk_header, int chunk_header_size,
++				   ToastChunkVisibilityCheck visibility_check,
++				   AppendableToastVersion attrversion, int options)
++{
++	ToastExtContext cxt;
++	struct varlena *attr = (struct varlena *) DatumGetPointer(value);
++	struct varatt_external toast_pointer;
++	int32		total_size;
++
++	Assert(VARATT_IS_EXTERNAL_ONDISK(attr) || VARATT_IS_CUSTOM(attr));
++
++	/* Must copy to access aligned fields */
++	VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
++
++	/* Data stored uncompressed */
++	total_size = VARATT_EXTERNAL_GET_EXTSIZE(toast_pointer);
++	Assert(toast_pointer.va_rawsize == total_size + VARHDRSZ);
++
++	/* Open the toast relation and its indexes */
++	toast_init_context(&cxt,
++					   toast_pointer.va_toastrelid,
++					   toast_pointer.va_valueid, RowExclusiveLock,
++					   slice_offset, slice_offset + slice_length, total_size,
++					   chunk_header_size, visibility_check, attrversion);
++
++	/* Update/append chunks */
++	toast_write_slice(&cxt, slice_offset, slice_length, slice_data,
++					  options, chunk_header);
++
++	/* End scan and close indexes. */
++	toast_free_context(&cxt, NoLock);
++}
++
++/* Subroutine for toast_save_datum_ext() and toast_update_datum() */
++static void
++toast_write_slice(ToastExtContext *cxt, int32 slice_offset,
++				  int32 slice_length, char *slice_data, int options,
++				  void *chunk_header)
++{
++	Relation	toastrel = cxt->toastrel;
++	CommandId	mycid = GetCurrentCommandId(true);
++	TupleDesc	toasttupDesc = toastrel->rd_att;
++	union
++	{
++		struct varlena hdr;
++		/* this is to make the union big enough for a chunk: */
++		char		data[TOAST_MAX_CHUNK_SIZE + VARHDRSZ];
++		/* ensure union is aligned well enough: */
++		int32		align_it;
++	}			chunk_data;
++	int32		max_chunk_size = cxt->chunk_data_size;
++	int32		chunk_size;
++	int32		chunk_seq = slice_offset / max_chunk_size;
++	int32		chunk_offset = chunk_seq * max_chunk_size;
++	int32		last_old_chunk_seq = (cxt->total_size - 1) / max_chunk_size;
++	Datum		t_values[3];
++	bool		t_isnull[3];
++	TU_UpdateIndexes upd_idxs = TU_All;
++
++	/*
++	 * Initialize constant parts of the tuple data
++	 */
++	t_values[0] = ObjectIdGetDatum(cxt->valueid);
++	t_values[2] = PointerGetDatum(&chunk_data);
++	t_isnull[0] = false;
++	t_isnull[1] = false;
++	t_isnull[2] = false;
++
++	/*
++	 * Split up the item into chunks
++	 */
++	while (slice_length > 0)
++	{
++		HeapTuple	toasttup;
++		ItemPointerData old_tid = {0};
++
++		int32		old_chunk_size = chunk_offset >= cxt->total_size ? 0 :
++			Min(max_chunk_size, cxt->total_size - chunk_offset);
++
++		int32		chunk_slice_start = slice_offset <= chunk_offset ?
++			0 : slice_offset - chunk_offset;
++
++		int32		copied_slice_size =
++			Min(max_chunk_size - chunk_slice_start, slice_length);
++
++		bool		rewrite_chunk =
++			(slice_offset > chunk_offset &&
++			 slice_offset < chunk_offset + max_chunk_size) ||
++			slice_length < old_chunk_size;
++
++		bool		is_update = cxt->toastscan && chunk_seq <= last_old_chunk_seq;
++
++		CHECK_FOR_INTERRUPTS();
++
++		/* Fetch old tuple and copy its data */
++		if (is_update)
++		{
++			int32		old_chunk_size_2;
++			char	   *old_chunk_data;
++			bool		old_chunk_found =
++				toast_fetch_next_chunk(cxt, &old_chunk_data, &old_chunk_size_2, &old_tid);
++
++			if (!old_chunk_found)
++				toast_report_missing_chunk(cxt, chunk_seq);
++
++			Assert(old_chunk_size == old_chunk_size_2);
++
++			if (rewrite_chunk)
++				memcpy(VARDATA(&chunk_data) + cxt->chunk_header_size,
++					   old_chunk_data, old_chunk_size_2);
++		}
++
++		/*
++		 * Calculate the size of this chunk
++		 */
++		copied_slice_size = Min(max_chunk_size - chunk_slice_start, slice_length);
++		chunk_size = Max(old_chunk_size, chunk_slice_start + copied_slice_size);
++
++		/*
++		 * Build a tuple and store it
++		 */
++		t_values[1] = Int32GetDatum(chunk_seq++);
++		SET_VARSIZE(&chunk_data, chunk_size + cxt->chunk_header_size + VARHDRSZ);
++		if (cxt->chunk_header_size > 0)
++			memcpy(VARDATA(&chunk_data), chunk_header, cxt->chunk_header_size);
++		memcpy(VARDATA(&chunk_data) + chunk_slice_start + cxt->chunk_header_size, slice_data, copied_slice_size);
++		toasttup = heap_form_tuple(toasttupDesc, t_values, t_isnull);
++
++		if (is_update)
++		{
++			TM_Result	result;
++			TM_FailureData tmfd;
++			LockTupleMode lockmode;
++
++			result = heap_update(toastrel, &old_tid, toasttup,
++								 mycid, 0, InvalidSnapshot, true,
++								 &tmfd, &lockmode, &upd_idxs);
++
++			switch (result)
++			{
++				case TM_Ok:
++					/* done successfully */
++					break;
++
++				case TM_SelfModified:
++					elog(ERROR, "TOAST tuple already updated by self");
++					break;
++
++				case TM_Updated:
++					elog(ERROR, "TOAST tuple concurrently updated");
++					break;
++
++				case TM_Deleted:
++					elog(ERROR, "TOAST tuple concurrently deleted");
++					break;
++
++				default:
++					elog(ERROR, "unrecognized heap_update status: %u", result);
++					break;
++			}
++		}
++		else
++			heap_insert(toastrel, toasttup, mycid, options, NULL);
++
++
++		if (!HeapTupleIsHeapOnly(toasttup))
++		/*
++		 * Create the index entry.  We cheat a little here by not using
++		 * FormIndexDatum: this relies on the knowledge that the index columns
++		 * are the same as the initial columns of the table for all the
++		 * indexes.  We also cheat by not providing an IndexInfo: this is okay
++		 * for now because btree doesn't need one, but we might have to be
++		 * more honest someday.
++		 *
++		 * Note also that there had better not be any user-created index on
++		 * the TOAST table, since we don't bother to update anything else.
++		 */
++		for (int i = 0; i < cxt->num_indexes; i++)
++		{
++			/* Only index relations marked as ready can be updated */
++			if (cxt->toastidxs[i]->rd_index->indisready)
++				index_insert(cxt->toastidxs[i], t_values, t_isnull,
++							 &(toasttup->t_self),
++							 toastrel,
++							 cxt->toastidxs[i]->rd_index->indisunique ?
++							 UNIQUE_CHECK_YES : UNIQUE_CHECK_NO,
++							 false, NULL);
++		}
++
++		/* Free memory */
++		heap_freetuple(toasttup);
++
++		/* Move on to next chunk */
++		chunk_offset += chunk_size;
++		slice_length -= copied_slice_size;
++		slice_data += copied_slice_size;
++	}
++}
++
++/* Delete all visible toast chunks */
++void
++toast_delete_datum_ext(Datum value, bool is_speculative,
++					   int32 chunk_header_size,
++					   ToastChunkVisibilityCheck visibility_check,
++					   AppendableToastVersion attrversion)
++{
++	ToastExtContext cxt;
++	struct varlena *attr = (struct varlena *) DatumGetPointer(value);
++	struct varatt_external toast_pointer;
++	ItemPointerData chunk_tid;
++	char	   *chunk_data;
++	int32		chunk_size;
++	int32		total_size;
++
++	if (!VARATT_IS_EXTERNAL_ONDISK(attr))
++		return;
++
++	/* Must copy to access aligned fields */
++	VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
++
++	/* Data is stored ucompressed */
++	total_size = VARATT_EXTERNAL_GET_EXTSIZE(toast_pointer);
++	Assert(toast_pointer.va_rawsize == total_size + VARHDRSZ);
++
++	/*
++	 * Open the toast relation and its indexes
++	 */
++	toast_init_context(&cxt,
++					   toast_pointer.va_toastrelid,
++					   toast_pointer.va_valueid,
++					   RowExclusiveLock,
++					   0, total_size, total_size,
++					   chunk_header_size, visibility_check, attrversion);
++
++	/*
++	 * Find all the chunks.  (We don't actually care whether we see them in
++	 * sequence or not, but since we've already locked the index we might as
++	 * well use systable_beginscan_ordered.)
++	 */
++	while (toast_fetch_next_chunk(&cxt, &chunk_data, &chunk_size, &chunk_tid))
++	{
++		/* Have a chunk, delete it */
++		if (is_speculative)
++			heap_abort_speculative(cxt.toastrel, &chunk_tid);
++		else
++			simple_heap_delete(cxt.toastrel, &chunk_tid);
++	}
++
++	/*
++	 * End scan and close relations but keep the lock until commit, so as a
++	 * concurrent reindex done directly on the toast relation would be able to
++	 * wait for this transaction.
++	 */
++	toast_free_context(&cxt, NoLock);
++}
+diff --git a/contrib/bytea_toaster/toast_extended.h b/contrib/bytea_toaster/toast_extended.h
+new file mode 100644
+index 00000000000..61a328c9b0a
+--- /dev/null
++++ b/contrib/bytea_toaster/toast_extended.h
+@@ -0,0 +1,51 @@
++/*-------------------------------------------------------------------------
++ *
++ * toast_extended.h
++ *	  Internal definitions for the bytea appendable toaster.
++ *
++ * Copyright (c) 2000-2022, PostgreSQL Global Development Group
++ * Copyright (c) 2016-2023, Postgres Professional
++ *
++ * contrib/bytea_toaster/toast_extended.h
++ *
++ *-------------------------------------------------------------------------
++ */
++#ifndef TOAST_EXTENDED_H
++#define TOAST_EXTENDED_H
++
++#include "postgres.h"
++
++#include "utils/rel.h"
++#include "storage/itemptr.h"
++
++typedef uint64 AppendableToastVersion;
++
++typedef bool (*ToastChunkVisibilityCheck)(SysScanDesc toastscan, AppendableToastVersion attrversion,
++										  char **chunkdata, int32 *chunksize);
++
++extern Datum toast_save_datum_ext(Relation rel, Oid toastrelid, Oid toasteroid, Datum value,
++								  struct varlena *oldexternal, int options, int attnum,
++								  void *chunk_header, int chunk_header_size);
++
++extern void
++toast_fetch_toast_slice(Oid toastrelid, Oid valueid,
++						struct varlena *attr, int32 attrsize,
++						int32 sliceoffset, int32 slicelength,
++						struct varlena *result, int32 header_size,
++						ToastChunkVisibilityCheck visibility_check,
++						AppendableToastVersion attrversion);
++
++extern void
++toast_update_datum(Datum value,
++				   void *slice_data, int slice_offset, int slice_length,
++				   void *chunk_header, int chunk_header_size,
++				   ToastChunkVisibilityCheck visibility_check,
++				   AppendableToastVersion attrversion, int options);
++
++extern void
++toast_delete_datum_ext(Datum value, bool is_speculative,
++					   int32 header_size,
++					   ToastChunkVisibilityCheck visibility_check,
++					   AppendableToastVersion attrversion);
++
++#endif							/* TOAST_EXTENDED_H */
+-- 
+2.43.0
+

@@ -1,0 +1,39 @@
+From a7bef9eb6a7624685ed77d669cff9928a5fa63a6 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Fri, 12 Aug 2016 03:12:49 +0400
+Subject: [PATCH 021/127] Extract lex_peek_value()
+
+---
+ src/common/jsonapi.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/common/jsonapi.c b/src/common/jsonapi.c
+index fefd1d24d9..edb1bdbb81 100644
+--- a/src/common/jsonapi.c
++++ b/src/common/jsonapi.c
+@@ -72,6 +72,22 @@ lex_peek(JsonLexContext *lex)
+ 	return lex->token_type;
+ }
+ 
++static inline char *
++lex_peek_value(JsonLexContext *lex)
++{
++	if (lex->token_type == JSON_TOKEN_STRING)
++		return lex->strval ? pstrdup(lex->strval->data) : NULL;
++	else
++	{
++		int			len = (lex->token_terminator - lex->token_start);
++		char	   *tokstr = palloc(len + 1);
++
++		memcpy(tokstr, lex->token_start, len);
++		tokstr[len] = '\0';
++		return tokstr;
++	}
++}
++
+ /*
+  * lex_expect
+  *
+-- 
+2.43.0
+

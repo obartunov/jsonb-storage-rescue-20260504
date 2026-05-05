@@ -1,0 +1,114 @@
+From e70f4620a98ac73131721ca3139347a4f0f934b2 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Wed, 26 Jan 2022 22:16:44 +0300
+Subject: [PATCH 049/127] Add buf parameter to JsonToCString()
+
+---
+ src/backend/utils/adt/jsonb.c     | 10 ++++------
+ src/backend/utils/adt/jsonfuncs.c | 13 +++++--------
+ src/include/utils/json_generic.h  |  2 +-
+ 3 files changed, 10 insertions(+), 15 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonb.c b/src/backend/utils/adt/jsonb.c
+index c2fe1e4f6c..4d881df2e4 100644
+--- a/src/backend/utils/adt/jsonb.c
++++ b/src/backend/utils/adt/jsonb.c
+@@ -111,7 +111,7 @@ jsonb_out(PG_FUNCTION_ARGS)
+ 	Jsonb	   *jb = PG_GETARG_JSONB_P(0);
+ 	char	   *out;
+ 
+-	out = JsonToCString(JsonbRoot(jb));
++	out = JsonToCString(JsonbRoot(jb), NULL);
+ 
+ 	PG_RETURN_CSTRING(out);
+ }
+@@ -129,7 +129,7 @@ jsonb_send(PG_FUNCTION_ARGS)
+ 	StringInfo	jtext = makeStringInfo();
+ 	int			version = 1;
+ 
+-	(void) JsonbToCString(jtext, JsonbRoot(jb), JsonbGetSize(jb));
++	(void) JsonToCString(JsonbRoot(jb), jtext);
+ 
+ 	pq_begintypsend(&buf);
+ 	pq_sendint8(&buf, version);
+@@ -522,8 +522,7 @@ JsonbToCStringWorker(StringInfo out, JsonbContainer *in, int estimated_len, bool
+ 				{
+ 					first = false;
+ 					if (v.type == jbvBinary)
+-						JsonbToCString(out, v.val.binary.data,
+-									   v.val.binary.data->len);
++						JsonToCString(v.val.binary.data, out);
+ 					else
+ 						jsonb_put_escaped_value(out, &v);
+ 				}
+@@ -548,8 +547,7 @@ JsonbToCStringWorker(StringInfo out, JsonbContainer *in, int estimated_len, bool
+ 					add_indent(out, use_indent, level);
+ 
+ 				if (v.type == jbvBinary)
+-					JsonbToCString(out, v.val.binary.data,
+-								   v.val.binary.data->len);
++					JsonToCString(v.val.binary.data, out);
+ 				else
+ 					jsonb_put_escaped_value(out, &v);
+ 				break;
+diff --git a/src/backend/utils/adt/jsonfuncs.c b/src/backend/utils/adt/jsonfuncs.c
+index 495a2fe7d1..dd8b0d775f 100644
+--- a/src/backend/utils/adt/jsonfuncs.c
++++ b/src/backend/utils/adt/jsonfuncs.c
+@@ -1501,9 +1501,8 @@ jsonb_get_element(Jsonb *jb, Datum *path, int npath, bool *isnull, bool as_text)
+ 	{
+ 		if (as_text)
+ 		{
+-			return PointerGetDatum(cstring_to_text(JsonbToCString(NULL,
+-																  container,
+-																  JsonbGetSize(jb))));
++			return PointerGetDatum(cstring_to_text(JsonToCStringExt(NULL, container,
++																	JsonbGetSize(jb))));
+ 		}
+ 		else
+ 		{
+@@ -1770,8 +1769,7 @@ JsonbValueAsText(JsonbValue *v)
+ 				StringInfoData jtext;
+ 
+ 				initStringInfo(&jtext);
+-				(void) JsonbToCString(&jtext, v->val.binary.data,
+-									  v->val.binary.data->len);
++				(void) JsonToCString(v->val.binary.data, &jtext);
+ 
+ 				return cstring_to_text_with_len(jtext.data, jtext.len);
+ 			}
+@@ -2921,7 +2919,7 @@ populate_scalar(ScalarIOData *io, Oid typid, int32 typmod, JsValue *jsv)
+ 			 */
+ 			Jsonb	   *jsonb = JsonbValueToJsonb(jbv);
+ 
+-			str = JsonbToCString(NULL, &jsonb->root, -1);
++			str = JsonToCString(&jsonb->root, NULL);
+ 		}
+ 		else if (jbv->type == jbvString)	/* quotes are stripped */
+ 			str = pnstrdup(jbv->val.string.val, jbv->val.string.len);
+@@ -2931,8 +2929,7 @@ populate_scalar(ScalarIOData *io, Oid typid, int32 typmod, JsValue *jsv)
+ 			str = DatumGetCString(DirectFunctionCall1(numeric_out,
+ 													  PointerGetDatum(jbv->val.numeric)));
+ 		else if (jbv->type == jbvBinary)
+-			str = JsonbToCString(NULL, jbv->val.binary.data,
+-								 jbv->val.binary.data->len);
++			str = JsonToCString(jbv->val.binary.data, NULL);
+ 		else
+ 			elog(ERROR, "unrecognized jsonb type: %d", (int) jbv->type);
+ 	}
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index ee6852c33e..3e1ffdd221 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -258,7 +258,7 @@ extern char *JsonbToCStringRaw(StringInfo out, JsonContainer *in,
+ extern char *JsonbToCStringIndent(StringInfo out, JsonContainer *in,
+ 					 int estimated_len);
+ 
+-#define JsonToCString(jc)	JsonToCStringExt(NULL, jc, (jc)->len)
++#define JsonToCString(jc, buf)	((jc)->ops->toString(buf, jc, (jc)->len))
+ 
+ #define JsonToCStringExt(out, in, estimated_len) \
+ 	((*(in)->ops->toString)(out, in, estimated_len))
+-- 
+2.43.0
+

@@ -1,0 +1,45 @@
+From 4a881f994c6554218f3351a6549f0c2cbcfbef89 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Fri, 29 Jul 2016 14:16:36 +0300
+Subject: [PATCH 016/127] Use pushSingleScalarJsonbValue() in
+ JsonbValueToJsonb()
+
+---
+ src/backend/utils/adt/jsonb_util.c | 14 +++-----------
+ 1 file changed, 3 insertions(+), 11 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index e0e05fd47b..c92e688138 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -109,6 +109,8 @@ static void uniqueifyJsonbObject(JsonbValue *object, bool unique_keys,
+ static JsonbValue *pushJsonbValueScalar(JsonbParseState **pstate,
+ 										JsonbIteratorToken seq,
+ 										JsonbValue *scalarVal);
++static JsonbValue *pushSingleScalarJsonbValue(JsonbParseState **pstate,
++											  JsonbValue *jbval);
+ 
+ void
+ JsonbToJsonbValue(Jsonb *jsonb, JsonbValue *val)
+@@ -139,17 +141,7 @@ JsonbValueToJsonb(JsonbValue *val)
+ 	{
+ 		/* Scalar value */
+ 		JsonbParseState *pstate = NULL;
+-		JsonbValue *res;
+-		JsonbValue	scalarArray;
+-
+-		scalarArray.type = jbvArray;
+-		scalarArray.val.array.rawScalar = true;
+-		scalarArray.val.array.nElems = 1;
+-
+-		pushJsonbValue(&pstate, WJB_BEGIN_ARRAY, &scalarArray);
+-		pushJsonbValue(&pstate, WJB_ELEM, val);
+-		res = pushJsonbValue(&pstate, WJB_END_ARRAY, NULL);
+-
++		JsonbValue *res = pushSingleScalarJsonbValue(&pstate, val);
+ 		out = convertToJsonb(res);
+ 	}
+ 	else if (val->type == jbvObject || val->type == jbvArray)
+-- 
+2.43.0
+

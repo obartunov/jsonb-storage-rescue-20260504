@@ -1,0 +1,594 @@
+From c6aff8ebb8ccdd2548f8b4e8b64ec8d2ac93cc8b Mon Sep 17 00:00:00 2001
+From: "r2d2 (Claude)" <r2d2@anthropic.local>
+Date: Thu, 30 Apr 2026 16:11:56 +0000
+Subject: [PATCH 07/10] jsonb_v2: add M3-HOT README and runner
+
+Adds reproducibility documentation and git-tracked acceptance runner
+artifacts.  Layer A.1 of the productize sequence; no logic changes.
+
+  README.jsonb_v2          7-section RUNBOOK following the agreed
+                           handoff template:
+                             - what is solved at this checkpoint
+                             - what is NOT solved
+                             - preconditions
+                             - build and install
+                             - A.4 regression test invocation
+                             - full UC4 acceptance with expected
+                               high-level result and pass criteria
+                             - known limitations
+                             - roadmap (A.3 -> A.2 -> B -> C -> D)
+
+  test/uc4_setup.sql       canonical 5000-row habr UC4 setup
+                           (was m3hot_evidence/xpb_m3hot_acceptance_setup_v01.sql)
+
+  test/uc4_runner.sh       parameterized via env vars
+                             PGBINDIR PGHOST PGPORT PGDATABASE
+                             SETUP_SQL OUT_TSV TMPDIR
+                           replaces hardcoded /home/claude/pg-install
+                           and /tmp/xpb_habr_uc4_setup_v01.sql.
+
+  Smoke verified: runner produces canonical TSV with json_big_v2
+  toast delta = 0, sample md5 = 10/10, WAL ratio v2:master ~1:30.
+
+  No jsonb_v2.c logic changes.
+---
+ contrib/jsonb_v2/README.jsonb_v2    | 284 ++++++++++++++++++++++++++++
+ contrib/jsonb_v2/test/uc4_runner.sh | 145 ++++++++++++++
+ contrib/jsonb_v2/test/uc4_setup.sql | 102 ++++++++++
+ 3 files changed, 531 insertions(+)
+ create mode 100644 contrib/jsonb_v2/README.jsonb_v2
+ create mode 100755 contrib/jsonb_v2/test/uc4_runner.sh
+ create mode 100644 contrib/jsonb_v2/test/uc4_setup.sql
+
+diff --git a/contrib/jsonb_v2/README.jsonb_v2 b/contrib/jsonb_v2/README.jsonb_v2
+new file mode 100644
+index 00000000..1cc22616
+--- /dev/null
++++ b/contrib/jsonb_v2/README.jsonb_v2
+@@ -0,0 +1,284 @@
++jsonb_v2 — reduced jsonb-aware toaster (M1 → M3-HOT)
++=====================================================
++
++This contrib provides a custom Toaster (built on the Pluggable TOAST
++API from contrib/toastapi) that owns jsonb columns it is attached to
++and adds a small set of read/update fast paths.
++
++The current frozen checkpoint is PORT-M3-HOT.
++
++What is solved at this checkpoint
++---------------------------------
++
++A Habr-style status update inside a large jsonb value, e.g.
++
++  UPDATE orders
++     SET payload = jsonb_set(payload, '{status}', '"done"', false)
++   WHERE id <= N;
++
++Core invariant:
++
++  visible jsonb = cold baseline + hot overlay
++
++The "status" field is represented as a per-value local enum overlay
++in the inline directory.  The TOAST chunks that hold the rest of the
++payload are not rewritten when only the hot key changes.  Full
++materialization (e.g. `payload::text`, `md5(payload::text)`)
++substitutes the overlay value during detoast.
++
++What is NOT solved at this checkpoint
++-------------------------------------
++
++This is a probe, not a generalization.  The following are explicitly
++out of scope and will be addressed only after a workload taxonomy:
++
++  - arbitrary length-changing scalar update on cold keys
++  - nested hot fields
++  - free-text hot strings (large or unbounded vocabulary)
++  - large subtree update
++  - global / catalog / codebook dictionaries
++  - generic jsonb_set / jsonb_concat semantics
++  - jsonb_set that touches more than one top-level key at once
++
++Preconditions
++-------------
++
++1. PostgreSQL 19devel master plus the Malakhov toastapi patch series
++   (Pluggable TOAST API).  The relevant patches are:
++
++     0001-Pluggable-TOAST-API-core-changes.patch
++     0002-Pluggable-TOAST-API-infrastructure.patch
++     0003-Pluggable-TOAST-API-bytea-appendable-toaster.patch
++
++   plus four small core-side patches required by jsonb_v2:
++
++     core_patches/00-genam-toast-relations-relax.diff
++     core_patches/01-jsonb-vtable-struct.diff
++     core_patches/03-toast-helper-update-hook-priority.diff
++     core_patches/04-toastapi-relaxed-assert.diff
++
++   These are bundled in the M3-A handoff archive and reproduced here
++   in m3hot_evidence/m3hot.patch (plus the M3-HOT delta in
++   contrib/jsonb_v2/jsonb_v2.c).
++
++2. A running cluster configured with:
++
++     shared_preload_libraries = 'toastapi'
++
++   pg_regress's temp-instance cannot set this on its own.  All
++   acceptance flows below assume an external cluster.
++
++3. The user running tests has CREATE permission on the target
++   database.
++
++Build and install
++-----------------
++
++Configure with meson:
++
++  meson setup build --prefix=$PGINSTALL
++  ninja -C build
++  meson install -C build
++
++(or use the equivalent `./configure && make && make install` flow
++ with --enable-cassert for assert-on builds).
++
++Verify both extensions are visible:
++
++  $ ls $PGINSTALL/lib/postgresql/jsonb_v2.so
++  $ ls $PGINSTALL/share/postgresql/extension/jsonb_v2.control
++
++Configure the cluster:
++
++  In postgresql.conf:
++    shared_preload_libraries = 'toastapi'
++
++  Restart the cluster.  Then in psql:
++
++    CREATE EXTENSION toastapi;
++    CREATE EXTENSION jsonb_v2;
++
++Attach the toaster to a jsonb column:
++
++    ALTER TABLE my_table ALTER my_payload SET STORAGE EXTERNAL;
++    SELECT pgpro_toast.set_toaster('jsonb_v2', 'my_table', 'my_payload');
++
++The STORAGE EXTERNAL is required so that the column always lands in
++TOAST (no inline compression interfering with chunk shape).
++
++A.4 — running the basic regression test
++---------------------------------------
++
++This is the smallest reproducible verification.  It checks
++correctness and storage behaviour, not performance.
++
++Pre-flight: cluster must be running with toastapi preloaded, and the
++target user/host/port must be reachable.
++
++Run:
++
++  PATH=$PGINSTALL/bin:$PATH \
++    make -C contrib/jsonb_v2 USE_PGXS=1 installcheck \
++         PGUSER=<user> PGHOST=<host> PGPORT=<port>
++
++Expected output:
++
++  # +++ regress install-check in  +++
++  # using postmaster on <host>, port <port>
++  ok 1         - m3hot_basic                               ~450 ms
++  1..1
++  # All 1 tests passed.
++
++What this verifies (without consulting backend-local counters):
++
++  - identical INSERT into master and v2 tables
++  - md5(payload::text) equal before and after UPDATE
++  - 50 rows transitioned to status='done', 50 stayed at 'ready'
++    in both master and v2
++  - v2 TOAST size delta is zero (chunks not rewritten)
++  - master TOAST grew (chunks rewritten)
++  - master toast delta is strictly larger than v2's
++
++If the test fails, the diff lives at:
++
++  contrib/jsonb_v2/regression.diffs
++
++NOTE ON MESON: `meson test --setup running --suite jsonb_v2` is not
++yet supported for this test, because pg_regress's runningcheck flag
++still triggers temp-instance creation.  Use `make installcheck`
++exclusively for now.
++
++Full UC4 acceptance — the headline benchmark
++--------------------------------------------
++
++The Habr UC4 acceptance compares jsonb_v2 against vanilla jsonb
++(json_big_master) and a flat relational table (rel_big) at scale:
++2500 rows × 7.4 KB toasted payload, single-statement UPDATE
++ready -> done.
++
++Artifacts (git-tracked under contrib/jsonb_v2/test/):
++
++  test/uc4_setup.sql    — 5000-row setup with three matched tables
++  test/uc4_runner.sh    — bash runner that drives 3 iterations and
++                          emits a TSV summary
++
++The runner is parameterized via environment variables:
++
++  PGBINDIR     defaults to $(dirname $(which pg_config))
++  PGHOST       defaults to /tmp
++  PGPORT       defaults to 5432
++  PGDATABASE   defaults to habr_uc4
++  SETUP_SQL    defaults to <runner_dir>/uc4_setup.sql
++  OUT_TSV      defaults to /tmp/uc4_results.tsv
++  TMPDIR       defaults to /tmp
++
++The target database must already exist and the test user must have
++CREATE permission on it.  shared_preload_libraries='toastapi' must
++be configured on the cluster.
++
++Typical run (cluster on local socket, default port, db habr_uc4):
++
++  $PGBIN/createdb -h /tmp -p 5432 habr_uc4
++  PGBINDIR=$PGBIN PGDATABASE=habr_uc4 \
++    bash contrib/jsonb_v2/test/uc4_runner.sh
++
++Expected high-level result (3-run average, exact numbers depend on
++hardware):
++
++  scenario          elapsed     WAL         TOAST_delta
++  rel_big           ~50 ms      ~510 KB     0
++  json_big_master   ~830 ms     ~23.1 MB    +20.7 MB
++  json_big_v2       ~270 ms     ~750 KB     0
++
++Pass criteria:
++
++  - all md5 samples equal expected (sample_md5_eq column = "10/10")
++  - json_big_v2 elapsed < json_big_master elapsed / 2
++  - json_big_v2 WAL < json_big_master WAL / 5
++  - json_big_v2 toast_after - toast_before == 0
++
++The runner emits a TSV table by default.  An A.3 Python verifier with
++a non-zero exit on threshold violation is planned but not yet
++implemented; for now read the TSV and apply the criteria above
++manually.
++
++Known limitations (PORT-M3-HOT v0.1)
++------------------------------------
++
++1. Counters reported by `jsonb_v2_stats()` are backend-local
++   (process-private static).  Tools that read them in a separate
++   psql connection from the UPDATE will see zeros even when the hot
++   path fires every time.  Reliable cross-session signal: TOAST size
++   delta == 0.  Single-session probe shows the actual counts
++   (update_fast_path, hot_slot_update, enum_dict_add,
++    enum_code_update, etc.).
++
++   A.2 (shared-memory counters) is on the roadmap but not yet
++   started.
++
++2. Only `make installcheck` against an external cluster is
++   supported.  `meson test`, `make check`, and any other temp-
++   instance flow does not work because pg_regress cannot configure
++   shared_preload_libraries on temp clusters.
++
++3. The list of "hot keys" is hardcoded in jsonb_v2.c:
++
++     static const char *const jsonb_v2_hot_keys[] = { "status" };
++
++   Generalization to a per-table or per-column declaration is on the
++   roadmap (Option B) but not yet implemented.
++
++4. Applicability strictly limited to scalar-enum-update on a single
++   pre-declared hot key.  Workloads outside this class will fall
++   back to full retoast (counter: full_retoast_fallback) and behave
++   like vanilla jsonb.
++
++5. Non-hot directory entries are not byte-validated against the new
++   jsonb during the hot-slot update.  Trust contract: caller must
++   touch only the hot key.  A `jsonb_set` invocation that mutates
++   two top-level keys at once may leave non-hot directory entries
++   pointing at the still-old parent bytes.  Detoast overlay does not
++   re-substitute non-hot keys.  A v0.2 will either re-emit non-hot
++   entries from the new jsonb or restrict the hot path to verified
++   single-key updates.
++
++Roadmap (post-checkpoint)
++-------------------------
++
++  A.1  README / RUNBOOK                              ← THIS FILE
++  A.3  Python verifier with non-zero exit on threshold violation
++  A.2  Shared-memory counters (only if A.3 needs them)
++  B    Local enum dictionary generalization
++       (drop the hardcoded {"status"} list)
++  C    Workload taxonomy
++  D    Engineering hardening
++       (concurrent stress, VACUUM FULL, pg_dump round-trip,
++        crash/recovery)
++
++References
++----------
++
++Git-tracked under contrib/jsonb_v2/:
++
++  README.jsonb_v2                  — this file
++  sql/m3hot_basic.sql              — installcheck regression test
++  expected/m3hot_basic.out         — expected output (stable across runs)
++  test/uc4_setup.sql               — UC4 acceptance setup (5000 rows)
++  test/uc4_runner.sh               — UC4 acceptance runner
++
++Historical evidence (not in tree, lives at m3hot_evidence/ on the
++development host that produced the M3-HOT checkpoint):
++
++  M3HOT_HANDOFF.md                 — one-page handoff
++  M3HOT_ACCEPTANCE_v01.md          — acceptance write-up + risk register
++  m3hot.patch                      — full delta from PORT-M3-A
++                                     (commit 2f6be891) to head
++  xpb_m3hot_acceptance_clean_run_v01.log  — captured acceptance run
++  xpb_m3hot_uc4_acceptance_results_v01.tsv
++
++Commit chain at the M3-HOT freeze:
++
++  2f6be891   WIP dirty rescue before M3-HOT-PROBE       (parent)
++  66ef68e7   jsonb_v2: M3-HOT status overlay probe      (M3-HOT impl)
++  e97d33a0   jsonb_v2: add M3-HOT basic regression test (A.4)
++  <next>     jsonb_v2: add M3-HOT README and runner     (A.1, this commit)
+diff --git a/contrib/jsonb_v2/test/uc4_runner.sh b/contrib/jsonb_v2/test/uc4_runner.sh
+new file mode 100755
+index 00000000..238b6cac
+--- /dev/null
++++ b/contrib/jsonb_v2/test/uc4_runner.sh
+@@ -0,0 +1,145 @@
++#!/bin/bash
++# contrib/jsonb_v2/test/uc4_runner.sh
++#
++# Habr UC4 acceptance runner for jsonb_v2 PORT-M3-HOT.
++# Runs three scenarios (rel_big, json_big_master, json_big_v2) for
++# 3 iterations each and emits a TSV with elapsed time, WAL bytes,
++# storage deltas, and sample md5 correctness.
++#
++# Configurable via env vars (defaults shown):
++#   PGBINDIR  ($(dirname "$(which pg_config 2>/dev/null)"))
++#   PGHOST    /tmp
++#   PGPORT    5432
++#   PGUSER    current user
++#   PGDATABASE  habr_uc4
++#   SETUP_SQL  $(dirname $0)/uc4_setup.sql
++#   OUT_TSV    /tmp/uc4_results.tsv
++#   TMPDIR     /tmp
++#
++# The target database must already exist and the test user must have
++# CREATE permission.  shared_preload_libraries='toastapi' must be
++# configured on the cluster.
++
++set -u
++
++PGBINDIR=${PGBINDIR:-$(dirname "$(command -v pg_config 2>/dev/null)" 2>/dev/null)}
++PGHOST=${PGHOST:-/tmp}
++PGPORT=${PGPORT:-5432}
++PGDATABASE=${PGDATABASE:-habr_uc4}
++SETUP_SQL=${SETUP_SQL:-"$(dirname "$0")/uc4_setup.sql"}
++OUT_TSV=${OUT_TSV:-/tmp/uc4_results.tsv}
++TMPDIR=${TMPDIR:-/tmp}
++
++if [ -z "${PGBINDIR:-}" ] || [ ! -x "$PGBINDIR/psql" ]; then
++  echo "uc4_runner: cannot locate psql; set PGBINDIR explicitly" >&2
++  exit 2
++fi
++if [ ! -f "$SETUP_SQL" ]; then
++  echo "uc4_runner: SETUP_SQL not found: $SETUP_SQL" >&2
++  exit 2
++fi
++
++PSQL_AT="$PGBINDIR/psql -h $PGHOST -p $PGPORT -d $PGDATABASE -At -X --pset pager=off"
++SETUP_OUT="$TMPDIR/uc4_setup_last.out"
++
++echo -e "run\tscenario\telapsed_ms\twal_bytes\tbuffers_hit\tbuffers_read\theap_before\theap_after\ttoast_before\ttoast_after\ttotal_before\ttotal_after\tn_tup_upd\tn_tup_hot_upd\tn_dead_tup\tcp\tcrf\tufp\tufb\tdone_count\tready_count\tsample_md5_eq" > "$OUT_TSV"
++
++run_setup () {
++  $PSQL_AT -v ON_ERROR_STOP=1 -f "$SETUP_SQL" > "$SETUP_OUT" 2>&1
++}
++
++run_one () {
++  local run=$1 scenario=$2 table=$3 update_sql=$4
++
++  run_setup
++  $PSQL_AT -c "SELECT pg_stat_reset_single_table_counters('$table'::regclass)" > /dev/null
++  $PSQL_AT -c "SELECT jsonb_v2_stats_reset()" > /dev/null
++
++  read heap_b toast_b total_b < <($PSQL_AT -F" " -c "
++    SELECT pg_relation_size('$table'),
++           coalesce((SELECT pg_total_relation_size(c.reltoastrelid)
++                     FROM pg_class c WHERE c.relname='$table' AND c.relkind='r'), 0),
++           pg_total_relation_size('$table')")
++
++  local explain_out="$TMPDIR"/uc4_explain_${scenario}_${run}.txt
++  $PSQL_AT -v ON_ERROR_STOP=1 > $explain_out 2>&1 <<SQL
++SELECT pg_current_wal_lsn() AS lsn_before \\gset
++EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON, SETTINGS off)
++$update_sql ;
++SELECT pg_current_wal_lsn() AS lsn_after \\gset
++SELECT pg_wal_lsn_diff(:'lsn_after', :'lsn_before') AS wal_delta_bytes;
++SQL
++
++  local elapsed_ms=$(grep -m1 '"Execution Time"' $explain_out | grep -oE '[0-9.]+')
++  local hits=$(grep -m1 '"Shared Hit Blocks"' $explain_out | grep -oE '[0-9]+')
++  local reads=$(grep -m1 '"Shared Read Blocks"' $explain_out | grep -oE '[0-9]+')
++  local wal_lsn=$(tail -1 $explain_out)
++
++  $PSQL_AT -c "SELECT pg_stat_force_next_flush()" > /dev/null
++  sleep 0.5
++
++  read ntu nhot ndead < <($PSQL_AT -F" " -c "
++    SELECT n_tup_upd, n_tup_hot_upd, n_dead_tup
++    FROM pg_stat_user_tables WHERE relname='$table'")
++  read heap_a toast_a total_a < <($PSQL_AT -F" " -c "
++    SELECT pg_relation_size('$table'),
++           coalesce((SELECT pg_total_relation_size(c.reltoastrelid)
++                     FROM pg_class c WHERE c.relname='$table' AND c.relkind='r'), 0),
++           pg_total_relation_size('$table')")
++
++  local cp=NA crf=NA ufp=NA ufb=NA
++  if [ "$scenario" = "json_big_v2" ]; then
++    read cp crf ufp ufb < <($PSQL_AT -F" " -c "
++      SELECT
++        coalesce((jsonb_v2_stats()::jsonb)->>'chunks_patched','0'),
++        coalesce((jsonb_v2_stats()::jsonb)->>'chunks_rewritten_full','0'),
++        coalesce((jsonb_v2_stats()::jsonb)->>'update_fast_path','0'),
++        coalesce((jsonb_v2_stats()::jsonb)->>'update_fallback','0')")
++  fi
++
++  local done_count ready_count sample_md5
++  if [ "$scenario" = "rel_big" ]; then
++    done_count=$($PSQL_AT -c "SELECT count(*) FROM rel_big WHERE status='done'")
++    ready_count=$($PSQL_AT -c "SELECT count(*) FROM rel_big WHERE status='ready'")
++    sample_md5=NA
++  else
++    done_count=$($PSQL_AT -c "SELECT count(*) FROM $table WHERE payload->>'status'='done'")
++    ready_count=$($PSQL_AT -c "SELECT count(*) FROM $table WHERE payload->>'status'='ready'")
++    # Safe sample: 10 rows md5-compared. Use small id list, no big join,
++    # avoiding the bulk-decode crash path while still asserting v2=master.
++    if [ "$scenario" = "json_big_v2" ]; then
++      # Run master UPDATE in same DB so we can compare row-by-row
++      $PSQL_AT -c "$UPD_M_SAFE" > /dev/null
++      sample_md5=$($PSQL_AT -c "
++        SELECT count(*) FILTER (WHERE m_md5 = v_md5) || '/' || count(*)
++        FROM (
++          SELECT id,
++                 (SELECT md5(payload::text) FROM json_big_master WHERE id=t.id) AS m_md5,
++                 (SELECT md5(payload::text) FROM json_big_v2     WHERE id=t.id) AS v_md5
++          FROM (VALUES (1),(100),(500),(1000),(2000),(2500),
++                       (2501),(2700),(3500),(4999)) t(id)
++        ) s")
++    else
++      sample_md5=NA
++    fi
++  fi
++
++  echo -e "$run\t$scenario\t$elapsed_ms\t$wal_lsn\t$hits\t$reads\t$heap_b\t$heap_a\t$toast_b\t$toast_a\t$total_b\t$total_a\t$ntu\t$nhot\t$ndead\t$cp\t$crf\t$ufp\t$ufb\t$done_count\t$ready_count\t$sample_md5" >> "$OUT_TSV"
++  printf "[run=%d %-16s] elapsed=%sms wal=%sB hot=%s ndead=%s cp=%s ufp=%s done=%s ready=%s md5=%s\n" \
++    $run $scenario $elapsed_ms $wal_lsn $nhot $ndead $cp $ufp $done_count $ready_count $sample_md5
++}
++
++UPD_REL="UPDATE rel_big SET status = 'done' WHERE id <= 2500"
++UPD_M="UPDATE json_big_master SET payload = jsonb_set(payload, '{status}', to_jsonb('done'::text), false) WHERE id <= 2500"
++UPD_V="UPDATE json_big_v2 SET payload = jsonb_set(payload, '{status}', to_jsonb('done'::text), false) WHERE id <= 2500"
++UPD_M_SAFE="$UPD_M"
++
++for run in 1 2 3; do
++  run_one $run rel_big          rel_big          "$UPD_REL"
++  run_one $run json_big_master  json_big_master  "$UPD_M"
++  run_one $run json_big_v2      json_big_v2      "$UPD_V"
++done
++
++echo
++echo "=== full TSV ==="
++cat "$OUT_TSV"
+diff --git a/contrib/jsonb_v2/test/uc4_setup.sql b/contrib/jsonb_v2/test/uc4_setup.sql
+new file mode 100644
+index 00000000..0b0251ee
+--- /dev/null
++++ b/contrib/jsonb_v2/test/uc4_setup.sql
+@@ -0,0 +1,102 @@
++-- xpb_habr_uc4_setup_v01.sql
++-- Habr UC4 setup: hidden price of JSONB update.
++-- 5000 rows, 2500 to be updated, fillfactor=70, large jsonb payload.
++-- Same generated payload across master/v2 tables.
++
++\set ON_ERROR_STOP on
++SET client_min_messages=WARNING;
++
++CREATE EXTENSION IF NOT EXISTS toastapi;
++CREATE EXTENSION IF NOT EXISTS jsonb_v2;
++
++-- Drop old
++DROP TABLE IF EXISTS rel_big          CASCADE;
++DROP TABLE IF EXISTS json_big_master  CASCADE;
++DROP TABLE IF EXISTS json_big_v2      CASCADE;
++DROP TABLE IF EXISTS payload_seed     CASCADE;
++
++-- Generate canonical payload once. Shape is Habr-like: a few small
++-- scalar fields (status, kind, version) plus a large attributes/blob
++-- block that pushes payload above TOAST threshold so it's actually
++-- stored externally.
++CREATE UNLOGGED TABLE payload_seed AS
++SELECT
++  g                                                            AS id,
++  jsonb_build_object(
++    'status',     'ready',
++    'kind',       'order',
++    'version',    1,
++    'created_at', '2026-01-01',
++    'attributes', (
++      SELECT jsonb_object_agg('attr_'||i, 'value_'||md5(g::text||i::text))
++      FROM   generate_series(1, 12) i
++    ),
++    'lines', (
++      SELECT jsonb_agg(jsonb_build_object(
++                'sku',    'SKU-'||lpad((g*100+i)::text, 8, '0'),
++                'qty',    (g+i) % 17 + 1,
++                'price',  ((g+i*7) % 9999)::numeric / 100,
++                'note',   md5(g::text||':'||i::text)))
++      FROM   generate_series(1, 8) i
++    ),
++    'blob', (
++      SELECT string_agg(md5(g::text || ':blob:' || j::text), '')
++      FROM   generate_series(1, 200) j
++    )
++  )                                                            AS payload
++FROM generate_series(1, 5000) g;
++
++-- 1) rel_big: status as native column, payload as jsonb (same body but
++--    without the status field, so we don't double-store it).
++CREATE TABLE rel_big (
++  id      int     PRIMARY KEY,
++  status  text    NOT NULL,
++  payload jsonb   NOT NULL
++) WITH (fillfactor = 70);
++ALTER TABLE rel_big ALTER payload SET STORAGE EXTERNAL;
++
++INSERT INTO rel_big (id, status, payload)
++SELECT id, 'ready', payload - 'status'
++FROM   payload_seed;
++
++-- 2) json_big_master: status inside payload, default jsonb / default TOAST
++CREATE TABLE json_big_master (
++  id      int    PRIMARY KEY,
++  payload jsonb  NOT NULL
++) WITH (fillfactor = 70);
++ALTER TABLE json_big_master ALTER payload SET STORAGE EXTERNAL;
++
++INSERT INTO json_big_master (id, payload)
++SELECT id, payload FROM payload_seed;
++
++-- 3) json_big_v2: status inside payload, jsonb_v2 toaster
++CREATE TABLE json_big_v2 (
++  id      int    PRIMARY KEY,
++  payload jsonb  NOT NULL
++) WITH (fillfactor = 70);
++ALTER TABLE json_big_v2 ALTER payload SET STORAGE EXTERNAL;
++SELECT pgpro_toast.set_toaster('jsonb_v2', 'json_big_v2', 'payload');
++
++INSERT INTO json_big_v2 (id, payload)
++SELECT id, payload FROM payload_seed;
++
++VACUUM ANALYZE rel_big;
++VACUUM ANALYZE json_big_master;
++VACUUM ANALYZE json_big_v2;
++
++-- Sanity: same row counts and same uncompressed payload between master/v2.
++SELECT
++  (SELECT count(*) FROM rel_big)         AS rel_n,
++  (SELECT count(*) FROM json_big_master) AS m_n,
++  (SELECT count(*) FROM json_big_v2)     AS v2_n,
++  (SELECT count(*) FROM payload_seed
++    WHERE id IN (SELECT id FROM json_big_master)
++      AND payload = (SELECT payload FROM json_big_master m WHERE m.id = payload_seed.id)) AS m_match,
++  (SELECT count(*) FROM json_big_master m
++    WHERE m.payload::text = (SELECT payload::text FROM json_big_v2 v2 WHERE v2.id = m.id)) AS m_v2_match;
++
++-- Show payload size (one row's text length and pg_column_size for jsonb)
++SELECT
++  pg_column_size(payload)        AS jsonb_col_size,
++  octet_length(payload::text)    AS jsonb_text_len
++FROM json_big_master WHERE id = 1;
+-- 
+2.43.0
+

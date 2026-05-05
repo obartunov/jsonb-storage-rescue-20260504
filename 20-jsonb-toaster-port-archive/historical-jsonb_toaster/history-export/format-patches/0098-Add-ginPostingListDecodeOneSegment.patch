@@ -1,0 +1,63 @@
+From 14840f3ca8b53b42ae9d34b803c7c87b6cd77a77 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Wed, 12 Jan 2022 01:22:57 +0300
+Subject: [PATCH 098/127] Add ginPostingListDecodeOneSegment()
+
+---
+ src/backend/access/gin/ginpostinglist.c | 27 +++++++++++++++++++++++++
+ src/include/access/gin_private.h        |  1 +
+ 2 files changed, 28 insertions(+)
+
+diff --git a/src/backend/access/gin/ginpostinglist.c b/src/backend/access/gin/ginpostinglist.c
+index 6b73715496..6a9dc32084 100644
+--- a/src/backend/access/gin/ginpostinglist.c
++++ b/src/backend/access/gin/ginpostinglist.c
+@@ -288,6 +288,33 @@ ginPostingListDecode(GinPostingList *plist, int *ndecoded)
+ 										   ndecoded);
+ }
+ 
++int
++ginPostingListDecodeOneSegment(GinPostingList *segment, ItemPointer result)
++{
++	unsigned char *ptr;
++	unsigned char *endptr;
++	uint64		val;
++	int			ndecoded = 0;
++
++	/* copy the first item */
++	Assert(OffsetNumberIsValid(ItemPointerGetOffsetNumber(&segment->first)));
++	result[ndecoded] = segment->first;
++	ndecoded++;
++
++	val = itemptr_to_uint64(&segment->first);
++	ptr = segment->bytes;
++	endptr = segment->bytes + segment->nbytes;
++
++	while (ptr < endptr)
++	{
++		val += decode_varbyte(&ptr);
++		uint64_to_itemptr(val, &result[ndecoded]);
++		ndecoded++;
++	}
++
++	return ndecoded;
++}
++
+ /*
+  * Decode multiple posting list segments into an array of item pointers.
+  * The number of items is returned in *ndecoded_out. The segments are stored
+diff --git a/src/include/access/gin_private.h b/src/include/access/gin_private.h
+index 2935d2f353..4925c39b8a 100644
+--- a/src/include/access/gin_private.h
++++ b/src/include/access/gin_private.h
+@@ -472,6 +472,7 @@ extern GinPostingList *ginCompressPostingList(const ItemPointer ipd, int nipd,
+ extern int	ginPostingListDecodeAllSegmentsToTbm(GinPostingList *ptr, int totalsize, TIDBitmap *tbm);
+ 
+ extern ItemPointer ginPostingListDecodeAllSegments(GinPostingList *ptr, int len, int *ndecoded);
++extern int ginPostingListDecodeOneSegment(GinPostingList *segment, ItemPointer result);
+ extern ItemPointer ginPostingListDecode(GinPostingList *ptr, int *ndecoded);
+ extern ItemPointer ginMergeItemPointers(ItemPointerData *a, uint32 na,
+ 										ItemPointerData *b, uint32 nb,
+-- 
+2.43.0
+

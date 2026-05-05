@@ -1,0 +1,1208 @@
+From 2c021b0ad57a706696bdcb5c7c231b1736e8be32 Mon Sep 17 00:00:00 2001
+From: Nikita Malakhov <n.malakhov@postgrespro.ru>
+Date: Fri, 24 Apr 2026 23:25:26 +0300
+Subject: [PATCH 01/10] Pluggable TOAST API - core patch [1/3] - core changes
+ necessary for API and Toasters
+
+---
+ src/backend/access/common/detoast.c           |  63 +++++++-
+ src/backend/access/common/heaptuple.c         |  10 +-
+ src/backend/access/common/toast_internals.c   |  13 +-
+ src/backend/access/heap/heaptoast.c           |  60 +++++++-
+ src/backend/access/table/toast_helper.c       | 145 ++++++++++++++++--
+ src/backend/catalog/dependency.c              |   2 -
+ src/backend/catalog/heap.c                    |   1 -
+ src/backend/commands/vacuum.c                 |  71 +++++++++
+ src/backend/replication/logical/proto.c       |   2 +-
+ .../replication/logical/reorderbuffer.c       |   8 +
+ src/backend/utils/adt/bytea.c                 |  32 +++-
+ src/backend/utils/adt/regproc.c               |   6 +-
+ src/backend/utils/adt/varlena.c               |   1 -
+ src/backend/utils/cache/relcache.c            |  48 ++++++
+ src/include/access/toast_helper.h             |   3 +-
+ src/include/access/toast_hook.h               |  75 +++++++++
+ src/include/access/toast_internals.h          |   6 +
+ src/include/access/tupmacs.h                  |   4 +-
+ src/include/postgres.h                        |  13 ++
+ src/include/utils/bytea.h                     |   7 +
+ src/include/utils/regproc.h                   |   4 +
+ src/include/utils/rel.h                       |   4 +
+ src/include/utils/relcache.h                  |   6 +
+ src/include/varatt.h                          |  14 +-
+ 24 files changed, 555 insertions(+), 43 deletions(-)
+ create mode 100644 src/include/access/toast_hook.h
+
+diff --git a/src/backend/access/common/detoast.c b/src/backend/access/common/detoast.c
+index a6c1f3a7..53830255 100644
+--- a/src/backend/access/common/detoast.c
++++ b/src/backend/access/common/detoast.c
+@@ -21,6 +21,13 @@
+ #include "common/pg_lzcompress.h"
+ #include "utils/expandeddatum.h"
+ #include "utils/rel.h"
++#include "access/toast_hook.h"
++
++/*
++ * TOAST API hook
++ */
++Toastapi_detoast_hook_type Toastapi_detoast_hook = NULL;
++Toastapi_size_hook_type Toastapi_size_hook = NULL;
+ 
+ static varlena *toast_fetch_datum(varlena *attr);
+ static varlena *toast_fetch_datum_slice(varlena *attr,
+@@ -29,6 +36,24 @@ static varlena *toast_fetch_datum_slice(varlena *attr,
+ static varlena *toast_decompress_datum(varlena *attr);
+ static varlena *toast_decompress_datum_slice(varlena *attr, int32 slicelength);
+ 
++Size
++toast_custom_datum_size(const void *ptr, ToastPtrSizeType sz_type)
++{
++	Size		size;
++
++	Assert(VARATT_IS_CUSTOM(ptr));
++
++	if (!Toastapi_size_hook ||
++		!(size = Toastapi_size_hook(ptr, sz_type)))
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("custom TOAST pointer but %s not defined",
++						"Toastapi_size_hook")));
++
++	return size;
++}
++
++
+ /* ----------
+  * detoast_external_attr -
+  *
+@@ -46,7 +71,17 @@ detoast_external_attr(varlena *attr)
+ {
+ 	varlena    *result;
+ 
+-	if (VARATT_IS_EXTERNAL_ONDISK(attr))
++	/*
++	* Custom TOAST pointer processing first
++	*/
++	if (VARATT_IS_CUSTOM(attr))
++	{
++		if (!Toastapi_detoast_hook)
++			elog(ERROR, "Custom TOAST pointer but no detoast hook defined");
++
++		result = (struct varlena *) DatumGetPointer(Toastapi_detoast_hook(PointerGetDatum(attr), 0, -1));
++	}
++	else if (VARATT_IS_EXTERNAL_ONDISK(attr))
+ 	{
+ 		/*
+ 		 * This is an external stored plain value
+@@ -115,7 +150,11 @@ detoast_external_attr(varlena *attr)
+ varlena *
+ detoast_attr(varlena *attr)
+ {
+-	if (VARATT_IS_EXTERNAL_ONDISK(attr))
++	if (VARATT_IS_CUSTOM(attr))
++	{
++		attr = detoast_external_attr(attr);
++	}
++	else if (VARATT_IS_EXTERNAL_ONDISK(attr))
+ 	{
+ 		/*
+ 		 * This is an externally stored datum --- fetch it back from there
+@@ -223,7 +262,17 @@ detoast_attr_slice(varlena *attr,
+ 	else if (pg_add_s32_overflow(sliceoffset, slicelength, &slicelimit))
+ 		slicelength = slicelimit = -1;
+ 
+-	if (VARATT_IS_EXTERNAL_ONDISK(attr))
++	/*
++	* Custom TOAST pointer processing first
++	*/
++	if (VARATT_IS_CUSTOM(attr))
++	{
++		if (!Toastapi_detoast_hook)
++			elog(ERROR, "custom TOAST pointer but no detoast hook defined");
++
++		return (struct varlena *) DatumGetPointer(Toastapi_detoast_hook(PointerGetDatum(attr), sliceoffset, slicelength));
++	}
++	else if (VARATT_IS_EXTERNAL_ONDISK(attr))
+ 	{
+ 		varatt_external toast_pointer;
+ 
+@@ -570,6 +619,10 @@ toast_raw_datum_size(Datum value)
+ 	{
+ 		result = EOH_get_flat_size(DatumGetEOHP(value));
+ 	}
++	else if (VARATT_IS_CUSTOM(attr))
++	{
++		result = toast_custom_datum_size(attr, TPTR_RAW_SIZE);
++	}
+ 	else if (VARATT_IS_COMPRESSED(attr))
+ 	{
+ 		/* here, va_rawsize is just the payload size */
+@@ -630,6 +683,10 @@ toast_datum_size(Datum value)
+ 	{
+ 		result = EOH_get_flat_size(DatumGetEOHP(value));
+ 	}
++	else if (VARATT_IS_CUSTOM(attr))
++	{
++		result = toast_custom_datum_size(attr, TPTR_STORAGE_SIZE);
++	}
+ 	else if (VARATT_IS_SHORT(attr))
+ 	{
+ 		result = VARSIZE_SHORT(attr);
+diff --git a/src/backend/access/common/heaptuple.c b/src/backend/access/common/heaptuple.c
+index f3034646..ebc91623 100644
+--- a/src/backend/access/common/heaptuple.c
++++ b/src/backend/access/common/heaptuple.c
+@@ -341,7 +341,15 @@ fill_val(CompactAttribute *att,
+ 			else
+ 			{
+ 				*infomask |= HEAP_HASEXTERNAL;
+-				/* no alignment, since it's short by definition */
++
++				/*
++				 * Align custom TOAST pointers.  Ordinary pointers have
++				 * no alignment, since they are short by definition.
++				 */
++				if (VARATT_IS_CUSTOM(val))
++					data = (char *) att_nominal_alignby(data,
++													  att->attalignby);
++
+ 				data_length = VARSIZE_EXTERNAL(val);
+ 				memcpy(data, val, data_length);
+ 			}
+diff --git a/src/backend/access/common/toast_internals.c b/src/backend/access/common/toast_internals.c
+index 77d42e7e..1bf9e98f 100644
+--- a/src/backend/access/common/toast_internals.c
++++ b/src/backend/access/common/toast_internals.c
+@@ -26,9 +26,13 @@
+ #include "utils/rel.h"
+ #include "utils/snapmgr.h"
+ 
++/*
++ * Definitions extracted to toast_internals.h to be used by Toasters
++ */
++/*
+ static bool toastrel_valueid_exists(Relation toastrel, Oid valueid);
+ static bool toastid_valueid_exists(Oid toastrelid, Oid valueid);
+-
++*/
+ /* ----------
+  * toast_compress_datum -
+  *
+@@ -223,7 +227,8 @@ toast_save_datum(Relation rel, Datum value,
+ 	{
+ 		/* rewrite case: check to see if value was in old toast table */
+ 		toast_pointer.va_valueid = InvalidOid;
+-		if (oldexternal != NULL)
++		if (oldexternal != NULL &&
++			VARATT_IS_EXTERNAL_ONDISK(oldexternal))
+ 		{
+ 			varatt_external old_toast_pointer;
+ 
+@@ -446,7 +451,7 @@ toast_delete_datum(Relation rel, Datum value, bool is_speculative)
+  *	toast rows with that ID; see notes for GetNewOidWithIndex().
+  * ----------
+  */
+-static bool
++bool
+ toastrel_valueid_exists(Relation toastrel, Oid valueid)
+ {
+ 	bool		result = false;
+@@ -494,7 +499,7 @@ toastrel_valueid_exists(Relation toastrel, Oid valueid)
+  *	As above, but work from toast rel's OID not an open relation
+  * ----------
+  */
+-static bool
++bool
+ toastid_valueid_exists(Oid toastrelid, Oid valueid)
+ {
+ 	bool		result;
+diff --git a/src/backend/access/heap/heaptoast.c b/src/backend/access/heap/heaptoast.c
+index 03f885a2..7505a6ae 100644
+--- a/src/backend/access/heap/heaptoast.c
++++ b/src/backend/access/heap/heaptoast.c
+@@ -29,6 +29,7 @@
+ #include "access/heapam.h"
+ #include "access/heaptoast.h"
+ #include "access/toast_helper.h"
++#include "access/toast_hook.h"
+ #include "access/toast_internals.h"
+ #include "utils/fmgroids.h"
+ 
+@@ -73,6 +74,58 @@ heap_toast_delete(Relation rel, HeapTuple oldtup, bool is_speculative)
+ 	toast_delete_external(rel, toast_values, toast_isnull, is_speculative);
+ }
+ 
++/*
++ * heap_compute_data_size_without_attr
++ * Calculate data size if attribite attno is minimal.
++ */
++static int
++heap_compute_data_size_without_attr(TupleDesc tupleDesc,
++									Datum *toast_values,
++									bool *toast_isnull, int attno)
++{
++	/* 8 bytes required to fit varattrib_4b */
++	char		tmp[8] = {0};	/* silence compiler warning */
++
++	int			size;
++	Datum	   *pvalue = &toast_values[attno];
++	Datum		old_value = *pvalue;
++
++	*pvalue = PointerGetDatum(&tmp);
++	SET_VARSIZE(DatumGetPointer(*pvalue), VARHDRSZ);//sizeof(struct varlena));
++
++	size = heap_compute_data_size(tupleDesc, toast_values, toast_isnull);
++
++	*pvalue = old_value;
++
++	return size;
++}
++
++/*
++ * heap_toast_tuple_externalize
++ * Externalize attribute attno to fit maxDataLen. Custom toaster could use
++ * different strategies and keep part of value in toaster pointer
++ */
++static void
++heap_toast_tuple_externalize(ToastTupleContext *ttc, int attno,
++							 int maxDataLen)
++{
++	int		max_inline_size;
++	int		size;
++
++	if (Toastapi_toast_hook)
++	{
++		size = heap_compute_data_size_without_attr(ttc->ttc_rel->rd_att,
++												   ttc->ttc_values,
++												   ttc->ttc_isnull,
++												   attno);
++
++		max_inline_size = Max(0, maxDataLen - size);
++	}
++	else
++		max_inline_size = 0;
++
++	toast_tuple_externalize(ttc, attno, max_inline_size, ttc->ttc_am_options);
++}
+ 
+ /* ----------
+  * heap_toast_insert_or_update -
+@@ -154,6 +207,7 @@ heap_toast_insert_or_update(Relation rel, HeapTuple newtup, HeapTuple oldtup,
+ 		ttc.ttc_oldisnull = toast_oldisnull;
+ 	}
+ 	ttc.ttc_attr = toast_attr;
++	ttc.ttc_am_options = options;
+ 	toast_tuple_init(&ttc);
+ 
+ 	/* ----------
+@@ -214,7 +268,7 @@ heap_toast_insert_or_update(Relation rel, HeapTuple newtup, HeapTuple oldtup,
+ 		 */
+ 		if (toast_attr[biggest_attno].tai_size > maxDataLen &&
+ 			rel->rd_rel->reltoastrelid != InvalidOid)
+-			toast_tuple_externalize(&ttc, biggest_attno, options);
++			heap_toast_tuple_externalize(&ttc, biggest_attno, maxDataLen);
+ 	}
+ 
+ 	/*
+@@ -231,7 +285,7 @@ heap_toast_insert_or_update(Relation rel, HeapTuple newtup, HeapTuple oldtup,
+ 		biggest_attno = toast_tuple_find_biggest_attribute(&ttc, false, false);
+ 		if (biggest_attno < 0)
+ 			break;
+-		toast_tuple_externalize(&ttc, biggest_attno, options);
++		heap_toast_tuple_externalize(&ttc, biggest_attno, maxDataLen);
+ 	}
+ 
+ 	/*
+@@ -267,7 +321,7 @@ heap_toast_insert_or_update(Relation rel, HeapTuple newtup, HeapTuple oldtup,
+ 		if (biggest_attno < 0)
+ 			break;
+ 
+-		toast_tuple_externalize(&ttc, biggest_attno, options);
++		heap_toast_tuple_externalize(&ttc, biggest_attno, maxDataLen);
+ 	}
+ 
+ 	/*
+diff --git a/src/backend/access/table/toast_helper.c b/src/backend/access/table/toast_helper.c
+index 2f2022d9..527b4155 100644
+--- a/src/backend/access/table/toast_helper.c
++++ b/src/backend/access/table/toast_helper.c
+@@ -19,7 +19,17 @@
+ #include "access/toast_internals.h"
+ #include "catalog/pg_type_d.h"
+ #include "varatt.h"
++#include "access/toast_hook.h"
+ 
++/*
++ * TOAST API hooks
++ */
++Toastapi_toast_hook_type Toastapi_toast_hook = NULL;
++Toastapi_update_hook_type Toastapi_update_hook = NULL;
++Toastapi_copy_hook_type Toastapi_copy_hook = NULL;
++Toastapi_delete_hook_type Toastapi_delete_hook = NULL;
++Toastapi_vtable_hook_type Toastapi_vtable_hook = NULL;
++Toastapi_relinfo_hook_type Toastapi_relinfo_hook = NULL;
+ 
+ /*
+  * Prepare to TOAST a tuple.
+@@ -51,6 +61,7 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 		Form_pg_attribute att = TupleDescAttr(tupleDesc, i);
+ 		varlena    *old_value;
+ 		varlena    *new_value;
++		bool        need_detoast = true;
+ 
+ 		ttc->ttc_attr[i].tai_colflags = 0;
+ 		ttc->ttc_attr[i].tai_oldexternal = NULL;
+@@ -58,6 +69,8 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 
+ 		if (ttc->ttc_oldvalues != NULL)
+ 		{
++			Datum		new_value_after_update;
++
+ 			/*
+ 			 * For UPDATE get the old and new values of this attribute
+ 			 */
+@@ -70,13 +83,14 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 			 * If the old value is stored on disk, check if it has changed so
+ 			 * we have to delete it later.
+ 			 */
++			/*
++			 * Call custom TOAST update function if available
++			 */
+ 			if (att->attlen == -1 && !ttc->ttc_oldisnull[i] &&
+-				VARATT_IS_EXTERNAL_ONDISK(old_value))
++				(VARATT_IS_EXTERNAL_ONDISK(old_value) || VARATT_IS_CUSTOM(old_value)))
+ 			{
+ 				if (ttc->ttc_isnull[i] ||
+-					!VARATT_IS_EXTERNAL_ONDISK(new_value) ||
+-					memcmp(old_value, new_value,
+-						   VARSIZE_EXTERNAL(old_value)) != 0)
++					!(VARATT_IS_EXTERNAL_ONDISK(new_value) || VARATT_IS_CUSTOM(new_value)))
+ 				{
+ 					/*
+ 					 * The old external stored value isn't needed any more
+@@ -85,24 +99,89 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 					ttc->ttc_attr[i].tai_colflags |= TOASTCOL_NEEDS_DELETE_OLD;
+ 					ttc->ttc_flags |= TOAST_NEEDS_DELETE_OLD;
+ 				}
+-				else
++				else if (VARSIZE_EXTERNAL(old_value) == VARSIZE_EXTERNAL(new_value) &&
++					memcmp((char *) old_value, (char *) new_value,
++					VARSIZE_EXTERNAL(old_value)) == 0)
+ 				{
+ 					/*
+-					 * This attribute isn't changed by this update so we reuse
+-					 * the original reference to the old value in the new
+-					 * tuple.
++					 * This attribute isn't changed by this update so
++					 * we reuse the original reference to the old value
++					 * in the new tuple.
+ 					 */
+-					ttc->ttc_attr[i].tai_colflags |= TOASTCOL_IGNORE;
++					if (VARATT_IS_EXTERNAL_ONDISK(new_value))
++						ttc->ttc_attr[i].tai_colflags |= TOASTCOL_IGNORE;
++					else
++						ttc->ttc_attr[i].tai_size = VARSIZE_ANY(new_value);
++
+ 					continue;
+ 				}
++				else if (Toastapi_update_hook &&
++					VARATT_IS_CUSTOM(old_value) &&
++					VARATT_IS_CUSTOM(new_value) &&
++					(new_value_after_update =
++						Toastapi_update_hook(ttc->ttc_rel, i,
++							ttc->ttc_values[i],
++							ttc->ttc_oldvalues[i],
++							ttc->ttc_am_options)) != (Datum) 0)
++				{
++					if (new_value_after_update != ttc->ttc_values[i])
++					{
++						if (ttc->ttc_attr[i].tai_colflags & TOASTCOL_NEEDS_FREE)
++							pfree(DatumGetPointer(ttc->ttc_values[i]));
++						ttc->ttc_values[i] = new_value_after_update;
++						ttc->ttc_attr[i].tai_colflags |= TOASTCOL_NEEDS_FREE;
++						ttc->ttc_flags |= (TOAST_NEEDS_CHANGE | TOAST_NEEDS_FREE);
++
++						new_value = (struct varlena *) DatumGetPointer(new_value_after_update);
++					}
++
++					need_detoast = false;
++				}
++				else
++				{
++					/*
++					 * The old external stored value isn't needed
++					 * any more after the update
++					 */
++					ttc->ttc_attr[i].tai_colflags |= TOASTCOL_NEEDS_DELETE_OLD;
++					ttc->ttc_flags |= TOAST_NEEDS_DELETE_OLD;
++				}
+ 			}
+ 		}
+ 		else
+ 		{
++			Datum           new_value_after_copy;
+ 			/*
+ 			 * For INSERT simply get the new value
+ 			 */
+ 			new_value = (varlena *) DatumGetPointer(ttc->ttc_values[i]);
++
++			/*
++			 * Call custom TOAST insert function if available
++			 */
++			if (att->attstorage == TYPSTORAGE_EXTERNAL &&
++				!ttc->ttc_isnull[i] &&
++				VARATT_IS_CUSTOM(new_value) &&
++				Toastapi_copy_hook &&
++				(new_value_after_copy =
++					Toastapi_copy_hook(ttc->ttc_rel, i,
++						ttc->ttc_values[i],
++						ttc->ttc_am_options)) != (Datum) 0)
++			{
++				if (new_value_after_copy != ttc->ttc_values[i])
++				{
++					if (ttc->ttc_attr[i].tai_colflags & TOASTCOL_NEEDS_FREE)
++						pfree(DatumGetPointer(ttc->ttc_values[i]));
++
++					ttc->ttc_values[i] = new_value_after_copy;
++					ttc->ttc_attr[i].tai_colflags |= TOAST_NEEDS_FREE;
++					ttc->ttc_flags |= (TOAST_NEEDS_CHANGE | TOAST_NEEDS_FREE);
++
++					new_value = (struct varlena *) DatumGetPointer(new_value_after_copy);
++				}
++
++				need_detoast = false;
++			}
+ 		}
+ 
+ 		/*
+@@ -124,7 +203,10 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 			 * If the table's attribute says PLAIN always, force it so.
+ 			 */
+ 			if (att->attstorage == TYPSTORAGE_PLAIN)
++			{
+ 				ttc->ttc_attr[i].tai_colflags |= TOASTCOL_IGNORE;
++				need_detoast = true;
++			}
+ 
+ 			/*
+ 			 * We took care of UPDATE above, so any external value we find
+@@ -134,7 +216,7 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 			 * PLAIN storage).  If necessary, we'll push it out as a new
+ 			 * external value below.
+ 			 */
+-			if (VARATT_IS_EXTERNAL(new_value))
++			if(VARATT_IS_EXTERNAL(new_value) && need_detoast)
+ 			{
+ 				ttc->ttc_attr[i].tai_oldexternal = new_value;
+ 				if (att->attstorage == TYPSTORAGE_PLAIN)
+@@ -144,6 +226,7 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 				ttc->ttc_values[i] = PointerGetDatum(new_value);
+ 				ttc->ttc_attr[i].tai_colflags |= TOASTCOL_NEEDS_FREE;
+ 				ttc->ttc_flags |= (TOAST_NEEDS_CHANGE | TOAST_NEEDS_FREE);
++				ttc->ttc_attr[i].tai_size = VARSIZE_ANY(new_value);
+ 			}
+ 
+ 			/*
+@@ -194,13 +277,14 @@ toast_tuple_find_biggest_attribute(ToastTupleContext *ttc,
+ 	for (i = 0; i < numAttrs; i++)
+ 	{
+ 		Form_pg_attribute att = TupleDescAttr(tupleDesc, i);
++		Pointer		value = DatumGetPointer(ttc->ttc_values[i]);
+ 
+ 		if ((ttc->ttc_attr[i].tai_colflags & skip_colflags) != 0)
+ 			continue;
+-		if (VARATT_IS_EXTERNAL(DatumGetPointer(ttc->ttc_values[i])))
++		if (VARATT_IS_EXTERNAL(value) && !VARATT_IS_CUSTOM(value))
+ 			continue;			/* can't happen, toast_action would be PLAIN */
+ 		if (for_compression &&
+-			VARATT_IS_COMPRESSED(DatumGetPointer(ttc->ttc_values[i])))
++			(VARATT_IS_COMPRESSED(value) || VARATT_IS_CUSTOM(value)))
+ 			continue;
+ 		if (check_main && att->attstorage != TYPSTORAGE_MAIN)
+ 			continue;
+@@ -253,15 +337,24 @@ toast_tuple_try_compression(ToastTupleContext *ttc, int attribute)
+  * Move an attribute to external storage.
+  */
+ void
+-toast_tuple_externalize(ToastTupleContext *ttc, int attribute, uint32 options)
++toast_tuple_externalize(ToastTupleContext *ttc, int attribute, int maxDataLen, uint32 options)
+ {
+ 	Datum	   *value = &ttc->ttc_values[attribute];
+ 	Datum		old_value = *value;
+ 	ToastAttrInfo *attr = &ttc->ttc_attr[attribute];
+ 
+ 	attr->tai_colflags |= TOASTCOL_IGNORE;
+-	*value = toast_save_datum(ttc->ttc_rel, old_value, attr->tai_oldexternal,
+-							  options);
++
++/*
++ * Call custom TOAST function (hook) if present
++ */
++	if (!Toastapi_toast_hook ||
++		(*value = Toastapi_toast_hook(ttc->ttc_rel, attribute,
++			old_value, maxDataLen, options)) == (Datum) 0)
++	{
++		*value = toast_save_datum(ttc->ttc_rel, old_value,
++			attr->tai_oldexternal, options);
++	}
+ 	if ((attr->tai_colflags & TOASTCOL_NEEDS_FREE) != 0)
+ 		pfree(DatumGetPointer(old_value));
+ 	attr->tai_colflags |= TOASTCOL_NEEDS_FREE;
+@@ -305,7 +398,18 @@ toast_tuple_cleanup(ToastTupleContext *ttc)
+ 			ToastAttrInfo *attr = &ttc->ttc_attr[i];
+ 
+ 			if ((attr->tai_colflags & TOASTCOL_NEEDS_DELETE_OLD) != 0)
+-				toast_delete_datum(ttc->ttc_rel, ttc->ttc_oldvalues[i], false);
++			{
++				/*
++				* Call TOAST API delete for custom pointer
++				*/
++				if (VARATT_IS_CUSTOM(DatumGetPointer(ttc->ttc_oldvalues[i])))
++				{
++					if (Toastapi_delete_hook)
++						Toastapi_delete_hook(ttc->ttc_rel, i, ttc->ttc_oldvalues[i], false);
++				}
++				else
++					toast_delete_datum(ttc->ttc_rel, ttc->ttc_oldvalues[i], false);
++			}
+ 		}
+ 	}
+ }
+@@ -330,6 +434,15 @@ toast_delete_external(Relation rel, const Datum *values, const bool *isnull,
+ 
+ 			if (isnull[i])
+ 				continue;
++
++			/*
++			 * Call TOAST API delete for custom pointer
++			 */
++			if (VARATT_IS_CUSTOM(DatumGetPointer(value)))
++			{
++				if (Toastapi_delete_hook)
++					Toastapi_delete_hook(rel, i, value, is_speculative);
++			}
+ 			else if (VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(value)))
+ 				toast_delete_datum(rel, value, is_speculative);
+ 		}
+diff --git a/src/backend/catalog/dependency.c b/src/backend/catalog/dependency.c
+index fdb8e67e..7941a4fd 100644
+--- a/src/backend/catalog/dependency.c
++++ b/src/backend/catalog/dependency.c
+@@ -91,7 +91,6 @@
+ #include "utils/lsyscache.h"
+ #include "utils/syscache.h"
+ 
+-
+ /*
+  * Deletion processing requires additional state for each ObjectAddress that
+  * it's planning to delete.  For simplicity and code-sharing we make the
+@@ -622,7 +621,6 @@ findDependentObjects(const ObjectAddress *object,
+ 				break;
+ 
+ 			case DEPENDENCY_EXTENSION:
+-
+ 				/*
+ 				 * If told to, ignore EXTENSION dependencies altogether.  This
+ 				 * flag is normally used to prevent dropping extensions during
+diff --git a/src/backend/catalog/heap.c b/src/backend/catalog/heap.c
+index d5156c7d..32bd52ab 100644
+--- a/src/backend/catalog/heap.c
++++ b/src/backend/catalog/heap.c
+@@ -76,7 +76,6 @@
+ #include "utils/lsyscache.h"
+ #include "utils/syscache.h"
+ 
+-
+ /* Potentially set by pg_upgrade_support functions */
+ Oid			binary_upgrade_next_heap_pg_class_oid = InvalidOid;
+ Oid			binary_upgrade_next_toast_pg_class_oid = InvalidOid;
+diff --git a/src/backend/commands/vacuum.c b/src/backend/commands/vacuum.c
+index 99d0db82..b9f61cd4 100644
+--- a/src/backend/commands/vacuum.c
++++ b/src/backend/commands/vacuum.c
+@@ -32,6 +32,7 @@
+ #include "access/htup_details.h"
+ #include "access/multixact.h"
+ #include "access/tableam.h"
++#include "access/toast_hook.h"
+ #include "access/transam.h"
+ #include "access/xact.h"
+ #include "catalog/namespace.h"
+@@ -1983,6 +1984,62 @@ vac_truncate_clog(TransactionId frozenXID,
+ 	LWLockRelease(WrapLimitsVacuumLock);
+ }
+ 
++static Oid
++get_main_rel_for_toast_rel(Oid toastrelid)
++{
++	Relation	class_rel = table_open(RelationRelationId, AccessShareLock);
++	SysScanDesc scan = systable_beginscan(class_rel, InvalidOid, false,
++										  NULL, 0, NULL);
++	HeapTuple	tup;
++	Oid			relid = InvalidOid;
++
++	while ((tup = systable_getnext(scan)) != NULL)
++	{
++		Form_pg_class relform = (Form_pg_class) GETSTRUCT(tup);
++
++		if (relform->reltoastrelid == toastrelid)
++		{
++			relid = relform->oid;
++			break;
++		}
++	}
++
++	systable_endscan(scan);
++	table_close(class_rel, NoLock);
++
++	if (!OidIsValid(relid))
++		elog(ERROR, "could not find main relation for TOAST relation %u",
++			 toastrelid);
++
++	return relid;
++}
++
++static bool
++toastrel_vacuum_full_is_disabled(Relation toastrel, VacuumParams *params)
++{
++	Oid			mainrelid = get_main_rel_for_toast_rel(RelationGetRelid(toastrel));
++	Relation	mainrel = vacuum_open_relation(mainrelid, NULL, params->options,
++											   params->log_vacuum_min_duration >= 0,
++											   AccessShareLock);
++	bool		res = false;
++
++	if (!mainrel)
++		return true;
++
++	if (Toastapi_relinfo_hook &&
++		(Toastapi_relinfo_hook(mainrel, toastrel) & TOASTREL_VACUUM_FULL_DISABLED))
++	{
++		res = true;
++		ereport(WARNING,
++		(errmsg("skipping \"%s\" --- %s is disabled by toaster",
++				RelationGetRelationName(toastrel),
++				"VACUUM FULL")));
++	}
++
++	relation_close(mainrel, AccessShareLock);
++
++	return res;
++}
+ 
+ /*
+  *	vacuum_rel() -- vacuum one heap relation
+@@ -2164,6 +2221,20 @@ vacuum_rel(Oid relid, RangeVar *relation, VacuumParams params,
+ 		return true;
+ 	}
+ 
++	/*
++	 * Check if VACUUM FULL of TOAST relation is disabled by the
++	 * toasters.
++	 */
++	if (rel->rd_rel->relkind == RELKIND_TOASTVALUE &&
++		(params.options & VACOPT_FULL) != 0 &&
++		toastrel_vacuum_full_is_disabled(rel, &params))
++	{
++		relation_close(rel, lmode);
++		PopActiveSnapshot();
++		CommitTransactionCommand();
++		return false;
++	}
++
+ 	/*
+ 	 * Get a session-level lock too. This will protect our access to the
+ 	 * relation across multiple transactions, so that we can vacuum the
+diff --git a/src/backend/replication/logical/proto.c b/src/backend/replication/logical/proto.c
+index 86ad97cd..caccfdf3 100644
+--- a/src/backend/replication/logical/proto.c
++++ b/src/backend/replication/logical/proto.c
+@@ -812,7 +812,7 @@ logicalrep_write_tuple(StringInfo out, Relation rel, TupleTableSlot *slot,
+ 			continue;
+ 		}
+ 
+-		if (att->attlen == -1 && VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(values[i])))
++		if (att->attlen == -1 && (VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(values[i])) || VARATT_IS_CUSTOM(DatumGetPointer(values[i]))))
+ 		{
+ 			/*
+ 			 * Unchanged toasted datum.  (Note that we don't promise to detect
+diff --git a/src/backend/replication/logical/reorderbuffer.c b/src/backend/replication/logical/reorderbuffer.c
+index 682d13c9..1f2bf46d 100644
+--- a/src/backend/replication/logical/reorderbuffer.c
++++ b/src/backend/replication/logical/reorderbuffer.c
+@@ -5159,6 +5159,14 @@ ReorderBufferToastReplace(ReorderBuffer *rb, ReorderBufferTXN *txn,
+ 		if (!VARATT_IS_EXTERNAL(varlena_pointer))
+ 			continue;
+ 
++		/* toast_api - skip custom pointers */
++		if(VARATT_IS_CUSTOM(varlena_pointer))
++		{
++			attrs[natt] = PointerGetDatum(NULL);
++			isnull[natt] = true;
++			continue;
++		}
++
+ 		VARATT_EXTERNAL_GET_POINTER(toast_pointer, varlena_pointer);
+ 
+ 		/*
+diff --git a/src/backend/utils/adt/bytea.c b/src/backend/utils/adt/bytea.c
+index a1f5d4e5..4831fa43 100644
+--- a/src/backend/utils/adt/bytea.c
++++ b/src/backend/utils/adt/bytea.c
+@@ -15,6 +15,7 @@
+ #include "postgres.h"
+ 
+ #include "access/detoast.h"
++#include "access/toast_hook.h"
+ #include "common/hashfn.h"
+ #include "common/int.h"
+ #include "fmgr.h"
+@@ -490,6 +491,24 @@ byteaoctetlen(PG_FUNCTION_ARGS)
+ 	PG_RETURN_INT32(toast_raw_datum_size(str) - VARHDRSZ);
+ }
+ 
++/*
++ * Check TOAST API get_vtable hook to call append function
++ * of bytea appendable Toaster
++ */
++static inline ByteaToastRoutine *
++bytea_get_toast_routine(Datum value)
++{
++	if (VARATT_IS_CUSTOM(DatumGetPointer(value)) && Toastapi_vtable_hook)
++	{
++		ByteaToastRoutine *routine = Toastapi_vtable_hook(value);
++
++		if (routine && routine->magic == BYTEA_TOASTER_MAGIC)
++			return routine;
++	}
++
++	return NULL;
++}
++
+ /*
+  * byteacat -
+  *	  takes two bytea* and returns a bytea* that is the concatenation of
+@@ -500,8 +519,17 @@ byteaoctetlen(PG_FUNCTION_ARGS)
+ Datum
+ byteacat(PG_FUNCTION_ARGS)
+ {
+-	bytea	   *t1 = PG_GETARG_BYTEA_PP(0);
+-	bytea	   *t2 = PG_GETARG_BYTEA_PP(1);
++	Datum           d1 = PG_GETARG_DATUM(0);
++	ByteaToastRoutine *routine = bytea_get_toast_routine(d1);
++	bytea      *t1;
++	bytea      *t2;
++
++	if (routine)
++	if((routine->append))
++	PG_RETURN_DATUM(routine->append(d1, PG_GETARG_DATUM(1)));
++
++	t1 = PG_GETARG_BYTEA_PP(0);
++	t2 = PG_GETARG_BYTEA_PP(1);
+ 
+ 	PG_RETURN_BYTEA_P(bytea_catenate(t1, t2));
+ }
+diff --git a/src/backend/utils/adt/regproc.c b/src/backend/utils/adt/regproc.c
+index 64f293f4..da407b12 100644
+--- a/src/backend/utils/adt/regproc.c
++++ b/src/backend/utils/adt/regproc.c
+@@ -46,10 +46,6 @@
+ 
+ static bool parseNumericOid(char *string, Oid *result, Node *escontext);
+ static bool parseDashOrOid(char *string, Oid *result, Node *escontext);
+-static bool parseNameAndArgTypes(const char *string, bool allowNone,
+-								 List **names, int *nargs, Oid *argtypes,
+-								 Node *escontext);
+-
+ 
+ /*****************************************************************************
+  *	 USER I/O ROUTINES														 *
+@@ -2016,7 +2012,7 @@ parseDashOrOid(char *string, Oid *result, Node *escontext)
+  * Returns true on success, false on failure (the latter only possible
+  * if escontext is an ErrorSaveContext node).
+  */
+-static bool
++bool
+ parseNameAndArgTypes(const char *string, bool allowNone, List **names,
+ 					 int *nargs, Oid *argtypes,
+ 					 Node *escontext)
+diff --git a/src/backend/utils/adt/varlena.c b/src/backend/utils/adt/varlena.c
+index c0ff51bd..1155a641 100644
+--- a/src/backend/utils/adt/varlena.c
++++ b/src/backend/utils/adt/varlena.c
+@@ -2920,7 +2920,6 @@ SplitIdentifierString(char *rawstring, char separator,
+ 	return true;
+ }
+ 
+-
+ /*
+  * SplitDirectoriesString --- parse a string containing file/directory names
+  *
+diff --git a/src/backend/utils/cache/relcache.c b/src/backend/utils/cache/relcache.c
+index e19f0d3e..8f6f6091 100644
+--- a/src/backend/utils/cache/relcache.c
++++ b/src/backend/utils/cache/relcache.c
+@@ -1234,6 +1234,10 @@ retry:
+ 	else
+ 		Assert(relation->rd_rel->relam == InvalidOid);
+ 
++	/* initialize toast cache */
++	relation->rd_toastcache = NULL;
++	relation->rd_toastcachecxt = NULL;
++
+ 	/* extract reloptions if any */
+ 	RelationParseRelOptions(relation, pg_class_tuple);
+ 
+@@ -2496,6 +2500,8 @@ RelationDestroyRelation(Relation relation, bool remember_tupdesc)
+ 		MemoryContextDelete(relation->rd_pddcxt);
+ 	if (relation->rd_partcheckcxt)
+ 		MemoryContextDelete(relation->rd_partcheckcxt);
++	if (relation->rd_toastcachecxt)
++		MemoryContextDelete(relation->rd_toastcachecxt);
+ 	pfree(relation);
+ }
+ 
+@@ -2538,6 +2544,12 @@ RelationClearRelation(Relation relation)
+ 	Assert(RelationHasReferenceCountZero(relation));
+ 	Assert(!relation->rd_isnailed);
+ 
++	/* Free TOAST cached data, if any */
++	if (relation->rd_toastcachecxt)
++		MemoryContextDelete(relation->rd_toastcachecxt);
++	relation->rd_toastcachecxt = NULL;
++	relation->rd_toastcache = NULL;
++
+ 	/*
+ 	 * Relations created in the same transaction must never be removed, see
+ 	 * RelationFlushRelation.
+@@ -6047,6 +6059,40 @@ RelationGetIndexAttOptions(Relation relation, bool copy)
+ 	return relation->rd_opcoptions;
+ }
+ 
++/*
++ * Support cached TOAST options for relation
++ */
++
++void *
++RelationToastCacheAlloc(Relation relation, Size size)
++{
++	if (!relation->rd_toastcachecxt)
++	{
++		MemoryContext cxt = AllocSetContextCreate(CacheMemoryContext,
++												  "toast info cache",
++												  ALLOCSET_SMALL_SIZES);
++
++		MemoryContextCopyAndSetIdentifier(cxt,
++										  RelationGetRelationName(relation));
++
++		relation->rd_toastcachecxt = cxt;
++	}
++
++	return MemoryContextAllocZero(relation->rd_toastcachecxt, size);
++}
++
++void **
++RelationGetToastCache(Relation relation)
++{
++	if (!relation->rd_toastcache)
++		relation->rd_toastcache =
++			RelationToastCacheAlloc(relation,
++									sizeof(relation->rd_toastcache[0]) *
++									RelationGetNumberOfAttributes(relation));
++
++	return relation->rd_toastcache;
++}
++
+ /*
+  * Routines to support ereport() reports of relation-related errors
+  *
+@@ -6513,6 +6559,8 @@ load_relcache_init_file(bool shared)
+ 		rel->rd_droppedSubid = InvalidSubTransactionId;
+ 		rel->rd_amcache = NULL;
+ 		rel->pgstat_info = NULL;
++		rel->rd_toastcache = NULL;
++		rel->rd_toastcachecxt = NULL;
+ 
+ 		/*
+ 		 * Recompute lock and physical addressing info.  This is needed in
+diff --git a/src/include/access/toast_helper.h b/src/include/access/toast_helper.h
+index 2ec92397..35dc5001 100644
+--- a/src/include/access/toast_helper.h
++++ b/src/include/access/toast_helper.h
+@@ -59,6 +59,7 @@ typedef struct
+ 	 * initialized.  ttc_flags also does not need to be initialized.
+ 	 */
+ 	uint8		ttc_flags;
++	int			ttc_am_options;	/* AM-specific options (HEAP_INSERT_XXX etc.) */
+ 	ToastAttrInfo *ttc_attr;
+ } ToastTupleContext;
+ 
+@@ -107,7 +108,7 @@ extern int	toast_tuple_find_biggest_attribute(ToastTupleContext *ttc,
+ 											   bool check_main);
+ extern void toast_tuple_try_compression(ToastTupleContext *ttc, int attribute);
+ extern void toast_tuple_externalize(ToastTupleContext *ttc, int attribute,
+-									uint32 options);
++									int maxDataLen, uint32 options);
+ extern void toast_tuple_cleanup(ToastTupleContext *ttc);
+ 
+ extern void toast_delete_external(Relation rel, const Datum *values, const bool *isnull,
+diff --git a/src/include/access/toast_hook.h b/src/include/access/toast_hook.h
+new file mode 100644
+index 00000000..c2dfbfd5
+--- /dev/null
++++ b/src/include/access/toast_hook.h
+@@ -0,0 +1,75 @@
++/*-------------------------------------------------------------------------
++ *
++ * toast_hook.h
++ *	  Hooks for TOAST API
++ *
++ *
++ * Portions Copyright (c) 1996-2023, PostgreSQL Global Development Group
++ * Portions Copyright (c) 1994, Regents of the University of California
++ *
++ * src/include/access/toast_hook.h
++ *
++ *-------------------------------------------------------------------------
++ */
++#ifndef TOASTHOOK_H
++#define TOASTHOOK_H
++
++#include "postgres.h"
++#include "varatt.h"
++#include "fmgr.h"
++#include "utils/guc.h"
++#include "storage/lockdefs.h"
++#include "access/toast_helper.h"
++
++/* Hook for plugins to get control in Toast, Detoast and TOAST init() */
++typedef Datum (*Toastapi_toast_hook_type) (Relation rel,
++										   int attnum,
++										   Datum value,
++										   int max_length,
++										   int am_options);
++
++typedef Datum (*Toastapi_update_hook_type) (Relation rel,
++											int attnum,
++											Datum new_value,
++											Datum old_value,
++											int am_options);
++
++typedef Datum (*Toastapi_copy_hook_type) (Relation rel,
++										  int attnum,
++										  Datum value,
++										  int am_options);
++
++typedef void (*Toastapi_delete_hook_type) (Relation rel,
++										   int attnum,
++										   Datum value,
++										   bool is_speculative);
++
++typedef Datum (*Toastapi_detoast_hook_type) (Datum value,
++											 int offset,
++											 int length);
++
++typedef Datum (*Toastapi_repl_hook_type) (Oid, Datum,
++											 int, int);
++typedef Datum (*Toastapi_vacuum_hook_type) (Oid, Datum,
++											 int, int);
++typedef void *(*Toastapi_vtable_hook_type) (Datum value);
++
++#define TOASTREL_VACUUM_FULL_DISABLED 0x01
++typedef int (*Toastapi_relinfo_hook_type) (Relation main_rel,
++										   Relation toast_rel);
++
++typedef Size (*Toastapi_size_hook_type) (const void *ptr,
++										 ToastPtrSizeType sz_type);
++
++extern PGDLLIMPORT Toastapi_toast_hook_type Toastapi_toast_hook;
++extern PGDLLIMPORT Toastapi_copy_hook_type Toastapi_copy_hook;
++extern PGDLLIMPORT Toastapi_update_hook_type Toastapi_update_hook;
++extern PGDLLIMPORT Toastapi_detoast_hook_type Toastapi_detoast_hook;
++extern PGDLLIMPORT Toastapi_repl_hook_type Toastapi_repl_hook;
++extern PGDLLIMPORT Toastapi_vacuum_hook_type Toastapi_vacuum_hook;
++extern PGDLLIMPORT Toastapi_delete_hook_type Toastapi_delete_hook;
++extern PGDLLIMPORT Toastapi_vtable_hook_type Toastapi_vtable_hook;
++extern PGDLLIMPORT Toastapi_relinfo_hook_type Toastapi_relinfo_hook;
++extern PGDLLIMPORT Toastapi_size_hook_type Toastapi_size_hook;
++
++#endif							/* TOASTHOOK_H */
+diff --git a/src/include/access/toast_internals.h b/src/include/access/toast_internals.h
+index bf45889a..69ee710a 100644
+--- a/src/include/access/toast_internals.h
++++ b/src/include/access/toast_internals.h
+@@ -45,6 +45,12 @@ typedef struct toast_compress_header
+ 			(len) | ((uint32) (cm_method) << VARLENA_EXTSIZE_BITS); \
+ 	} while (0)
+ 
++/*
++ * Definitions extracted from toast_internals.c to be used by Toasters
++ */
++extern bool toastrel_valueid_exists(Relation toastrel, Oid valueid);
++extern bool toastid_valueid_exists(Oid toastrelid, Oid valueid);
++
+ extern Datum toast_compress_datum(Datum value, char cmethod);
+ extern Oid	toast_get_valid_index(Oid toastoid, LOCKMODE lock);
+ 
+diff --git a/src/include/access/tupmacs.h b/src/include/access/tupmacs.h
+index fa76d0f2..5c71a0fb 100644
+--- a/src/include/access/tupmacs.h
++++ b/src/include/access/tupmacs.h
+@@ -340,7 +340,9 @@ typalign_to_alignby(char typalign)
+  */
+ #define att_align_datum(cur_offset, attalign, attlen, attdatum) \
+ ( \
+-	((attlen) == -1 && VARATT_IS_SHORT(DatumGetPointer(attdatum))) ? \
++	((attlen) == -1 && \
++	 VARATT_IS_SHORT(DatumGetPointer(attdatum)) && \
++	 !VARATT_IS_CUSTOM(DatumGetPointer(attdatum))) ? \
+ 	(uintptr_t) (cur_offset) : \
+ 	att_align_nominal(cur_offset, attalign) \
+ )
+diff --git a/src/include/postgres.h b/src/include/postgres.h
+index 87f6bd49..9dbc653f 100644
+--- a/src/include/postgres.h
++++ b/src/include/postgres.h
+@@ -573,4 +573,17 @@ typedef enum pg_ternary
+ #define NON_EXEC_STATIC static
+ #endif
+ 
++/*
++ * Define size calculation hook for custom TOAST pointer - custom pointer
++ * is defined in an extension, to there is no way to calculate it's size directly
++ */
++typedef enum ToastPtrSizeType
++{
++	TPTR_DATUM_SIZE,
++	TPTR_RAW_SIZE,
++	TPTR_STORAGE_SIZE
++} ToastPtrSizeType;
++
++extern Size toast_custom_datum_size(const void *ptr, ToastPtrSizeType sz_type);
++
+ #endif							/* POSTGRES_H */
+diff --git a/src/include/utils/bytea.h b/src/include/utils/bytea.h
+index dc25da39..4f4ee64d 100644
+--- a/src/include/utils/bytea.h
++++ b/src/include/utils/bytea.h
+@@ -22,6 +22,13 @@ typedef enum
+ 	BYTEA_OUTPUT_HEX,
+ }			ByteaOutputType;
+ 
++#define BYTEA_TOASTER_MAGIC    0xb17ea757
++typedef struct ByteaToastRoutine
++{
++	int32		magic;
++	Datum	  (*append)(Datum val1, Datum val2);
++} ByteaToastRoutine;
++
+ extern PGDLLIMPORT int bytea_output;	/* ByteaOutputType, but int for GUC
+ 										 * enum */
+ 
+diff --git a/src/include/utils/regproc.h b/src/include/utils/regproc.h
+index fd7e3915..b8297955 100644
+--- a/src/include/utils/regproc.h
++++ b/src/include/utils/regproc.h
+@@ -36,4 +36,8 @@ extern char *format_operator_qualified(Oid operator_oid);
+ extern void format_operator_parts(Oid operator_oid, List **objnames,
+ 								  List **objargs, bool missing_ok);
+ 
++extern bool parseNameAndArgTypes(const char *string, bool allowNone,
++								 List **names, int *nargs, Oid *argtypes,
++								 Node *escontext);
++
+ #endif
+diff --git a/src/include/utils/rel.h b/src/include/utils/rel.h
+index cd1e92f2..3834d2a8 100644
+--- a/src/include/utils/rel.h
++++ b/src/include/utils/rel.h
+@@ -188,6 +188,10 @@ typedef struct RelationData
+ 	 */
+ 	const struct TableAmRoutine *rd_tableam;
+ 
++	/* Used only for a table relation */
++	MemoryContext rd_toastcachecxt;
++	void	  **rd_toastcache;	/* cache for custom attribute TOASTers */
++
+ 	/* These are non-NULL only for an index relation: */
+ 	Form_pg_index rd_index;		/* pg_index tuple describing this index */
+ 	/* use "struct" here to avoid needing to include htup.h: */
+diff --git a/src/include/utils/relcache.h b/src/include/utils/relcache.h
+index 27002249..dff223cd 100644
+--- a/src/include/utils/relcache.h
++++ b/src/include/utils/relcache.h
+@@ -92,6 +92,12 @@ extern void RelationBuildPublicationDesc(Relation relation,
+ 
+ extern void RelationInitTableAccessMethod(Relation relation);
+ 
++/*
++ * Routines to support cached relation options
++ */
++extern void **RelationGetToastCache(Relation relation);
++extern void *RelationToastCacheAlloc(Relation relation, Size size);
++
+ /*
+  * Routines to support ereport() reports of relation-related errors
+  */
+diff --git a/src/include/varatt.h b/src/include/varatt.h
+index 000bdf33..18db94c1 100644
+--- a/src/include/varatt.h
++++ b/src/include/varatt.h
+@@ -86,6 +86,7 @@ typedef enum vartag_external
+ 	VARTAG_INDIRECT = 1,
+ 	VARTAG_EXPANDED_RO = 2,
+ 	VARTAG_EXPANDED_RW = 3,
++	VARTAG_CUSTOM = 4,
+ 	VARTAG_ONDISK = 18
+ } vartag_external;
+ 
+@@ -99,7 +100,7 @@ VARTAG_IS_EXPANDED(vartag_external tag)
+ 
+ /* Size of the data part of a "TOAST pointer" datum */
+ static inline Size
+-VARTAG_SIZE(vartag_external tag)
++VARTAG_SIZE(vartag_external tag, const void *PTR)
+ {
+ 	if (tag == VARTAG_INDIRECT)
+ 		return sizeof(varatt_indirect);
+@@ -107,6 +108,8 @@ VARTAG_SIZE(vartag_external tag)
+ 		return sizeof(varatt_expanded);
+ 	else if (tag == VARTAG_ONDISK)
+ 		return sizeof(varatt_external);
++	else if (tag == VARTAG_CUSTOM)
++		return toast_custom_datum_size(PTR, TPTR_DATUM_SIZE);
+ 	else
+ 	{
+ 		Assert(false);
+@@ -277,6 +280,7 @@ typedef struct
+ #define VARHDRSZ_COMPRESSED		offsetof(varattrib_4b, va_compressed.va_data)
+ #define VARHDRSZ_SHORT			offsetof(varattrib_1b, va_data)
+ #define VARATT_SHORT_MAX		0x7F
++#define VARHDRSZ_CUSTOM			offsetof(varattrib_1b_e, va_data)
+ 
+ /*
+  * In consumers oblivious to data alignment, call PG_DETOAST_DATUM_PACKED(),
+@@ -332,7 +336,7 @@ VARTAG_EXTERNAL(const void *PTR)
+ static inline Size
+ VARSIZE_EXTERNAL(const void *PTR)
+ {
+-	return VARHDRSZ_EXTERNAL + VARTAG_SIZE(VARTAG_EXTERNAL(PTR));
++	return VARHDRSZ_EXTERNAL + VARTAG_SIZE(VARTAG_EXTERNAL(PTR), PTR);
+ }
+ 
+ /* Start of data area of a "TOAST pointer" datum */
+@@ -412,6 +416,12 @@ VARATT_IS_EXTENDED(const void *PTR)
+ 	return !VARATT_IS_4B_U(PTR);
+ }
+ 
++static inline bool
++VARATT_IS_CUSTOM(const void *PTR)
++{
++	return (VARATT_IS_EXTERNAL(PTR) && VARTAG_EXTERNAL(PTR) == VARTAG_CUSTOM);
++}
++
+ /* Is varlena datum short enough to convert to short-header format? */
+ static inline bool
+ VARATT_CAN_MAKE_SHORT(const void *PTR)
+-- 
+2.43.0
+

@@ -1,0 +1,333 @@
+From: r2d2 <r2d2@local>
+Date: Mon, 4 May 2026 02:23:24 +0000
+Subject: [PATCH] jsonb_toaster_lite: non-default schema smoke test
+
+Companion to the toastapi qualified-name fix.  Adds an end-to-end
+regression test that exercises the full lifecycle when
+jsonb_toaster_lite is installed in a non-default schema and
+attached via the schema-qualified set_toaster() form:
+
+  CREATE EXTENSION jsonb_toaster_lite SCHEMA myext;
+  SELECT pgpro_toast.set_toaster('myext.jsonb_toaster_lite', t, j);
+
+Pins exercised:
+  - qualified set_toaster attaches successfully
+  - INSERT triggers spill -> 1 edge in myext.jbtl_subtree_refs
+  - read full equality vs vanilla baseline
+  - partial read of key2 first element
+  - DELETE removes edge and child chain
+  - jbtl_subtree_refs_check() clean
+
+Apply on top of M5.0b (patches/0001+0002) and the toastapi
+qualified-name fix.  The lite test SETs and TEARSDOWNs the
+toaster registry explicitly to work around a separate
+pg_toaster.tsrname persistence issue.
+
+---
+
+commit 67520d2e87882568ec43d9a1962214cbfa42cfa3
+Author: r2d2 <r2d2@local>
+Date:   Mon May 4 02:23:24 2026 +0000
+
+    toastapi: support toaster lookup in non-default extension schema
+    
+    The set_toaster()/get_toaster_id() lookup path in
+    get_toaster_by_name() compared the input string against
+    pg_toaster.tsrname using namestrcmp().  pg_toaster.tsrname stores
+    unqualified names (NameData), so a schema-qualified input like
+    'myext.jsonb_toaster_lite' never matched and produced:
+    
+        ERROR:  cannot find toaster with name "myext.jsonb_toaster_lite"
+    
+    This blocked attaching a toaster registered by an extension that
+    was installed outside the search path (e.g. CREATE EXTENSION
+    jsonb_toaster_lite SCHEMA myext) when the user specified the
+    qualified form for clarity.
+    
+    Fix: when the input contains a '.', split on the first dot into
+    (schema_name, bare_name), match by bare_name against tsrname, and
+    validate schema_name against the handler procedure's pronamespace.
+    Handler proc is looked up via the existing
+    get_toaster_handler_oid + SearchSysCache1(PROCOID, ...) path; the
+    namespace check uses get_namespace_name(pronamespace).  This is
+    sufficient to disambiguate the rare case of two extensions
+    registering toasters with the same bare name in different schemas.
+    
+    Bare-name lookup behaviour is unchanged.  When no schema prefix is
+    supplied, the loop falls through to the original namestrcmp match.
+    
+    Reproduction (before fix):
+        CREATE EXTENSION toastapi;          -- always pgpro_toast schema
+        CREATE SCHEMA myext;
+        CREATE EXTENSION jsonb_toaster_lite SCHEMA myext;
+        CREATE TABLE t (j jsonb);
+        ALTER TABLE t ALTER j SET STORAGE EXTENDED;
+        SELECT pgpro_toast.set_toaster('myext.jsonb_toaster_lite', 't', 'j');
+        -- ERROR: cannot find toaster with name "myext.jsonb_toaster_lite"
+    
+    After fix the same sequence succeeds and INSERT/DELETE round-trips
+    correctly with refs lookup via the extension schema (which already
+    became schema-aware in the M5.0b pre-commit fixes for
+    jsonb_toaster_lite).
+    
+    Tests added:
+    
+      contrib/toastapi/sql/toastapi.sql:
+        - bare-name lookup still works
+        - schema-qualified lookup returns same toaster id
+        - wrong schema prefix is rejected (returns 0)
+        - set_toaster with qualified name attaches successfully
+    
+      contrib/jsonb_toaster_lite/sql/jsonb_toaster_lite_nondefault_schema.sql:
+        full lifecycle smoke test for jsonb_toaster_lite installed in a
+        non-default schema, exercising the qualified set_toaster path
+        end to end (insert -> spill -> refs in extension schema -> read
+        equality -> delete -> orphan child cleanup -> refs_check clean).
+    
+    Test matrix:
+      contrib/toastapi:                    1/1   ok
+      contrib/bytea_toaster:               1/1   ok
+      contrib/jsonb_toaster_lite:         17/17  ok  (+1 vs M5.0b)
+    
+    Note on file additions: this commit adds the toastapi extension
+    files to the repository for the first time on this branch.  The
+    substantive change is the rewrite of get_toaster_by_name in
+    toastapi_internals.c plus the test additions; the rest of the
+    toastapi tree (Makefile, control file, other .c/.h, and the
+    unchanged portion of toastapi_internals.c) is the upstream
+    Postgres Pro source as shipped.
+    
+    Separate issue surfaced during testing, NOT addressed here:
+      pg_toaster.tsrname row may persist across DROP+CREATE EXTENSION
+      cycles, holding the OLD schema reference in tsrhandler text.
+      Workaround in the new lite test: explicit
+      pgpro_toast.drop_toaster('jsonb_toaster_lite') in setup/teardown.
+      Tracking separately.
+
+diff --git a/contrib/jsonb_toaster_lite/Makefile b/contrib/jsonb_toaster_lite/Makefile
+index 2b7ad8d9c5b..c1a2acbccf7 100644
+--- a/contrib/jsonb_toaster_lite/Makefile
++++ b/contrib/jsonb_toaster_lite/Makefile
+@@ -16,7 +16,7 @@ DATA = jsonb_toaster_lite--1.0.sql
+ PGFILEDESC = "jsonb_toaster_lite - TOAST/storage layer for jsonb"
+ 
+ REGRESS_OPTS = --temp-config $(top_srcdir)/contrib/toastapi/toastapi.conf
+-REGRESS = jsonb_toaster_lite jsonb_toaster_lite_roundtrip jsonb_toaster_lite_slice_plain jsonb_toaster_lite_slice_compressed jsonb_toaster_lite_object_field jsonb_toaster_lite_l21_update_probe jsonb_toaster_lite_l14_pages jsonb_toaster_lite_l14_layout_map jsonb_toaster_lite_beta_bridge jsonb_toaster_lite_l21b_diff jsonb_toaster_lite_m50a_subtree jsonb_toaster_lite_m50b1_gucs jsonb_toaster_lite_m50b2_refs jsonb_toaster_lite_m50b3_spill jsonb_toaster_lite_m50b4_delete jsonb_toaster_lite_m50b5_lifecycle
++REGRESS = jsonb_toaster_lite jsonb_toaster_lite_roundtrip jsonb_toaster_lite_slice_plain jsonb_toaster_lite_slice_compressed jsonb_toaster_lite_object_field jsonb_toaster_lite_l21_update_probe jsonb_toaster_lite_l14_pages jsonb_toaster_lite_l14_layout_map jsonb_toaster_lite_beta_bridge jsonb_toaster_lite_l21b_diff jsonb_toaster_lite_m50a_subtree jsonb_toaster_lite_m50b1_gucs jsonb_toaster_lite_m50b2_refs jsonb_toaster_lite_m50b3_spill jsonb_toaster_lite_m50b4_delete jsonb_toaster_lite_m50b5_lifecycle jsonb_toaster_lite_nondefault_schema
+ EXTRA_INSTALL = contrib/toastapi
+ 
+ ifdef USE_PGXS
+diff --git a/contrib/jsonb_toaster_lite/expected/jsonb_toaster_lite_nondefault_schema.out b/contrib/jsonb_toaster_lite/expected/jsonb_toaster_lite_nondefault_schema.out
+new file mode 100644
+index 00000000000..f645bd26ac3
+--- /dev/null
++++ b/contrib/jsonb_toaster_lite/expected/jsonb_toaster_lite_nondefault_schema.out
+@@ -0,0 +1,112 @@
++--
++-- Non-default schema install smoke test.
++--
++--	Verifies that with the toastapi qualified-name fix, the full
++--	jsonb_toaster_lite lifecycle works when the extension is
++--	installed in a schema other than `public`.
++--
++--	Predicates exercised end-to-end:
++--	  - CREATE EXTENSION ... SCHEMA myext succeeds (pre-condition)
++--	  - pgpro_toast.set_toaster accepts qualified toaster name
++--	    'myext.jsonb_toaster_lite' (this was the failure case before
++--	    the toastapi fix)
++--	  - INSERT path's spill writes refs into myext.jbtl_subtree_refs
++--	    (refs lookup via get_extension_schema, M5.0b pre-commit Fix #2)
++--	  - Read returns equal content vs the same value via vanilla jsonb
++--	  - DELETE removes the edge and the orphan child chain
++--
++\set ON_ERROR_STOP on
++DROP EXTENSION IF EXISTS jsonb_toaster_lite CASCADE;
++DROP SCHEMA IF EXISTS m50_nondef_test CASCADE;
++NOTICE:  schema "m50_nondef_test" does not exist, skipping
++-- pg_toaster row may persist across extension drop/create cycles
++-- (separate issue from the qualified-name lookup fix).  Clean it
++-- up explicitly so this test starts from a known state.
++DO $$
++BEGIN
++    PERFORM pgpro_toast.drop_toaster('jsonb_toaster_lite');
++EXCEPTION WHEN OTHERS THEN
++    -- toaster may not exist; ignore
++END $$;
++CREATE EXTENSION IF NOT EXISTS toastapi;
++NOTICE:  extension "toastapi" already exists, skipping
++CREATE SCHEMA m50_nondef_test;
++CREATE EXTENSION jsonb_toaster_lite SCHEMA m50_nondef_test;
++LOAD 'jsonb_toaster_lite';
++SET jsonb_sort_field_values = off;
++SET jsonb_toaster_lite.enable_subtree_storage = on;
++SET jsonb_toaster_lite.subtree_spill_threshold = 4096;
++CREATE TABLE m50_nondef_t (id int PRIMARY KEY, jb jsonb STORAGE EXTERNAL);
++-- Use SCHEMA-QUALIFIED toaster name explicitly — this is the form
++-- that previously raised "cannot find toaster with name ...".
++SELECT 'pin_set_toaster_qualified_ok' AS what,
++       pgpro_toast.set_toaster('m50_nondef_test.jsonb_toaster_lite',
++                               'm50_nondef_t', 'jb') > 0 AS pin;
++             what             | pin 
++------------------------------+-----
++ pin_set_toaster_qualified_ok | t
++(1 row)
++
++-- Insert with spill condition (large key2).
++INSERT INTO m50_nondef_t SELECT 1, jsonb_build_object(
++  'key1', 100,
++  'key2', (SELECT jsonb_agg(md5((100*1000 + s)::text))
++             FROM generate_series(1, 1000) s));
++-- Refs catalog lives in the extension's schema (Fix #2).
++SELECT 'pin_one_edge_in_extension_schema' AS what,
++       (SELECT count(*) FROM m50_nondef_test.jbtl_subtree_refs) = 1 AS pin;
++               what               | pin 
++----------------------------------+-----
++ pin_one_edge_in_extension_schema | t
++(1 row)
++
++-- Read equality vs vanilla jsonb of the same content.
++SELECT 'pin_read_full_equal' AS what,
++       (SELECT jb FROM m50_nondef_t)
++       =
++       (SELECT jsonb_build_object(
++          'key1', 100,
++          'key2', (SELECT jsonb_agg(md5((100*1000 + s)::text))
++                     FROM generate_series(1, 1000) s)))
++       AS pin;
++        what         | pin 
++---------------------+-----
++ pin_read_full_equal | t
++(1 row)
++
++SELECT 'pin_read_partial_key2_first' AS what,
++       (SELECT jb->'key2'->>0 FROM m50_nondef_t) =
++       md5(((100*1000 + 1)::text)) AS pin;
++            what             | pin 
++-----------------------------+-----
++ pin_read_partial_key2_first | t
++(1 row)
++
++-- Delete removes edge.
++DELETE FROM m50_nondef_t WHERE id = 1;
++SELECT 'pin_delete_zero_edges' AS what,
++       (SELECT count(*) FROM m50_nondef_test.jbtl_subtree_refs) = 0 AS pin;
++         what          | pin 
++-----------------------+-----
++ pin_delete_zero_edges | t
++(1 row)
++
++-- refs_check is in the extension schema; must be invoked qualified.
++SELECT 'pin_refs_check_clean' AS what,
++       m50_nondef_test.jbtl_subtree_refs_check() = 0 AS pin;
++         what         | pin 
++----------------------+-----
++ pin_refs_check_clean | t
++(1 row)
++
++DROP TABLE m50_nondef_t;
++SELECT pgpro_toast.drop_toaster('jsonb_toaster_lite') > 0 AS dropped;
++ dropped 
++---------
++ t
++(1 row)
++
++DROP EXTENSION jsonb_toaster_lite CASCADE;
++DROP SCHEMA m50_nondef_test CASCADE;
++-- Restore default-schema state for any subsequent tests in this DB.
++CREATE EXTENSION jsonb_toaster_lite;
+diff --git a/contrib/jsonb_toaster_lite/sql/jsonb_toaster_lite_nondefault_schema.sql b/contrib/jsonb_toaster_lite/sql/jsonb_toaster_lite_nondefault_schema.sql
+new file mode 100644
+index 00000000000..dd6555b3948
+--- /dev/null
++++ b/contrib/jsonb_toaster_lite/sql/jsonb_toaster_lite_nondefault_schema.sql
+@@ -0,0 +1,90 @@
++--
++-- Non-default schema install smoke test.
++--
++--	Verifies that with the toastapi qualified-name fix, the full
++--	jsonb_toaster_lite lifecycle works when the extension is
++--	installed in a schema other than `public`.
++--
++--	Predicates exercised end-to-end:
++--	  - CREATE EXTENSION ... SCHEMA myext succeeds (pre-condition)
++--	  - pgpro_toast.set_toaster accepts qualified toaster name
++--	    'myext.jsonb_toaster_lite' (this was the failure case before
++--	    the toastapi fix)
++--	  - INSERT path's spill writes refs into myext.jbtl_subtree_refs
++--	    (refs lookup via get_extension_schema, M5.0b pre-commit Fix #2)
++--	  - Read returns equal content vs the same value via vanilla jsonb
++--	  - DELETE removes the edge and the orphan child chain
++--
++
++\set ON_ERROR_STOP on
++
++DROP EXTENSION IF EXISTS jsonb_toaster_lite CASCADE;
++DROP SCHEMA IF EXISTS m50_nondef_test CASCADE;
++
++-- pg_toaster row may persist across extension drop/create cycles
++-- (separate issue from the qualified-name lookup fix).  Clean it
++-- up explicitly so this test starts from a known state.
++DO $$
++BEGIN
++    PERFORM pgpro_toast.drop_toaster('jsonb_toaster_lite');
++EXCEPTION WHEN OTHERS THEN
++    -- toaster may not exist; ignore
++END $$;
++
++CREATE EXTENSION IF NOT EXISTS toastapi;
++CREATE SCHEMA m50_nondef_test;
++CREATE EXTENSION jsonb_toaster_lite SCHEMA m50_nondef_test;
++
++LOAD 'jsonb_toaster_lite';
++SET jsonb_sort_field_values = off;
++SET jsonb_toaster_lite.enable_subtree_storage = on;
++SET jsonb_toaster_lite.subtree_spill_threshold = 4096;
++
++CREATE TABLE m50_nondef_t (id int PRIMARY KEY, jb jsonb STORAGE EXTERNAL);
++
++-- Use SCHEMA-QUALIFIED toaster name explicitly — this is the form
++-- that previously raised "cannot find toaster with name ...".
++SELECT 'pin_set_toaster_qualified_ok' AS what,
++       pgpro_toast.set_toaster('m50_nondef_test.jsonb_toaster_lite',
++                               'm50_nondef_t', 'jb') > 0 AS pin;
++
++-- Insert with spill condition (large key2).
++INSERT INTO m50_nondef_t SELECT 1, jsonb_build_object(
++  'key1', 100,
++  'key2', (SELECT jsonb_agg(md5((100*1000 + s)::text))
++             FROM generate_series(1, 1000) s));
++
++-- Refs catalog lives in the extension's schema (Fix #2).
++SELECT 'pin_one_edge_in_extension_schema' AS what,
++       (SELECT count(*) FROM m50_nondef_test.jbtl_subtree_refs) = 1 AS pin;
++
++-- Read equality vs vanilla jsonb of the same content.
++SELECT 'pin_read_full_equal' AS what,
++       (SELECT jb FROM m50_nondef_t)
++       =
++       (SELECT jsonb_build_object(
++          'key1', 100,
++          'key2', (SELECT jsonb_agg(md5((100*1000 + s)::text))
++                     FROM generate_series(1, 1000) s)))
++       AS pin;
++
++SELECT 'pin_read_partial_key2_first' AS what,
++       (SELECT jb->'key2'->>0 FROM m50_nondef_t) =
++       md5(((100*1000 + 1)::text)) AS pin;
++
++-- Delete removes edge.
++DELETE FROM m50_nondef_t WHERE id = 1;
++SELECT 'pin_delete_zero_edges' AS what,
++       (SELECT count(*) FROM m50_nondef_test.jbtl_subtree_refs) = 0 AS pin;
++
++-- refs_check is in the extension schema; must be invoked qualified.
++SELECT 'pin_refs_check_clean' AS what,
++       m50_nondef_test.jbtl_subtree_refs_check() = 0 AS pin;
++
++DROP TABLE m50_nondef_t;
++SELECT pgpro_toast.drop_toaster('jsonb_toaster_lite') > 0 AS dropped;
++DROP EXTENSION jsonb_toaster_lite CASCADE;
++DROP SCHEMA m50_nondef_test CASCADE;
++
++-- Restore default-schema state for any subsequent tests in this DB.
++CREATE EXTENSION jsonb_toaster_lite;

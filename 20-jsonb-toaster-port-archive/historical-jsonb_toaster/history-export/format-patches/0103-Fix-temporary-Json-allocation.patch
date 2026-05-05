@@ -1,0 +1,38 @@
+From bb695504c794476bafec42b349d6e694918c8a43 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Tue, 17 May 2022 14:38:57 +0300
+Subject: [PATCH 103/127] Fix temporary Json allocation
+
+---
+ contrib/jsonb_toaster/jsonb_toaster.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/contrib/jsonb_toaster/jsonb_toaster.c b/contrib/jsonb_toaster/jsonb_toaster.c
+index f1108ed5ae..f9e304d590 100644
+--- a/contrib/jsonb_toaster/jsonb_toaster.c
++++ b/contrib/jsonb_toaster/jsonb_toaster.c
+@@ -2532,8 +2532,8 @@ jsonb_toaster_copy(Relation rel, JsonContainer *jc, char cmethod)
+ 		if (JsonContainerContainsToasted(jc))
+ 		{
+ 			//Json	   *js = DatumGetJson(PointerGetDatum(jb), &jsonxContainerOps, NULL);
+-			Json		jsbuf;
+-			Json	   *js = JsonExpand(&jsbuf, PointerGetDatum(jb), false, &jsonxContainerOps);
++			char	   *jsbuf = alloca(JsonAllocSize(jsonxContainerOps.data_size)); /* XXX */
++			Json	   *js = JsonExpand((Json *) jsbuf, PointerGetDatum(jb), false, &jsonxContainerOps);
+ 
+ 			jsonxInit(JsonRoot(js), PointerGetDatum(jb));
+ 
+@@ -2764,8 +2764,8 @@ jsonb_toaster_cmp(Relation rel, JsonContainer *new_jc, JsonContainer *old_jc, ch
+ #endif
+ 	{
+ 		//Json	   *js = DatumGetJson(PointerGetDatum(jb), &jsonxContainerOps, NULL);
+-		Json		jsbuf;
+-		Json	   *js = JsonExpand(&jsbuf, PointerGetDatum(jb), false, &jsonxContainerOps);
++		char	   *jsbuf = alloca(JsonAllocSize(jsonxContainerOps.data_size)); /* XXX */
++		Json	   *js = JsonExpand((Json *) jsbuf, PointerGetDatum(jb), false, &jsonxContainerOps);
+ 
+ 		jsonxInit(JsonRoot(js), PointerGetDatum(jb));
+ 
+-- 
+2.43.0
+

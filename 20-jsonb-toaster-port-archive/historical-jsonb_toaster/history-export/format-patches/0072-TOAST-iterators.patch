@@ -1,0 +1,1315 @@
+From 33e2b76ac4f2d0a8b2c1bb801bfe581d156ba4b1 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Thu, 7 Jan 2021 05:21:38 +0300
+Subject: [PATCH 072/127] TOAST iterators
+
+---
+ src/backend/access/common/Makefile          |   1 +
+ src/backend/access/common/detoast.c         | 131 +++++++
+ src/backend/access/common/toast_internals.c | 363 ++++++++++++++++++++
+ src/backend/utils/adt/jsonb_util.c          | 156 ++++++++-
+ src/backend/utils/adt/varlena.c             |  29 +-
+ src/backend/utils/misc/guc.c                |   9 +
+ src/common/pg_lzcompress.c                  |   9 +-
+ src/include/access/detoast.h                | 180 ++++++++++
+ src/include/access/toasterapi.h             |   2 +-
+ src/include/fmgr.h                          |  13 +
+ src/include/utils/jsonb.h                   |   1 +
+ 11 files changed, 866 insertions(+), 28 deletions(-)
+ create mode 100644 src/backend/access/common/detoast.c
+ create mode 100644 src/include/access/detoast.h
+
+diff --git a/src/backend/access/common/Makefile b/src/backend/access/common/Makefile
+index 47890d9e46..b9aff0ccfd 100644
+--- a/src/backend/access/common/Makefile
++++ b/src/backend/access/common/Makefile
+@@ -15,6 +15,7 @@ include $(top_builddir)/src/Makefile.global
+ OBJS = \
+ 	attmap.o \
+ 	bufmask.o \
++	detoast.o \
+ 	heaptuple.o \
+ 	indextuple.o \
+ 	printsimple.o \
+diff --git a/src/backend/access/common/detoast.c b/src/backend/access/common/detoast.c
+new file mode 100644
+index 0000000000..51965ce823
+--- /dev/null
++++ b/src/backend/access/common/detoast.c
+@@ -0,0 +1,131 @@
++/*-------------------------------------------------------------------------
++ *
++ * detoast.c
++ *	  Retrieve compressed or external variable size attributes.
++ *
++ * Copyright (c) 2000-2022, PostgreSQL Global Development Group
++ *
++ * IDENTIFICATION
++ *	  src/backend/access/common/detoast.c
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#include "postgres.h"
++
++#include "access/detoast.h"
++#include "access/table.h"
++#include "access/tableam.h"
++#include "access/toast_internals.h"
++#include "common/int.h"
++#include "common/pg_lzcompress.h"
++#include "utils/expandeddatum.h"
++#include "utils/rel.h"
++#include "access/toasterapi.h"
++
++/* ----------
++ * create_detoast_iterator -
++ *
++ * It only makes sense to initialize a de-TOAST iterator for external on-disk values.
++ *
++ * ----------
++ */
++DetoastIterator
++create_detoast_iterator(struct varlena *attr)
++{
++	struct varatt_external toast_pointer;
++	DetoastIterator iter;
++	if (VARATT_IS_EXTERNAL_ONDISK(attr))
++	{
++		FetchDatumIterator fetch_iter;
++
++		iter = (DetoastIterator) palloc0(sizeof(DetoastIteratorData));
++		iter->done = false;
++		iter->nrefs = 1;
++
++		/* This is an externally stored datum --- initialize fetch datum iterator */
++		iter->fetch_datum_iterator = fetch_iter = create_fetch_datum_iterator(attr);
++		VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
++		if (VARATT_EXTERNAL_IS_COMPRESSED(toast_pointer))
++		{
++			iter->compressed = true;
++
++			/* prepare buffer to received decompressed data */
++			iter->buf = create_toast_buffer(toast_pointer.va_rawsize, false);
++
++			/* initialize state for pglz_decompress_iterate() */
++			iter->ctrl = 0;
++			iter->ctrlc = INVALID_CTRLC;
++		}
++		else
++		{
++			iter->compressed = false;
++
++			/* point the buffer directly at the raw data */
++			iter->buf = fetch_iter->buf;
++		}
++		return iter;
++	}
++	else if (VARATT_IS_EXTERNAL_INDIRECT(attr))
++	{
++		/* indirect pointer --- dereference it */
++		struct varatt_indirect redirect;
++
++		VARATT_EXTERNAL_GET_POINTER(redirect, attr);
++		attr = (struct varlena *) redirect.pointer;
++
++		/* nested indirect Datums aren't allowed */
++		Assert(!VARATT_IS_EXTERNAL_INDIRECT(attr));
++
++		/* recurse in case value is still extended in some other way */
++		return create_detoast_iterator(attr);
++
++	}
++	else if (VARATT_IS_COMPRESSED(attr))
++	{
++		ToastBuffer *buf;
++
++		iter = (DetoastIterator) palloc0(sizeof(DetoastIteratorData));
++		iter->done = false;
++		iter->nrefs = 1;
++
++		iter->fetch_datum_iterator = palloc0(sizeof(*iter->fetch_datum_iterator));
++		iter->fetch_datum_iterator->buf = buf = create_toast_buffer(VARSIZE_ANY(attr), true);
++		iter->fetch_datum_iterator->done = true;
++		iter->compressed = true;
++
++		memcpy((void *) buf->buf, attr, VARSIZE_ANY(attr));
++		buf->limit = (char *) buf->capacity;
++
++		/* prepare buffer to received decompressed data */
++		iter->buf = create_toast_buffer(TOAST_COMPRESS_EXTSIZE(attr) + VARHDRSZ, false);
++
++		/* initialize state for pglz_decompress_iterate() */
++		iter->ctrl = 0;
++		iter->ctrlc = INVALID_CTRLC;
++		return iter;
++	}
++	else
++		/* in-line value -- no iteration used, even if it's compressed */
++		return NULL;
++}
++
++/* ----------
++ * free_detoast_iterator -
++ *
++ * Free memory used by the de-TOAST iterator, including buffers and
++ * fetch datum iterator.
++ * ----------
++ */
++void
++free_detoast_iterator(DetoastIterator iter)
++{
++	if (iter == NULL)
++		return;
++	if (--iter->nrefs > 0)
++		return;
++	if (iter->compressed)
++		free_toast_buffer(iter->buf);
++	free_fetch_datum_iterator(iter->fetch_datum_iterator);
++	pfree(iter);
++}
+diff --git a/src/backend/access/common/toast_internals.c b/src/backend/access/common/toast_internals.c
+index 9ea2cbbc03..4f4b20ad79 100644
+--- a/src/backend/access/common/toast_internals.c
++++ b/src/backend/access/common/toast_internals.c
+@@ -1134,3 +1134,366 @@ toast_extract_chunk_fields(Relation toastrel, TupleDesc toasttupDesc,
+ 		*chunkdata = NULL;
+ 	}
+ }
++
++/* ----------
++ * create_fetch_datum_iterator -
++ *
++ * Initialize fetch datum iterator.
++ * ----------
++ */
++FetchDatumIterator
++create_fetch_datum_iterator(struct varlena *attr)
++{
++	int			validIndex;
++	FetchDatumIterator iter;
++
++	if (!VARATT_IS_EXTERNAL_ONDISK(attr))
++		elog(ERROR, "create_fetch_datum_iterator shouldn't be called for non-ondisk datums");
++
++	iter = (FetchDatumIterator) palloc0(sizeof(FetchDatumIteratorData));
++
++	/* Must copy to access aligned fields */
++	VARATT_EXTERNAL_GET_POINTER(iter->toast_pointer, attr);
++
++	iter->ressize = VARATT_EXTERNAL_GET_EXTSIZE(iter->toast_pointer);
++	iter->numchunks = ((iter->ressize - 1) / TOAST_MAX_CHUNK_SIZE) + 1;
++
++	/*
++	 * Open the toast relation and its indexes
++	 */
++	iter->toastrel = table_open(iter->toast_pointer.va_toastrelid, AccessShareLock);
++
++	/* Look for the valid index of the toast relation */
++	validIndex = toast_open_indexes(iter->toastrel,
++									AccessShareLock,
++									&iter->toastidxs,
++									&iter->num_indexes);
++
++	/*
++	 * Setup a scan key to fetch from the index by va_valueid
++	 */
++	ScanKeyInit(&iter->toastkey,
++				(AttrNumber) 1,
++				BTEqualStrategyNumber, F_OIDEQ,
++				ObjectIdGetDatum(iter->toast_pointer.va_valueid));
++
++	/*
++	 * Read the chunks by index
++	 *
++	 * Note that because the index is actually on (valueid, chunkidx) we will
++	 * see the chunks in chunkidx order, even though we didn't explicitly ask
++	 * for it.
++	 */
++
++	init_toast_snapshot(&iter->snapshot);
++	iter->toastscan = systable_beginscan_ordered(iter->toastrel, iter->toastidxs[validIndex],
++												 &iter->snapshot, 1, &iter->toastkey);
++
++	iter->buf = create_toast_buffer(iter->ressize + VARHDRSZ,
++									VARATT_EXTERNAL_IS_COMPRESSED(iter->toast_pointer));
++
++	iter->nextidx = 0;
++	iter->done = false;
++
++	return iter;
++}
++
++void
++free_fetch_datum_iterator(FetchDatumIterator iter)
++{
++	if (iter == NULL)
++		return;
++
++	if (!iter->done)
++	{
++		systable_endscan_ordered(iter->toastscan);
++		toast_close_indexes(iter->toastidxs, iter->num_indexes, AccessShareLock);
++		table_close(iter->toastrel, AccessShareLock);
++	}
++	free_toast_buffer(iter->buf);
++	pfree(iter);
++}
++
++/* ----------
++ * fetch_datum_iterate -
++ *
++ * Iterate through the toasted value referenced by iterator.
++ *
++ * As long as there is another chunk data in external storage,
++ * fetch it into iterator's toast buffer.
++ * ----------
++ */
++void
++fetch_datum_iterate(FetchDatumIterator iter)
++{
++	HeapTuple	ttup;
++	TupleDesc	toasttupDesc;
++	int32		residx;
++	Pointer		chunk;
++	bool		isnull;
++	char		*chunkdata;
++	int32		chunksize;
++
++	Assert(iter != NULL && !iter->done);
++
++	ttup = systable_getnext_ordered(iter->toastscan, ForwardScanDirection);
++	if (ttup == NULL)
++	{
++		/*
++		 * Final checks that we successfully fetched the datum
++		 */
++		if (iter->nextidx != iter->numchunks)
++			elog(ERROR, "missing chunk number %d for toast value %u in %s",
++				 iter->nextidx,
++				 iter->toast_pointer.va_valueid,
++				 RelationGetRelationName(iter->toastrel));
++
++		/*
++		 * End scan and close relations
++		 */
++		systable_endscan_ordered(iter->toastscan);
++		toast_close_indexes(iter->toastidxs, iter->num_indexes, AccessShareLock);
++		table_close(iter->toastrel, AccessShareLock);
++
++		iter->done = true;
++		return;
++	}
++
++	/*
++	 * Have a chunk, extract the sequence number and the data
++	 */
++	toasttupDesc = iter->toastrel->rd_att;
++	residx = DatumGetInt32(fastgetattr(ttup, 2, toasttupDesc, &isnull));
++	Assert(!isnull);
++	chunk = DatumGetPointer(fastgetattr(ttup, 3, toasttupDesc, &isnull));
++	Assert(!isnull);
++	if (!VARATT_IS_EXTENDED(chunk))
++	{
++		chunksize = VARSIZE(chunk) - VARHDRSZ;
++		chunkdata = VARDATA(chunk);
++	}
++	else if (VARATT_IS_SHORT(chunk))
++	{
++		/* could happen due to heap_form_tuple doing its thing */
++		chunksize = VARSIZE_SHORT(chunk) - VARHDRSZ_SHORT;
++		chunkdata = VARDATA_SHORT(chunk);
++	}
++	else
++	{
++		/* should never happen */
++		elog(ERROR, "found toasted toast chunk for toast value %u in %s",
++			 iter->toast_pointer.va_valueid,
++			 RelationGetRelationName(iter->toastrel));
++		chunksize = 0;		/* keep compiler quiet */
++		chunkdata = NULL;
++	}
++
++	/*
++	 * Some checks on the data we've found
++	 */
++	if (residx != iter->nextidx)
++		elog(ERROR, "unexpected chunk number %d (expected %d) for toast value %u in %s",
++			 residx, iter->nextidx,
++			 iter->toast_pointer.va_valueid,
++			 RelationGetRelationName(iter->toastrel));
++	if (residx < iter->numchunks - 1)
++	{
++		if (chunksize != TOAST_MAX_CHUNK_SIZE)
++			elog(ERROR, "unexpected chunk size %d (expected %d) in chunk %d of %d for toast value %u in %s",
++				 chunksize, (int) TOAST_MAX_CHUNK_SIZE,
++				 residx, iter->numchunks,
++				 iter->toast_pointer.va_valueid,
++				 RelationGetRelationName(iter->toastrel));
++	}
++	else if (residx == iter->numchunks - 1)
++	{
++		if ((residx * TOAST_MAX_CHUNK_SIZE + chunksize) != iter->ressize)
++			elog(ERROR, "unexpected chunk size %d (expected %d) in final chunk %d for toast value %u in %s",
++				 chunksize,
++				 (int) (iter->ressize - residx * TOAST_MAX_CHUNK_SIZE),
++				 residx,
++				 iter->toast_pointer.va_valueid,
++				 RelationGetRelationName(iter->toastrel));
++	}
++	else
++		elog(ERROR, "unexpected chunk number %d (out of range %d..%d) for toast value %u in %s",
++			 residx,
++			 0, iter->numchunks - 1,
++			 iter->toast_pointer.va_valueid,
++			 RelationGetRelationName(iter->toastrel));
++
++	/*
++	 * Copy the data into proper place in our iterator buffer
++	 */
++	memcpy(iter->buf->limit, chunkdata, chunksize);
++	iter->buf->limit += chunksize;
++
++	iter->nextidx++;
++}
++
++/* ----------
++ * create_toast_buffer -
++ *
++ * Create and initialize a TOAST buffer.
++ *
++ * size: buffer size include header
++ * compressed: whether TOAST value is compressed
++ * ----------
++ */
++ToastBuffer *
++create_toast_buffer(int32 size, bool compressed)
++{
++	ToastBuffer *buf = (ToastBuffer *) palloc0(sizeof(ToastBuffer));
++	buf->buf = (const char *) palloc0(size);
++	if (compressed) {
++		SET_VARSIZE_COMPRESSED(buf->buf, size);
++		/*
++		 * Note the constraint buf->position <= buf->limit may be broken
++		 * at initialization. Make sure that the constraint is satisfied
++		 * when consuming chars.
++		 */
++		buf->position = VARDATA_4B_C(buf->buf);
++	}
++	else
++	{
++		SET_VARSIZE(buf->buf, size);
++		buf->position = VARDATA_4B(buf->buf);
++	}
++	buf->limit = VARDATA(buf->buf);
++	buf->capacity = buf->buf + size;
++
++	return buf;
++}
++
++void
++free_toast_buffer(ToastBuffer *buf)
++{
++	if (buf == NULL)
++		return;
++
++	pfree((void *)buf->buf);
++	pfree(buf);
++}
++
++/* ----------
++ * pglz_decompress_iterate -
++ *
++ * This function is based on pglz_decompress(), with these additional
++ * requirements:
++ *
++ * 1. We need to save the current control byte and byte position for the
++ * caller's next iteration.
++ *
++ * 2. In pglz_decompress(), we can assume we have all the source bytes
++ * available. This is not the case when we decompress one chunk at a
++ * time, so we have to make sure that we only read bytes available in the
++ * current chunk.
++ * ----------
++ */
++void
++pglz_decompress_iterate(ToastBuffer *source, ToastBuffer *dest,
++						DetoastIterator iter, unsigned char *destend)
++{
++	const unsigned char *sp;
++	const unsigned char *srcend;
++	unsigned char *dp;
++
++	/*
++	 * In the while loop, sp may be incremented such that it points beyond
++	 * srcend. To guard against reading beyond the end of the current chunk,
++	 * we set srcend such that we exit the loop when we are within four bytes
++	 * of the end of the current chunk. When source->limit reaches
++	 * source->capacity, we are decompressing the last chunk, so we can (and
++	 * need to) read every byte.
++	 */
++	srcend = (const unsigned char *)
++		(source->limit == source->capacity ? source->limit : (source->limit - 4));
++	sp = (const unsigned char *) source->position;
++	dp = (unsigned char *) dest->limit;
++	if (destend < (unsigned char *) dest->capacity)
++		destend = (unsigned char *) dest->capacity;
++
++	while (sp < srcend && dp < destend)
++	{
++		/*
++		 * Read one control byte and process the next 8 items (or as many as
++		 * remain in the compressed input).
++		 */
++		unsigned char ctrl;
++		int			ctrlc;
++
++		if (iter->ctrlc != INVALID_CTRLC)
++		{
++			ctrl = iter->ctrl;
++			ctrlc = iter->ctrlc;
++		}
++		else
++		{
++			ctrl = *sp++;
++			ctrlc = 0;
++		}
++
++
++		for (; ctrlc < INVALID_CTRLC && sp < srcend && dp < destend; ctrlc++)
++		{
++
++			if (ctrl & 1)
++			{
++				/*
++				 * Set control bit means we must read a match tag. The match
++				 * is coded with two bytes. First byte uses lower nibble to
++				 * code length - 3. Higher nibble contains upper 4 bits of the
++				 * offset. The next following byte contains the lower 8 bits
++				 * of the offset. If the length is coded as 18, another
++				 * extension tag byte tells how much longer the match really
++				 * was (0-255).
++				 */
++				int32		len;
++				int32		off;
++
++				len = (sp[0] & 0x0f) + 3;
++				off = ((sp[0] & 0xf0) << 4) | sp[1];
++				sp += 2;
++				if (len == 18)
++					len += *sp++;
++
++				/*
++				 * Now we copy the bytes specified by the tag from OUTPUT to
++				 * OUTPUT (copy len bytes from dp - off to dp). The copied
++				 * areas could overlap; to prevent possible uncertainty, we
++				 * copy only non-overlapping regions.
++				 */
++				len = Min(len, destend - dp);
++				while (off < len)
++				{
++					/* see comments in common/pg_lzcompress.c */
++					memcpy(dp, dp - off, off);
++					len -= off;
++					dp += off;
++					off += off;
++				}
++				memcpy(dp, dp - off, len);
++				dp += len;
++			}
++			else
++			{
++				/*
++				 * An unset control bit means LITERAL BYTE. So we just copy
++				 * one from INPUT to OUTPUT.
++				 */
++				*dp++ = *sp++;
++			}
++
++			/*
++			 * Advance the control bit
++			 */
++			ctrl >>= 1;
++		}
++
++		iter->ctrlc = ctrlc;
++		iter->ctrl = ctrl;
++	}
++
++	source->position = (char *) sp;
++	dest->limit = (char *) dp;
++}
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 5bd70fb339..0f212a72ff 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -14,6 +14,7 @@
+ #include "postgres.h"
+ 
+ #include "access/detoast.h"
++#include "access/toast_helper.h"
+ #include "access/toast_internals.h"
+ #include "catalog/pg_collation.h"
+ #include "catalog/pg_type.h"
+@@ -30,6 +31,8 @@
+ #include "utils/memutils.h"
+ #include "utils/varlena.h"
+ 
++#define JSONB_DETOAST_ITERATOR
++
+ /*
+  * Maximum number of elements in an array (or key/value pairs in an object).
+  * This is limited by two things: the size of the JEntry array must fit
+@@ -63,7 +66,11 @@ typedef struct CompressedDatum
+ 
+ typedef struct CompressedJsonb
+ {
++#ifndef JSONB_DETOAST_ITERATOR
+ 	CompressedDatum *datum;
++#else
++	DetoastIterator iter;
++#endif
+ 	int			offset;
+ } CompressedJsonb;
+ 
+@@ -154,10 +161,11 @@ static JsonbValue *fillCompressedJsonbValue(CompressedJsonb *cjb,
+ 											const JsonbContainerHeader *container,
+ 											int index, char *base_addr,
+ 											uint32 offset, JsonValue *result);
+-static JsonbContainer *jsonbzDecompress(JsonContainer *jc);
++static JsonbContainerHeader *jsonbzDecompress(JsonContainer *jc);
+ 
+ bool jsonb_sort_field_values = true;		/* GUC */
+-bool jsonb_partial_decompression = true;	/*GUC */
++bool jsonb_partial_decompression = true;	/* GUC */
++bool jsonb_partial_detoast = true;			/* GUC */
+ 
+ JsonValue *
+ JsonValueUnpackBinary(const JsonValue *jbv)
+@@ -578,6 +586,7 @@ initKVMap(JsonbKVMap *kvmap, void *pentries, int field_count, bool sorted)
+ 	else
+ 	{
+ 		kvmap->entry_size = 0;
++		kvmap->map.entries = NULL;
+ 
+ 		return pentries;
+ 	}
+@@ -1344,8 +1353,12 @@ jsonbIteratorInitExt(JsonContainer *cont,
+ 	}
+ 
+ 	if (it->dataProper && cjb)
++#ifndef JSONB_DETOAST_ITERATOR
+ 		CompressedDatumDecompress(cjb->datum,
+ 								  it->dataProper - (char *) cjb->datum->data);
++#else
++		PG_DETOAST_ITERATE(cjb->iter, it->dataProper);
++#endif
+ 
+ 	return (JsonIterator *) it;
+ }
+@@ -2516,6 +2529,7 @@ jsonbContainerOps =
+ 	NULL
+ };
+ 
++#ifndef JSONB_DETOAST_ITERATOR
+ static void
+ CompressedDatumInit(CompressedDatum *cd, Datum d)
+ {
+@@ -2594,11 +2608,16 @@ CompressedDatumDecompressAll(CompressedDatum *cd)
+ 		cd->decompressed_len = cd->total_len;
+ 	}
+ }
++#endif
+ 
+ static void
+ jsonbzInitContainer(JsonContainerData *jc, CompressedJsonb *cjb, int len)
+ {
++#ifndef JSONB_DETOAST_ITERATOR
+ 	JsonbDatum *jb = (JsonbDatum *) cjb->datum->data;
++#else
++	JsonbDatum *jb = (JsonbDatum *) cjb->iter->buf->buf;
++#endif
+ 	JsonbContainerHeader *jbc = (JsonbContainerHeader *)((char *) jb + cjb->offset);
+ 
+ 	*(CompressedJsonb *) &jc->_data = *cjb;
+@@ -2608,14 +2627,22 @@ jsonbzInitContainer(JsonContainerData *jc, CompressedJsonb *cjb, int len)
+ 	jsonbInitContainerFromHeader(jc, jbc);
+ }
+ 
+-static JsonbContainer *
++static JsonbContainerHeader *
+ jsonbzDecompress(JsonContainer *jc)
+ {
+-	CompressedJsonb *cjb = (void *) &jc->_data;
+-	Jsonb	   *jb = (Jsonb *) cjb->datum->data;
+-	JsonbContainer *container = (JsonbContainer *)((char *) jb + cjb->offset);
++	CompressedJsonb *cjb = (CompressedJsonb *) &jc->_data;
++#ifndef JSONB_DETOAST_ITERATOR
++	JsonbDatum *jb = (JsonbDatum *) cjb->datum->data;
++#else
++	JsonbDatum *jb = (JsonbDatum *) cjb->iter->buf->buf;
++#endif
++	JsonbContainerHeader *container = (JsonbContainerHeader *)((char *) jb + cjb->offset);
+ 
++#ifndef JSONB_DETOAST_ITERATOR
+ 	CompressedDatumDecompress(cjb->datum, cjb->offset + jc->len);
++#else
++	PG_DETOAST_ITERATE(cjb->iter, cjb->iter->buf->buf + cjb->offset + jc->len);
++#endif
+ 
+ 	return container;
+ }
+@@ -2636,29 +2663,48 @@ fillCompressedJsonbValue(CompressedJsonb *cjb,
+ 		return result;
+ 	}
+ 
++#ifndef JSONB_DETOAST_ITERATOR
+ 	base_offset = base_addr - (char *) cjb->datum->data;
++#else
++	base_offset = base_addr - (char *) cjb->iter->buf->buf;
++#endif
+ 
+ 	if (JBE_ISCONTAINER(entry) /* && len > JSONBZ_MIN_CONTAINER_LEN */)
+ 	{
+ 		JsonContainerData *cont = JsonContainerAlloc(&jsonbzContainerOps);
+ 		CompressedJsonb cjb2;
+ 
++#ifndef JSONB_DETOAST_ITERATOR
+ 		cjb2.datum = cjb->datum;
++#else
++		cjb2.iter = cjb->iter;
++		//cjb2.iter->nrefs++;
++#endif
++
+ 		/* Remove alignment padding from data pointer and length */
+ 		cjb2.offset = base_offset + INTALIGN(offset);
+ 
+ 		len -= INTALIGN(offset) - offset;
+ 
++#ifndef JSONB_DETOAST_ITERATOR
+ 		CompressedDatumDecompress(cjb->datum, cjb2.offset +
+ 								  offsetof(JsonbContainerHeader, children));
++#else
++		PG_DETOAST_ITERATE(cjb->iter, cjb->iter->buf->buf + cjb2.offset +
++						   offsetof(JsonbContainerHeader, children));
++#endif
+ 
+ 		jsonbzInitContainer(cont, &cjb2, len);
+ 		JsonValueInitBinary(result, cont);
+ 	}
+ 	else
+ 	{
++#ifndef JSONB_DETOAST_ITERATOR
+ 		//CompressedDatumDecompressAll(cjb->datum);
+ 		CompressedDatumDecompress(cjb->datum, base_offset + offset + len);
++#else
++		PG_DETOAST_ITERATE(cjb->iter, cjb->iter->buf->buf + base_offset + offset + len);
++#endif
+ 		fillJsonbValue(container, index, base_addr, offset, result);
+ 	}
+ 
+@@ -2669,7 +2715,11 @@ static JsonbValue *
+ findValueInCompressedJsonbObject(CompressedJsonb *cjb, const char *keystr, int keylen,
+ 								 JsonValue *res)
+ {
++#ifndef JSONB_DETOAST_ITERATOR
+ 	JsonbDatum *jb = (JsonbDatum *) cjb->datum->data;
++#else
++	JsonbDatum *jb = (JsonbDatum *) cjb->iter->buf->buf;
++#endif
+ 	JsonbContainerHeader *container = (JsonbContainerHeader *)((char *) jb + cjb->offset);
+ 	JsonbValue	key;
+ 	JEntry	   *children = container->children;
+@@ -2696,10 +2746,14 @@ findValueInCompressedJsonbObject(CompressedJsonb *cjb, const char *keystr, int k
+ 	key.val.string.val = keystr;
+ 	key.val.string.len = keylen;
+ 
++#ifndef JSONB_DETOAST_ITERATOR
+ 	Assert(cjb->datum->compressed);
+ 		//return findJsonbValueFromContainer(container, JB_FOBJECT, &key);
+ 
+ 	CompressedDatumDecompress(cjb->datum, base_offset);
++#else
++	PG_DETOAST_ITERATE(cjb->iter, cjb->iter->buf->buf + base_offset);
++#endif
+ 
+ 	/* Binary search on object/pair keys *only* */
+ 	while (stopLow < stopHigh)
+@@ -2714,7 +2768,11 @@ findValueInCompressedJsonbObject(CompressedJsonb *cjb, const char *keystr, int k
+ 		offset = getJsonbOffset(container, stopMiddle);
+ 		len = getJsonbLength(container, stopMiddle);
+ 
++#ifndef JSONB_DETOAST_ITERATOR
+ 		CompressedDatumDecompress(cjb->datum, base_offset + offset + len);
++#else
++		PG_DETOAST_ITERATE(cjb->iter, cjb->iter->buf->buf + base_offset + offset + len);
++#endif
+ 
+ 		difference = lengthCompareJsonbString(base_addr + offset, len,
+ 											  key.val.string.val,
+@@ -2749,6 +2807,7 @@ jsonbzFindKeyInObject(JsonContainer *jc, const char *key, int len,
+ 					  JsonValue *res)
+ {
+ 	CompressedJsonb *cjb = (void *) &jc->_data;
++#ifndef JSONB_DETOAST_ITERATOR	/* FIXME */
+ 	JsonbDatum *jb = (JsonbDatum *) cjb->datum->data;
+ 	JsonbContainerHeader *jbc = (JsonbContainerHeader *)((char *) jb + cjb->offset);
+ 
+@@ -2760,6 +2819,7 @@ jsonbzFindKeyInObject(JsonContainer *jc, const char *key, int len,
+ 
+ 		return jsonbFindKeyInObject(&jcd, key, len, res);
+ 	}
++#endif
+ 
+ 	return findValueInCompressedJsonbObject(cjb, key, len, res);
+ }
+@@ -2777,9 +2837,12 @@ typedef struct JsonbzArrayIterator
+ static void
+ JsonbzArrayIteratorInit(JsonbzArrayIterator *it, CompressedJsonb *cjb)
+ {
++#ifndef JSONB_DETOAST_ITERATOR
+ 	JsonbDatum *jb = (JsonbDatum *) cjb->datum->data;
+-	const JsonbContainerHeader *jbc =
+-		(const JsonbContainerHeader *)((char *) jb + cjb->offset);
++#else
++	JsonbDatum *jb = (JsonbDatum *) cjb->iter->buf->buf;
++#endif
++	const JsonbContainerHeader *jbc = (const JsonbContainerHeader *)((char *) jb + cjb->offset);
+ 
+ 	it->cjb = cjb;
+ 	it->container = jbc;
+@@ -2854,22 +2917,36 @@ static JsonIterator *
+ jsonbzIteratorInit(JsonContainer *jc)
+ {
+ 	CompressedJsonb *cjb = (void *) &jc->_data;
+-	Jsonb	   *jb = (Jsonb *) cjb->datum->data;
++#ifndef JSONB_DETOAST_ITERATOR
++	JsonbDatum *jb = (JsonbDatum *) cjb->datum->data;
++#else
++	JsonbDatum *jb = (JsonbDatum *) cjb->iter->buf->buf;
++#endif
+ 	JsonbContainerHeader *jbc = (JsonbContainerHeader *)((char *) jb + cjb->offset);
+ 
+ 	if (!jsonb_partial_decompression)
++#ifndef JSONB_DETOAST_ITERATOR
+ 		CompressedDatumDecompressAll(cjb->datum);
++#else
++		PG_DETOAST_ITERATE(cjb->iter, cjb->iter->buf->capacity);
++#endif
+ 
+ 	return jsonbIteratorInitExt(jc, jbc, cjb);
+ }
+ 
+ static void
++#ifndef JSONB_DETOAST_ITERATOR
+ jsonbzInitFromCompresedDatum(JsonContainerData *jc, CompressedDatum *cd)
++#else
++jsonbzInitFromDetoastIterator(JsonContainerData *jc, DetoastIterator iter)
++#endif
+ {
+ 	CompressedJsonb *cjb = palloc(sizeof(*cjb));
++#ifndef JSONB_DETOAST_ITERATOR
++	CompressedDatum *cd = palloc(sizeof(*cd));
+ 
+ 	cjb->datum = cd;
+-	cjb->offset = offsetof(Jsonb, root);
++	cjb->offset = offsetof(JsonbDatum, root);
+ 
+ 	if (!jsonb_partial_decompression)
+ 		CompressedDatumDecompressAll(cd);
+@@ -2877,16 +2954,44 @@ jsonbzInitFromCompresedDatum(JsonContainerData *jc, CompressedDatum *cd)
+ 		CompressedDatumDecompress(cd, 256);
+ 
+ 	jsonbzInitContainer(jc, cjb, VARSIZE_ANY_EXHDR(cd->data)); // cd->total_len - VARHDRSZ
++#else
++	cjb->iter = iter;
++	cjb->offset = offsetof(JsonbDatum, root);
++
++	if (!jsonb_partial_decompression)
++		PG_DETOAST_ITERATE(iter, iter->buf->capacity);
++	else
++		PG_DETOAST_ITERATE(iter, Min(iter->buf->buf + 256, iter->buf->capacity));
++
++	jsonbzInitContainer(jc, cjb, VARSIZE_ANY_EXHDR(iter->buf->buf)); // cd->total_len - VARHDRSZ
++#endif
++}
++
++static void
++jsonbzFree(JsonContainer *jc)
++{
++	CompressedJsonb *cjb = (CompressedJsonb *) &jc->_data;
++
++#ifdef JSONB_DETOAST_ITERATOR
++	if (cjb->iter)
++		free_detoast_iterator(cjb->iter);
++#endif
+ }
+ 
+ static void
+ jsonbzInit(JsonContainerData *jc, Datum value)
+ {
++#ifndef JSONB_DETOAST_ITERATOR
+ 	CompressedDatum *cd = palloc(sizeof(*cd));
+ 
+ 	CompressedDatumInit(cd, value);
+ 
+ 	jsonbzInitFromCompresedDatum(jc, cd);
++#else
++	DetoastIterator iter = create_detoast_iterator((struct varlena *) DatumGetPointer(value));
++
++	jsonbzInitFromDetoastIterator(jc, iter);
++#endif
+ }
+ 
+ JsonContainerOps
+@@ -2901,42 +3006,63 @@ jsonbzContainerOps =
+ 	NULL,
+ 	JsonbToCStringRaw,
+ 	JsonCopyFlat,	// FIXME
++	jsonbzFree,
+ };
+ 
+ Json *
+ DatumGetJsonbPC(Datum datum, Json *tmp, bool copy)
+ {
++#ifndef JSONB_DETOAST_ITERATOR
+ 	CompressedDatum cd;
++#else
++	DetoastIterator iter;
++#endif
+ 	Json	   *js;
++	struct varlena *src = (struct varlena *) DatumGetPointer(datum);
+ 
+ 	if (copy)
+ 	{
+-		struct varlena *src = (struct varlena *) DatumGetPointer(datum);
+-
+ 		if (VARATT_IS_EXTERNAL_ONDISK(src) || VARATT_IS_COMPRESSED(src))
+ 		{
+ 			Size		len = VARSIZE_ANY(src);
+ 			struct varlena *result = (struct varlena *) palloc(len);
+ 
+ 			memcpy(result, src, len);
+-			datum = PointerGetDatum(result);
++			src = result;
+ 		}
+ 		else
+-			datum = PointerGetDatum(pg_detoast_datum_copy(src));
++		{
++			src = pg_detoast_datum_copy(src);
++		}
++
++		datum = PointerGetDatum(src);
+ 	}
+ 
+ 	if (!jsonb_partial_decompression)
+ 		return DatumGetJson(datum, &jsonbContainerOps, tmp);
+ 
++#ifndef JSONB_DETOAST_ITERATOR
+ 	CompressedDatumInit(&cd, datum);
+ 
+ 	if (!cd.compressed)
+ 		return DatumGetJson(PointerGetDatum(cd.data), &jsonbContainerOps, tmp);
++#else
++	if (!jsonb_partial_detoast)
++		src = detoast_external_attr(src);
++
++	iter = create_detoast_iterator(src);
++
++	if (!iter)
++		return DatumGetJson(PointerGetDatum(src), &jsonbContainerOps, tmp);
++#endif
+ 
+ 	js = JsonExpand(tmp, (Datum) 0, false, &jsonbzContainerOps);
+ 
++#ifndef JSONB_DETOAST_ITERATOR
+ 	jsonbzInitFromCompresedDatum(&js->root,
+ 								 memcpy(palloc(sizeof(cd)), &cd, sizeof(cd)));
+-
++#else
++	jsonbzInitFromDetoastIterator(&js->root, iter);
++#endif
+ 	return js;
+ }
+diff --git a/src/backend/utils/adt/varlena.c b/src/backend/utils/adt/varlena.c
+index 6ad906dfb0..6d05b15a0f 100644
+--- a/src/backend/utils/adt/varlena.c
++++ b/src/backend/utils/adt/varlena.c
+@@ -60,6 +60,8 @@ typedef struct
+ 	int			len1;			/* string lengths in bytes */
+ 	int			len2;
+ 
++	DetoastIterator iter;
++
+ 	/* Skip table for Boyer-Moore-Horspool search algorithm: */
+ 	int			skiptablemask;	/* mask for ANDing with skiptable subscripts */
+ 	int			skiptable[256]; /* skip distance for given mismatched char */
+@@ -136,7 +138,7 @@ static text *text_substring(Datum str,
+ 							int32 length,
+ 							bool length_not_specified);
+ static text *text_overlay(text *t1, text *t2, int sp, int sl);
+-static int	text_position(text *t1, text *t2, Oid collid);
++static int	text_position(text *t1, text *t2, Oid collid, DetoastIterator iter);
+ static void text_position_setup(text *t1, text *t2, Oid collid, TextPositionState *state);
+ static bool text_position_next(TextPositionState *state);
+ static char *text_position_next_internal(char *start_ptr, TextPositionState *state);
+@@ -1131,10 +1133,18 @@ text_overlay(text *t1, text *t2, int sp, int sl)
+ Datum
+ textpos(PG_FUNCTION_ARGS)
+ {
+-	text	   *str = PG_GETARG_TEXT_PP(0);
++	text		*str;
++	struct varlena *attr = (struct varlena *)
++								DatumGetPointer(PG_GETARG_DATUM(0));
+ 	text	   *search_str = PG_GETARG_TEXT_PP(1);
++	DetoastIterator iter = create_detoast_iterator(attr);
++
++	if (iter != NULL)
++		str = (text *) iter->buf->buf;
++	else
++		str = PG_GETARG_TEXT_PP(0);
+ 
+-	PG_RETURN_INT32((int32) text_position(str, search_str, PG_GET_COLLATION()));
++	PG_RETURN_INT32((int32) text_position(str, search_str, PG_GET_COLLATION(), iter));
+ }
+ 
+ /*
+@@ -1152,7 +1162,7 @@ textpos(PG_FUNCTION_ARGS)
+  *	functions.
+  */
+ static int
+-text_position(text *t1, text *t2, Oid collid)
++text_position(text *t1, text *t2, Oid collid, DetoastIterator iter)
+ {
+ 	TextPositionState state;
+ 	int			result;
+@@ -1166,6 +1176,7 @@ text_position(text *t1, text *t2, Oid collid)
+ 		return 0;
+ 
+ 	text_position_setup(t1, t2, collid, &state);
++	state.iter = iter;
+ 	if (!text_position_next(&state))
+ 		result = 0;
+ 	else
+@@ -1174,7 +1185,6 @@ text_position(text *t1, text *t2, Oid collid)
+ 	return result;
+ }
+ 
+-
+ /*
+  * text_position_setup, text_position_next, text_position_cleanup -
+  *	Component steps of text_position()
+@@ -1231,6 +1241,7 @@ text_position_setup(text *t1, text *t2, Oid collid, TextPositionState *state)
+ 	state->str2 = VARDATA_ANY(t2);
+ 	state->len1 = len1;
+ 	state->len2 = len2;
++	state->iter = NULL;
+ 	state->last_match = NULL;
+ 	state->refpoint = state->str1;
+ 	state->refpos = 0;
+@@ -1396,6 +1407,9 @@ text_position_next_internal(char *start_ptr, TextPositionState *state)
+ 		hptr = start_ptr;
+ 		while (hptr < haystack_end)
+ 		{
++			if (state->iter != NULL)
++				PG_DETOAST_ITERATE(state->iter, hptr);
++
+ 			if (*hptr == nchar)
+ 				return (char *) hptr;
+ 			hptr++;
+@@ -1413,6 +1427,9 @@ text_position_next_internal(char *start_ptr, TextPositionState *state)
+ 			const char *nptr;
+ 			const char *p;
+ 
++			if (state->iter != NULL)
++				PG_DETOAST_ITERATE(state->iter, hptr);
++
+ 			nptr = needle_last;
+ 			p = hptr;
+ 			while (*nptr == *p)
+@@ -1481,7 +1498,7 @@ text_position_reset(TextPositionState *state)
+ static void
+ text_position_cleanup(TextPositionState *state)
+ {
+-	/* no cleanup needed */
++	free_detoast_iterator(state->iter);
+ }
+ 
+ 
+diff --git a/src/backend/utils/misc/guc.c b/src/backend/utils/misc/guc.c
+index 04edac743a..9a3aadfed3 100644
+--- a/src/backend/utils/misc/guc.c
++++ b/src/backend/utils/misc/guc.c
+@@ -2201,6 +2201,15 @@ static struct config_bool ConfigureNamesBool[] =
+ 		NULL, NULL, NULL
+ 	},
+ 
++	{
++		{"jsonb_partial_detoast", PGC_USERSET, DEVELOPER_OPTIONS,
++			gettext_noop("Use partial deTOASTing for jsonb."),
++		},
++		&jsonb_partial_detoast,
++		true,
++		NULL, NULL, NULL
++	},
++
+ 	/* End-of-list marker */
+ 	{
+ 		{NULL, 0, 0, NULL, NULL}, NULL, false, NULL, NULL, NULL
+diff --git a/src/common/pg_lzcompress.c b/src/common/pg_lzcompress.c
+index b061a1a1b3..3ed19aba79 100644
+--- a/src/common/pg_lzcompress.c
++++ b/src/common/pg_lzcompress.c
+@@ -811,12 +811,9 @@ ctrl_loop:
+ 
+ 				/*
+ 				 * Now we copy the bytes specified by the tag from OUTPUT to
+-				 * OUTPUT (copy len bytes from dp - off to dp).  The copied
+-				 * areas could overlap, so to avoid undefined behavior in
+-				 * memcpy(), be careful to copy only non-overlapping regions.
+-				 *
+-				 * Note that we cannot use memmove() instead, since while its
+-				 * behavior is well-defined, it's also not what we want.
++				 * OUTPUT (copy len bytes from dp - off to dp). The copied
++				 * areas could overlap; to prevent possible uncertainty, we
++				 * copy only non-overlapping regions.
+ 				 */
+ 				while (off < copylen)
+ 				{
+diff --git a/src/include/access/detoast.h b/src/include/access/detoast.h
+new file mode 100644
+index 0000000000..87619e6812
+--- /dev/null
++++ b/src/include/access/detoast.h
+@@ -0,0 +1,180 @@
++/*-------------------------------------------------------------------------
++ *
++ * detoast.h
++ *	  Access to compressed and external varlena values.
++ *
++ * Copyright (c) 2000-2022, PostgreSQL Global Development Group
++ *
++ * src/include/access/detoast.h
++ *
++ *-------------------------------------------------------------------------
++ */
++#ifndef DETOAST_H
++#define DETOAST_H
++
++/*
++ * Macro to fetch the possibly-unaligned contents of an EXTERNAL datum
++ * into a local "struct varatt_external" toast pointer.  This should be
++ * just a memcpy, but some versions of gcc seem to produce broken code
++ * that assumes the datum contents are aligned.  Introducing an explicit
++ * intermediate "varattrib_1b_e *" variable seems to fix it.
++ */
++/*
++#define VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr) \
++do { \
++	varattrib_1b_e *attre = (varattrib_1b_e *) (attr); \
++	Assert(VARATT_IS_EXTERNAL(attre)); \
++	Assert(VARSIZE_EXTERNAL(attre) == sizeof(toast_pointer) + VARHDRSZ_EXTERNAL); \
++	memcpy(&(toast_pointer), VARDATA_EXTERNAL(attre), sizeof(toast_pointer)); \
++} while (0)
++
++#define TOAST_POINTER_SIZE (VARHDRSZ_EXTERNAL + sizeof(varatt_external))
++
++#define INDIRECT_POINTER_SIZE (VARHDRSZ_EXTERNAL + sizeof(varatt_indirect))
++
++#define VARATT_TOASTER_GET_POINTER(toast_pointer, attr) \
++do { \
++	varattrib_1b_e *attre = (varattrib_1b_e *) (attr); \
++	Assert(VARATT_IS_TOASTER(attre)); \
++	Assert(VARSIZE_TOASTER(attre) == sizeof(toast_pointer) + VARHDRSZ_EXTERNAL); \
++	memcpy(&(toast_pointer), VARDATA_TOASTER(attre), sizeof(toast_pointer)); \
++} while (0)
++
++#define TOASTER_POINTER_SIZE (VARHDRSZ_EXTERNAL + sizeof(varatt_custom))
++*/
++
++#ifndef FRONTEND
++#include "postgres.h"
++#include "access/genam.h"
++#include "access/toasterapi.h"
++
++/*
++ * TOAST buffer is a producer consumer buffer.
++ *
++ *    +--+--+--+--+--+--+--+--+--+--+--+--+--+
++ *    |  |  |  |  |  |  |  |  |  |  |  |  |  |
++ *    +--+--+--+--+--+--+--+--+--+--+--+--+--+
++ *    ^           ^           ^              ^
++ *   buf      position      limit         capacity
++ *
++ * buf: point to the start of buffer.
++ * position: point to the next char to be consumed.
++ * limit: point to the next char to be produced.
++ * capacity: point to the end of buffer.
++ *
++ * Constraints that need to be satisfied:
++ * buf <= position <= limit <= capacity
++ */
++typedef struct ToastBuffer
++{
++	const char	*buf;
++	const char	*position;
++	char		*limit;
++	const char	*capacity;
++} ToastBuffer;
++
++typedef struct FetchDatumIteratorData
++{
++	ToastBuffer	*buf;
++	Relation	toastrel;
++	Relation	*toastidxs;
++	SysScanDesc	toastscan;
++	ScanKeyData	toastkey;
++	SnapshotData			snapshot;
++	struct varatt_external	toast_pointer;
++	int32		ressize;
++	int32		nextidx;
++	int32		numchunks;
++	int			num_indexes;
++	bool		done;
++}				FetchDatumIteratorData;
++
++typedef struct FetchDatumIteratorData *FetchDatumIterator;
++
++/*
++ * If "ctrlc" field in iterator is equal to INVALID_CTRLC, it means that
++ * the field is invalid and need to read the control byte from the
++ * source buffer in the next iteration, see pglz_decompress_iterate().
++ */
++#define INVALID_CTRLC 8
++
++typedef struct DetoastIteratorData
++{
++	ToastBuffer 		*buf;
++	FetchDatumIterator	fetch_datum_iterator;
++	unsigned char		ctrl;
++	int					ctrlc;
++	int					nrefs;
++	bool				compressed;		/* toast value is compressed? */
++	bool				done;
++}			DetoastIteratorData;
++
++typedef struct DetoastIteratorData *DetoastIterator;
++
++extern FetchDatumIterator create_fetch_datum_iterator(struct varlena *attr);
++extern void free_fetch_datum_iterator(FetchDatumIterator iter);
++extern void fetch_datum_iterate(FetchDatumIterator iter);
++extern ToastBuffer *create_toast_buffer(int32 size, bool compressed);
++extern void free_toast_buffer(ToastBuffer *buf);
++extern void pglz_decompress_iterate(ToastBuffer *source, ToastBuffer *dest,
++									DetoastIterator iter, unsigned char *destend);
++
++/* ----------
++ * create_detoast_iterator -
++ *
++ * It only makes sense to initialize a de-TOAST iterator for external on-disk values.
++ *
++ * ----------
++ */
++extern DetoastIterator create_detoast_iterator(struct varlena *attr);
++
++/* ----------
++ * free_detoast_iterator -
++ *
++ * Free memory used by the de-TOAST iterator, including buffers and
++ * fetch datum iterator.
++ * ----------
++ */
++extern void free_detoast_iterator(DetoastIterator iter);
++
++/* ----------
++ * detoast_iterate -
++ *
++ * Iterate through the toasted value referenced by iterator.
++ *
++ * As long as there is another data chunk in external storage,
++ * de-TOAST it into iterator's toast buffer.
++ * ----------
++ */
++static inline void
++detoast_iterate(DetoastIterator detoast_iter, const char *destend)
++{
++	FetchDatumIterator fetch_iter = detoast_iter->fetch_datum_iterator;
++
++	Assert(detoast_iter != NULL && !detoast_iter->done);
++
++	if (!detoast_iter->compressed)
++		destend = NULL;
++
++	if (destend)
++	{
++		const char *srcend = (const char *)
++			(fetch_iter->buf->limit == fetch_iter->buf->capacity ?
++			fetch_iter->buf->limit : fetch_iter->buf->limit - 4);
++
++		if (fetch_iter->buf->position >= srcend)
++			fetch_datum_iterate(fetch_iter);
++	}
++	else
++		fetch_datum_iterate(fetch_iter);
++
++	if (detoast_iter->compressed)
++		pglz_decompress_iterate(fetch_iter->buf, detoast_iter->buf, detoast_iter, (unsigned char *) destend);
++
++	if (detoast_iter->buf->limit == detoast_iter->buf->capacity)
++		detoast_iter->done = true;
++}
++
++#endif							/* FRONTEND */
++
++#endif							/* DETOAST_H */
+diff --git a/src/include/access/toasterapi.h b/src/include/access/toasterapi.h
+index 2b993c82de..36df82ded3 100644
+--- a/src/include/access/toasterapi.h
++++ b/src/include/access/toasterapi.h
+@@ -12,7 +12,7 @@
+ #ifndef TOASTERAPI_H
+ #define TOASTERAPI_H
+ 
+-#include "access/genam.h"
++#include "access/detoast.h"
+ 
+ /*
+  * Macro to fetch the possibly-unaligned contents of an EXTERNAL datum
+diff --git a/src/include/fmgr.h b/src/include/fmgr.h
+index 380a82b9de..64d7de81ee 100644
+--- a/src/include/fmgr.h
++++ b/src/include/fmgr.h
+@@ -244,6 +244,19 @@ extern struct varlena *pg_detoast_datum_packed(struct varlena *datum);
+ #define PG_DETOAST_DATUM_SLICE(datum,f,c) \
+ 		pg_detoast_datum_slice((struct varlena *) DatumGetPointer(datum), \
+ 		(int32) (f), (int32) (c))
++
++/*
++ * Support for de-TOASTing toasted value iteratively. "need" is a pointer
++ * between the beginning and end of iterator's ToastBuffer. The marco
++ * de-TOAST all bytes before "need" into iterator's ToastBuffer.
++ */
++#define PG_DETOAST_ITERATE(iter, need)											\
++	do {																		\
++		Assert((need) >= (iter)->buf->buf && (need) <= (iter)->buf->capacity);	\
++		while (!(iter)->done && (need) > (iter)->buf->limit) { 					\
++			detoast_iterate(iter, need);										\
++		}																		\
++	} while (0)
+ /* WARNING -- unaligned pointer */
+ #define PG_DETOAST_DATUM_PACKED(datum) \
+ 	pg_detoast_datum_packed((struct varlena *) DatumGetPointer(datum))
+diff --git a/src/include/utils/jsonb.h b/src/include/utils/jsonb.h
+index 3933314a66..149b7e2681 100644
+--- a/src/include/utils/jsonb.h
++++ b/src/include/utils/jsonb.h
+@@ -252,5 +252,6 @@ extern Datum jsonb_build_array_worker(int nargs, Datum *args, bool *nulls,
+ 
+ extern bool jsonb_sort_field_values;		/* GUC */
+ extern bool jsonb_partial_decompression;	/* GUC */
++extern bool jsonb_partial_detoast;			/* GUC */
+ 
+ #endif							/* __JSONB_H__ */
+-- 
+2.43.0
+

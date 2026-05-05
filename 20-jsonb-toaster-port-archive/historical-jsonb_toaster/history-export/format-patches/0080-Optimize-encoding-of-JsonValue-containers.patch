@@ -1,0 +1,26 @@
+From a0a6d426e679e65d617896fa24829bb14dbd23ff Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Fri, 24 Dec 2021 01:57:46 +0300
+Subject: [PATCH 080/127] Optimize encoding of JsonValue containers
+
+---
+ src/backend/utils/adt/jsonb_util.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index ec37533e1e..c4c03555f9 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -2354,6 +2354,9 @@ convertJsonbBinary(StringInfo buffer, JEntry *pheader, const JsonbValue *val,
+ 		appendToBuffer(buffer, (void *) jbc, jc->len);
+ 		*pheader = JENTRY_ISCONTAINER | (buffer->len - base_offset);
+ 	}
++	else if (jc->ops == &jsonvContainerOps && !JsonContainerIsScalar(jc))
++		convertJsonbValue(buffer, pheader,
++						  (const JsonValue *) JsonContainerDataPtr(jc), level);
+ 	else
+ 		convertJsonbValue(buffer, pheader, JsonValueUnpackBinary(val), level);
+ }
+-- 
+2.43.0
+

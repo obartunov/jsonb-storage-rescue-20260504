@@ -1,0 +1,57 @@
+From be36d1dff04b524a8d2e763dcf06c34d61c4cb33 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Fri, 12 Aug 2016 03:57:16 +0400
+Subject: [PATCH 024/127] Extract JsonValueFromCString()
+
+---
+ src/backend/utils/adt/jsonb.c | 25 +++++++++++++++----------
+ 1 file changed, 15 insertions(+), 10 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonb.c b/src/backend/utils/adt/jsonb.c
+index bd0ccfb2e5..b6dbf9aff5 100644
+--- a/src/backend/utils/adt/jsonb.c
++++ b/src/backend/utils/adt/jsonb.c
+@@ -230,15 +230,8 @@ jsonb_typeof(PG_FUNCTION_ARGS)
+ 	PG_RETURN_TEXT_P(cstring_to_text(result));
+ }
+ 
+-/*
+- * jsonb_from_cstring
+- *
+- * Turns json string into a jsonb Datum.
+- *
+- * Uses the json parser (with hooks) to construct a jsonb.
+- */
+-static inline Datum
+-jsonb_from_cstring(char *json, int len, bool unique_keys)
++static JsonbValue *
++JsonValueFromCString(char *json, int len, bool unique_keys)
+ {
+ 	JsonLexContext *lex;
+ 	JsonbInState state;
+@@ -262,9 +255,21 @@ jsonb_from_cstring(char *json, int len, bool unique_keys)
+ 	pg_parse_json_or_ereport(lex, &sem);
+ 
+ 	/* after parsing, the item member has the composed jsonb structure */
+-	PG_RETURN_JSONB_P(JsonbValueToJsonb(state.res));
++	return state.res;
+ }
+ 
++/*
++ * jsonb_from_cstring
++ *
++ * Turns json string into a jsonb Datum.
++ *
++ * Uses the json parser (with hooks) to construct a jsonb.
++ */
++static inline Datum
++jsonb_from_cstring(char *json, int len, bool unique_keys)
++{
++	PG_RETURN_JSONB_P(JsonbValueToJsonb(JsonValueFromCString(json, len, unique_keys)));
++}
+ 
+ static void
+ jsonb_in_object_start(void *pstate)
+-- 
+2.43.0
+

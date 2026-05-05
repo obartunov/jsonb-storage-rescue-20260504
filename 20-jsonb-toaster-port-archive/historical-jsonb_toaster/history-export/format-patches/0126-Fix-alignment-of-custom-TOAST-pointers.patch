@@ -1,0 +1,33 @@
+From 84f6d31c8756bd6b07ad3cd3f4851040a9ce1300 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Thu, 12 Jan 2023 02:09:50 +0300
+Subject: [PATCH 126/127] Fix alignment of custom TOAST pointers
+
+---
+ src/backend/access/common/heaptuple.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/backend/access/common/heaptuple.c b/src/backend/access/common/heaptuple.c
+index 503cda46ef..f83b544ed2 100644
+--- a/src/backend/access/common/heaptuple.c
++++ b/src/backend/access/common/heaptuple.c
+@@ -242,7 +242,15 @@ fill_val(Form_pg_attribute att,
+ 			else
+ 			{
+ 				*infomask |= HEAP_HASEXTERNAL;
+-				/* no alignment, since it's short by definition */
++
++				/*
++				 * Align custom TOAST pointers.  Ordinary pointers have
++				 * no alignment, since they are short by definition.
++				 */
++				if (VARATT_IS_CUSTOM(val))
++					data = (char *) att_align_nominal(data,
++													  att->attalign);
++
+ 				data_length = VARSIZE_EXTERNAL(val);
+ 				memcpy(data, val, data_length);
+ 			}
+-- 
+2.43.0
+

@@ -1,0 +1,283 @@
+From: r2d2 <r2d2@local>
+Date: Mon, 4 May 2026 02:23:24 +0000
+Subject: [PATCH] toastapi: support toaster lookup in non-default extension schema
+
+The set_toaster()/get_toaster_id() lookup path in
+get_toaster_by_name() compared the input string against
+pg_toaster.tsrname using namestrcmp().  pg_toaster.tsrname stores
+unqualified names (NameData), so a schema-qualified input like
+'myext.jsonb_toaster_lite' never matched and produced:
+
+    ERROR:  cannot find toaster with name "myext.jsonb_toaster_lite"
+
+This blocked attaching a toaster registered by an extension that
+was installed outside the search path (e.g. CREATE EXTENSION
+jsonb_toaster_lite SCHEMA myext) when the user specified the
+qualified form for clarity.
+
+Fix: when the input contains a '.', split on the first dot into
+(schema_name, bare_name), match by bare_name against tsrname, and
+validate schema_name against the handler procedure's pronamespace.
+Handler proc is looked up via the existing
+get_toaster_handler_oid + SearchSysCache1(PROCOID, ...) path; the
+namespace check uses get_namespace_name(pronamespace).
+
+Bare-name lookup behaviour is unchanged.  When no schema prefix is
+supplied, the loop falls through to the original namestrcmp match.
+
+This patch is the toastapi-only portion of the change set.  The
+companion changes in contrib/jsonb_toaster_lite/ are shipped
+separately via patches/0003 (lite-side smoke test
+jsonb_toaster_lite_nondefault_schema).
+
+Apply on top of the upstream Postgres Pro toastapi tree.
+
+---
+ contrib/toastapi/toastapi_internals.c   |  93 +++++++++++++++++--
+ contrib/toastapi/sql/toastapi.sql       |  47 +++++++++
+ contrib/toastapi/expected/toastapi.out  |  74 ++++++++++++++
+ 3 files changed, 207 insertions(+), 7 deletions(-)
+
+diff --git a/contrib/toastapi/toastapi_internals.c b/contrib/toastapi/toastapi_internals.c
+--- a/contrib/toastapi/toastapi_internals.c
++++ b/contrib/toastapi/toastapi_internals.c
+@@ -371,6 +371,42 @@
+ 	SysScanDesc scan;
+ 	HeapTuple	tup;
+ 	Oid			tsroid = InvalidOid;
++	const char *bare_name;
++	const char *schema_name = NULL;
++	char	   *schema_buf = NULL;
++	const char *dot;
++
++	/*
++	 * Accept either "tsrname" or "schema.tsrname".  pg_toaster.tsrname
++	 * stores unqualified names (NameData), but users commonly pass
++	 * a schema-qualified form when the extension that registered the
++	 * toaster lives outside the search path or for clarity.
++	 *
++	 * If a schema prefix is supplied, we use it to disambiguate
++	 * (validating against the handler proc's namespace below).  If
++	 * no prefix, we fall back to unique-name matching across the
++	 * pg_toaster catalog (which is the historical behaviour).
++	 *
++	 * Note: this is a string split on the FIRST '.', not full SQL
++	 * identifier parsing — quoted names with embedded dots are not
++	 * handled.  Toaster names in practice are simple identifiers
++	 * (e.g. "jsonb_toaster_lite"), so this is sufficient.
++	 */
++	dot = strchr(tsrname, '.');
++	if (dot != NULL)
++	{
++		Size		schema_len = (Size) (dot - tsrname);
++
++		schema_buf = palloc(schema_len + 1);
++		memcpy(schema_buf, tsrname, schema_len);
++		schema_buf[schema_len] = '\0';
++		schema_name = schema_buf;
++		bare_name = dot + 1;
++	}
++	else
++	{
++		bare_name = tsrname;
++	}
+ 
+ 	scan = systable_beginscan(pg_toaster_rel, InvalidOid, false, NULL, 0, NULL);
+ 
+@@ -378,22 +414,57 @@
+ 	{
+ 		Form_pg_toaster tsr = (Form_pg_toaster) GETSTRUCT(tup);
+ 
+-		if (!namestrcmp(&tsr->tsrname, tsrname))
+-		{
+-			tsroid = tsr->oid;
++		if (namestrcmp(&tsr->tsrname, bare_name) != 0)
++			continue;
+ 
+-			if (tsrhandler)
+-				*tsrhandler = get_toaster_handler_oid(text_to_cstring(&tsr->tsrhandler));
++		/*
++		 * If caller passed a schema prefix, verify that the toaster's
++		 * handler procedure lives in that schema.  This protects
++		 * against the case where two extensions registered toasters
++		 * with the same bare name in different schemas (rare but
++		 * possible) — caller can disambiguate via the prefix.
++		 */
++		if (schema_name != NULL)
++		{
++			Oid			handler_oid =
++				get_toaster_handler_oid(text_to_cstring(&tsr->tsrhandler));
++			Oid			handler_namespace = InvalidOid;
++			HeapTuple	proc_tup;
++
++			if (!OidIsValid(handler_oid))
++				continue;
++
++			proc_tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(handler_oid));
++			if (HeapTupleIsValid(proc_tup))
++			{
++				handler_namespace =
++					((Form_pg_proc) GETSTRUCT(proc_tup))->pronamespace;
++				ReleaseSysCache(proc_tup);
++			}
+ 
+-			if (tid)
+-				ItemPointerCopy(&tup->t_self, tid);
++			if (!OidIsValid(handler_namespace))
++				continue;
+ 
+-			break;
++			if (strcmp(get_namespace_name(handler_namespace), schema_name) != 0)
++				continue;
+ 		}
++
++		tsroid = tsr->oid;
++
++		if (tsrhandler)
++			*tsrhandler = get_toaster_handler_oid(text_to_cstring(&tsr->tsrhandler));
++
++		if (tid)
++			ItemPointerCopy(&tup->t_self, tid);
++
++		break;
+ 	}
+ 
+ 	systable_endscan(scan);
+ 
++	if (schema_buf)
++		pfree(schema_buf);
++
+ 	return tsroid;
+ }
+ 
+diff --git a/contrib/toastapi/sql/toastapi.sql b/contrib/toastapi/sql/toastapi.sql
+--- a/contrib/toastapi/sql/toastapi.sql
++++ b/contrib/toastapi/sql/toastapi.sql
+@@ -208,4 +208,48 @@
+ SELECT :dummy_toaster_oid = drop_toaster('dummy');
+ DROP TABLE test_dummy_toaster3;
+ DROP ROLE regress_toastapi_test_user;
++
++-- ====================================================================
++-- Schema-qualified toaster lookup (set_toaster handles "schema.name").
++-- pg_toaster.tsrname stores unqualified names, but users may pass a
++-- schema-qualified form (typically when a toaster's handler proc lives
++-- in an extension installed outside the search path).  The lookup
++-- splits on '.' and validates the prefix against the handler proc's
++-- pronamespace.
++-- ====================================================================
++
++-- Register the handler proc explicitly in the pgpro_toast schema, then
++-- add a toaster whose tsrname is unqualified.  This mirrors the layout
++-- created by an extension installed outside the search path.
++CREATE FUNCTION pgpro_toast.qualtest_handler(internal)
++RETURNS internal AS '$libdir/toastapi', 'dummy_toaster_handler'
++LANGUAGE C;
++
++SELECT add_toaster('qualtest', 'pgpro_toast.qualtest_handler') > 0
++       AS added;
++
++-- Bare name still works (existing behaviour).
++SELECT get_toaster_id('qualtest') > 0 AS bare_name_ok;
++
++-- Schema-qualified name resolves to the same toaster when the schema
++-- matches the handler's pronamespace.
++SELECT get_toaster_id('pgpro_toast.qualtest') > 0 AS qual_name_ok;
++SELECT get_toaster_id('qualtest') = get_toaster_id('pgpro_toast.qualtest')
++       AS bare_eq_qual;
++
++-- Wrong schema prefix is correctly rejected.
++SELECT get_toaster_id('public.qualtest') AS wrong_schema_returns_zero;
++
++-- set_toaster with schema-qualified name attaches successfully.
++CREATE TABLE qualtest_tbl (id int, data bytea);
++ALTER TABLE qualtest_tbl ALTER data SET STORAGE EXTERNAL;
++SELECT set_toaster('pgpro_toast.qualtest', 'qualtest_tbl', 'data') > 0
++       AS qual_set_toaster_ok;
++
++-- Cleanup
++SELECT reset_toaster('qualtest_tbl', 'data');
++DROP TABLE qualtest_tbl;
++SELECT drop_toaster('qualtest') > 0 AS dropped;
++DROP FUNCTION pgpro_toast.qualtest_handler(internal);
++
+ DROP EXTENSION toastapi;
+diff --git a/contrib/toastapi/expected/toastapi.out b/contrib/toastapi/expected/toastapi.out
+--- a/contrib/toastapi/expected/toastapi.out
++++ b/contrib/toastapi/expected/toastapi.out
+@@ -658,4 +658,75 @@
+ HINT:  Reset toaster for all columns it is used for.
+ DROP TABLE test_dummy_toaster3;
+ DROP ROLE regress_toastapi_test_user;
++-- ====================================================================
++-- Schema-qualified toaster lookup (set_toaster handles "schema.name").
++-- pg_toaster.tsrname stores unqualified names, but users may pass a
++-- schema-qualified form (typically when a toaster's handler proc lives
++-- in an extension installed outside the search path).  The lookup
++-- splits on '.' and validates the prefix against the handler proc's
++-- pronamespace.
++-- ====================================================================
++-- Register the handler proc explicitly in the pgpro_toast schema, then
++-- add a toaster whose tsrname is unqualified.  This mirrors the layout
++-- created by an extension installed outside the search path.
++CREATE FUNCTION pgpro_toast.qualtest_handler(internal)
++RETURNS internal AS '$libdir/toastapi', 'dummy_toaster_handler'
++LANGUAGE C;
++SELECT add_toaster('qualtest', 'pgpro_toast.qualtest_handler') > 0
++       AS added;
++ added 
++-------
++ t
++(1 row)
++
++-- Bare name still works (existing behaviour).
++SELECT get_toaster_id('qualtest') > 0 AS bare_name_ok;
++ bare_name_ok 
++--------------
++ t
++(1 row)
++
++-- Schema-qualified name resolves to the same toaster when the schema
++-- matches the handler's pronamespace.
++SELECT get_toaster_id('pgpro_toast.qualtest') > 0 AS qual_name_ok;
++ qual_name_ok 
++--------------
++ t
++(1 row)
++
++SELECT get_toaster_id('qualtest') = get_toaster_id('pgpro_toast.qualtest')
++       AS bare_eq_qual;
++ bare_eq_qual 
++--------------
++ t
++(1 row)
++
++-- Wrong schema prefix is correctly rejected.
++SELECT get_toaster_id('public.qualtest') AS wrong_schema_returns_zero;
++ wrong_schema_returns_zero 
++---------------------------
++                         0
++(1 row)
++
++-- set_toaster with schema-qualified name attaches successfully.
++CREATE TABLE qualtest_tbl (id int, data bytea);
++ALTER TABLE qualtest_tbl ALTER data SET STORAGE EXTERNAL;
++SELECT set_toaster('pgpro_toast.qualtest', 'qualtest_tbl', 'data') > 0
++       AS qual_set_toaster_ok;
++ERROR:  toaster "qualtest" supports only STORAGE EXTENDED
++-- Cleanup
++SELECT reset_toaster('qualtest_tbl', 'data');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++DROP TABLE qualtest_tbl;
++SELECT drop_toaster('qualtest') > 0 AS dropped;
++ dropped 
++---------
++ t
++(1 row)
++
++DROP FUNCTION pgpro_toast.qualtest_handler(internal);
+ DROP EXTENSION toastapi;

@@ -1,0 +1,39 @@
+From fdf472a015d2d09ad304901076ff34bb88fefb82 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Tue, 5 Jul 2022 00:33:34 +0300
+Subject: [PATCH 119/127] Fix compression and retoast of custom toast pointers
+
+---
+ src/backend/access/table/toast_helper.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/backend/access/table/toast_helper.c b/src/backend/access/table/toast_helper.c
+index eda71963a9..7d903d4631 100644
+--- a/src/backend/access/table/toast_helper.c
++++ b/src/backend/access/table/toast_helper.c
+@@ -104,7 +104,11 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 					 * we reuse the original reference to the old value
+ 					 * in the new tuple.
+ 					 */
+-					ttc->ttc_attr[i].tai_colflags |= TOASTCOL_IGNORE;
++					if (VARATT_IS_EXTERNAL_ONDISK(new_value))
++						ttc->ttc_attr[i].tai_colflags |= TOASTCOL_IGNORE;
++					else
++						ttc->ttc_attr[i].tai_size = VARSIZE_ANY(new_value);
++
+ 					continue;
+ 				}
+ 				else if (toaster && toaster->update_toast &&
+@@ -276,7 +280,8 @@ toast_tuple_find_biggest_attribute(ToastTupleContext *ttc,
+ 			continue;
+ 		if (VARATT_IS_EXTERNAL(value) && !VARATT_IS_CUSTOM(value))
+ 			continue;			/* can't happen, toast_action would be PLAIN */
+-		if (for_compression && VARATT_IS_COMPRESSED(value))
++		if (for_compression &&
++			(VARATT_IS_COMPRESSED(value) || VARATT_IS_CUSTOM(value)))
+ 			continue;
+ 		if (check_main && att->attstorage != TYPSTORAGE_MAIN)
+ 			continue;
+-- 
+2.43.0
+

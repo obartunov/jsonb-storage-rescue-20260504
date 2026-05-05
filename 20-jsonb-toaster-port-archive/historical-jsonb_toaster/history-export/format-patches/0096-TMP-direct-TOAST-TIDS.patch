@@ -1,0 +1,1644 @@
+From 33a263a7a14ae103cd85ca937490fc11ea3e6879 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Mon, 13 Dec 2021 22:40:10 +0300
+Subject: [PATCH 096/127] TMP: direct TOAST TIDS
+
+---
+ .../jsonb_toaster/expected/jsonb_toaster.out  | 105 ++++
+ contrib/jsonb_toaster/jsonb_toast_internals.c | 531 +++++++++++++++++-
+ contrib/jsonb_toaster/jsonb_toaster.c         | 310 ++++++++--
+ contrib/jsonb_toaster/jsonb_toaster.h         |  43 +-
+ contrib/jsonb_toaster/sql/jsonb_toaster.sql   |   1 +
+ 5 files changed, 901 insertions(+), 89 deletions(-)
+
+diff --git a/contrib/jsonb_toaster/expected/jsonb_toaster.out b/contrib/jsonb_toaster/expected/jsonb_toaster.out
+index 8783ea1889..174c3c74ee 100644
+--- a/contrib/jsonb_toaster/expected/jsonb_toaster.out
++++ b/contrib/jsonb_toaster/expected/jsonb_toaster.out
+@@ -17,4 +17,109 @@ SELECT i, (
+ 	FROM generate_series(1,10) j
+ )
+ FROM generate_series(1, 10) i;
++SELECT id, key, pg_column_size(value::text) FROM test_jsonb_toaster, jsonb_each(jb);
++ id |  key  | pg_column_size 
++----+-------+----------------
++  1 | key1  |             12
++  1 | key2  |             16
++  1 | key3  |             24
++  1 | key4  |             40
++  1 | key5  |             72
++  1 | key6  |            136
++  1 | key7  |            264
++  1 | key8  |            520
++  1 | key9  |           1032
++  1 | key10 |           2056
++  2 | key1  |             16
++  2 | key2  |             24
++  2 | key3  |             40
++  2 | key4  |             72
++  2 | key5  |            136
++  2 | key6  |            264
++  2 | key7  |            520
++  2 | key8  |           1032
++  2 | key9  |           2056
++  2 | key10 |           4104
++  3 | key1  |             24
++  3 | key2  |             40
++  3 | key3  |             72
++  3 | key4  |            136
++  3 | key5  |            264
++  3 | key6  |            520
++  3 | key7  |           1032
++  3 | key8  |           2056
++  3 | key9  |           4104
++  3 | key10 |           8200
++  4 | key1  |             40
++  4 | key2  |             72
++  4 | key3  |            136
++  4 | key4  |            264
++  4 | key5  |            520
++  4 | key6  |           1032
++  4 | key7  |           2056
++  4 | key8  |           4104
++  4 | key9  |           8200
++  4 | key10 |          16392
++  5 | key1  |             72
++  5 | key2  |            136
++  5 | key3  |            264
++  5 | key4  |            520
++  5 | key5  |           1032
++  5 | key6  |           2056
++  5 | key7  |           4104
++  5 | key8  |           8200
++  5 | key9  |          16392
++  5 | key10 |          32776
++  6 | key1  |            136
++  6 | key2  |            264
++  6 | key3  |            520
++  6 | key4  |           1032
++  6 | key5  |           2056
++  6 | key6  |           4104
++  6 | key7  |           8200
++  6 | key8  |          16392
++  6 | key9  |          32776
++  6 | key10 |          65544
++  7 | key1  |            264
++  7 | key2  |            520
++  7 | key3  |           1032
++  7 | key4  |           2056
++  7 | key5  |           4104
++  7 | key6  |           8200
++  7 | key7  |          16392
++  7 | key8  |          32776
++  7 | key9  |          65544
++  7 | key10 |         131080
++  8 | key1  |            520
++  8 | key2  |           1032
++  8 | key3  |           2056
++  8 | key4  |           4104
++  8 | key5  |           8200
++  8 | key6  |          16392
++  8 | key7  |          32776
++  8 | key8  |          65544
++  8 | key9  |         131080
++  8 | key10 |         262152
++  9 | key1  |           1032
++  9 | key2  |           2056
++  9 | key3  |           4104
++  9 | key4  |           8200
++  9 | key5  |          16392
++  9 | key6  |          32776
++  9 | key7  |          65544
++  9 | key8  |         131080
++  9 | key9  |         262152
++  9 | key10 |         524296
++ 10 | key1  |           2056
++ 10 | key2  |           4104
++ 10 | key3  |           8200
++ 10 | key4  |          16392
++ 10 | key5  |          32776
++ 10 | key6  |          65544
++ 10 | key7  |         131080
++ 10 | key8  |         262152
++ 10 | key9  |         524296
++ 10 | key10 |        1048584
++(100 rows)
++
+ DROP TABLE test_jsonb_toaster;
+diff --git a/contrib/jsonb_toaster/jsonb_toast_internals.c b/contrib/jsonb_toaster/jsonb_toast_internals.c
+index ea8b9068b3..b5bc42b186 100644
+--- a/contrib/jsonb_toaster/jsonb_toast_internals.c
++++ b/contrib/jsonb_toaster/jsonb_toast_internals.c
+@@ -15,6 +15,7 @@
+ 
+ #include "access/detoast.h"
+ #include "access/genam.h"
++#include "access/gin_private.h"
+ #include "access/heapam.h"
+ #include "access/heaptoast.h"
+ #include "access/table.h"
+@@ -32,6 +33,134 @@
+ #include "utils/fmgroids.h"
+ #include "utils/rel.h"
+ #include "utils/snapmgr.h"
++#include "utils/jsonb.h"
++
++static struct varlena *
++jsonx_toast_create_pointer_with_tids(struct varatt_external *toast_pointer,
++									 int data_size, Oid toasterid)
++{
++	uint32		nchunks =
++		(data_size + TOAST_MAX_CHUNK_SIZE - 1) / TOAST_MAX_CHUNK_SIZE;
++	int			inline_size = nchunks * sizeof(ItemPointerData) + sizeof(uint32);
++	struct varlena *ptr = (struct varlena *) palloc(VARATT_CUSTOM_SIZE(TOAST_POINTER_SIZE + inline_size));
++	char	   *data;
++
++	SET_VARTAG_EXTERNAL(ptr, VARTAG_CUSTOM);
++
++	VARATT_CUSTOM_SET_TOASTERID(ptr, toasterid);
++	VARATT_CUSTOM_SET_DATA_RAW_SIZE(ptr, data_size + VARHDRSZ);
++	VARATT_CUSTOM_SET_DATA_SIZE(ptr, TOAST_POINTER_SIZE + inline_size);
++
++	data = VARATT_CUSTOM_GET_DATA(ptr);
++	Assert((intptr_t) data == INTALIGN((intptr_t) data));
++
++	SET_VARTAG_EXTERNAL(data, VARTAG_ONDISK);
++	memcpy(VARDATA_EXTERNAL(data), toast_pointer, sizeof(*toast_pointer));
++	memset(data + TOAST_POINTER_SIZE, 0, inline_size);
++	memcpy(data + TOAST_POINTER_SIZE, &nchunks, sizeof(uint32));
++
++	return ptr;
++}
++
++typedef struct ToastTidList
++{
++	uint16		nitems;
++	GinPostingList list;
++} ToastTidList;
++
++struct varlena *
++jsonx_toast_compress_tids(struct varlena *chunk_tids, int max_size)
++{
++	ItemPointer items;
++	Pointer		ptr;
++	uint32		nitems;
++	int			nrootitems = 0;
++	int			rootsize = 0;
++	uint32		ntids;
++	int			inlineSize = VARATT_CUSTOM_GET_DATA_SIZE(chunk_tids);
++	struct varlena *compressed_tids;
++
++	Assert(VARATT_IS_CUSTOM(chunk_tids));
++
++	items = (ItemPointer)((char *) VARATT_CUSTOM_GET_DATA(chunk_tids) + TOAST_POINTER_SIZE + sizeof(uint32));
++	inlineSize -= TOAST_POINTER_SIZE;
++	nitems = (inlineSize - sizeof(uint32)) / sizeof(ItemPointerData);
++
++	if (max_size <= TOAST_POINTER_SIZE + sizeof(uint32))
++		return NULL;
++
++	compressed_tids = palloc(max_size);
++
++	SET_VARTAG_EXTERNAL(compressed_tids, VARTAG_CUSTOM);
++
++	max_size -= VARATT_CUSTOM_SIZE(TOAST_POINTER_SIZE);
++
++	ptr = (Pointer) VARATT_CUSTOM_GET_DATA(compressed_tids) + TOAST_POINTER_SIZE;
++	ntids = nitems | 0x80000000;
++	memcpy(ptr, &ntids, sizeof(uint32));
++	ptr += sizeof(uint32);
++	rootsize += sizeof(uint32);
++
++	while (nrootitems < nitems)
++	{
++		ToastTidList jlist;
++		GinPostingList *segment;
++		int			npacked;
++		int			segsize;
++
++		segment = ginCompressPostingList(&items[nrootitems],
++										 nitems - nrootitems,
++#define JsonbTidsSegmentMaxSize 256
++										 Min(max_size - rootsize - offsetof(ToastTidList, list), JsonbTidsSegmentMaxSize),
++										 &npacked);
++		segsize = SizeOfGinPostingList(segment);
++		if (npacked <= 0 || rootsize + segsize > max_size)
++		{
++			pfree(compressed_tids);
++			return NULL;
++		}
++
++		jlist.nitems = (uint16) npacked;
++		memcpy(ptr, &jlist, offsetof(ToastTidList, list));
++		ptr += offsetof(ToastTidList, list);
++		rootsize += offsetof(ToastTidList, list);
++
++		memcpy(ptr, segment, segsize);
++		ptr += segsize;
++		rootsize += segsize;
++
++		nrootitems += npacked;
++		pfree(segment);
++	}
++
++	VARATT_CUSTOM_SET_TOASTERID(compressed_tids, VARATT_CUSTOM_GET_TOASTERID(chunk_tids));
++	VARATT_CUSTOM_SET_DATA_RAW_SIZE(compressed_tids, VARATT_CUSTOM_GET_DATA_RAW_SIZE(chunk_tids));
++	VARATT_CUSTOM_SET_DATA_SIZE(compressed_tids, TOAST_POINTER_SIZE + rootsize);
++
++	memcpy(VARATT_CUSTOM_GET_DATA(compressed_tids),
++		   VARATT_CUSTOM_GET_DATA(chunk_tids),
++		   TOAST_POINTER_SIZE);
++
++	return compressed_tids;
++}
++
++static void
++jsonx_toast_decompress_tid(void *compressed_tids, ItemPointer tids, int chunkno)
++{
++	ToastTidList *list = compressed_tids;
++	int			base_chunkno = 0;
++
++	if (ItemPointerIsValid(&tids[chunkno]))
++		return;
++
++	while (chunkno >= base_chunkno + list->nitems)
++	{
++		base_chunkno += list->nitems;
++		list = (ToastTidList *)((char *) list + offsetof(ToastTidList, list) + SizeOfGinPostingList(&list->list));
++	}
++
++	ginPostingListDecodeOneSegment(&list->list, &tids[base_chunkno]);
++}
+ 
+ static void
+ jsonx_toast_extract_chunk_fields(Relation toastrel, TupleDesc toasttupDesc,
+@@ -42,7 +171,8 @@ static void
+ jsonx_toast_write_slice(Relation toastrel, Relation *toastidxs,
+ 				  int num_indexes, int validIndex,
+ 				  Oid valueid, int32 value_size, int32 slice_offset,
+-				  int32 slice_length, char *slice_data, int options)
++				  int32 slice_length, char *slice_data, int options,
++				  ItemPointerData *chunk_tids)
+ {
+ 	CommandId	mycid = GetCurrentCommandId(true);
+ 	TupleDesc	toasttupDesc = toastrel->rd_att;
+@@ -103,6 +233,10 @@ jsonx_toast_write_slice(Relation toastrel, Relation *toastidxs,
+ 
+ 		heap_insert(toastrel, toasttup, mycid, options, NULL);
+ 
++		if (chunk_tids)
++			memcpy(&chunk_tids[chunk_seq - 1], &toasttup->t_self,
++				   sizeof(ItemPointerData));
++
+ 		if (!HeapTupleIsHeapOnly(toasttup))
+ 		/*
+ 		 * Create the index entry.  We cheat a little here by not using
+@@ -153,10 +287,10 @@ jsonx_toast_write_slice(Relation toastrel, Relation *toastidxs,
+  * options: options to be passed to heap_insert() for toast rows
+  * ----------
+  */
+-static Datum
+-jsonx_toast_save_datum_ext(Relation rel, Datum value,
++Datum
++jsonx_toast_save_datum_ext(Relation rel, Oid toasterid, Datum value,
+ 					 struct varlena *oldexternal, int options,
+-					 void *chunk_header, int chunk_header_size)
++					 struct varlena **p_chunk_tids)
+ {
+ 	Relation	toastrel;
+ 	Relation   *toastidxs;
+@@ -167,6 +301,7 @@ jsonx_toast_save_datum_ext(Relation rel, Datum value,
+ 	Pointer		dval = DatumGetPointer(value);
+ 	int			num_indexes;
+ 	int			validIndex;
++	ItemPointer	chunk_tids;
+ 
+ 	Assert(!(VARATT_IS_EXTERNAL(value)));
+ 
+@@ -312,9 +447,17 @@ jsonx_toast_save_datum_ext(Relation rel, Datum value,
+ 		}
+ 	}
+ 
++	if (p_chunk_tids)
++	{
++		*p_chunk_tids = jsonx_toast_create_pointer_with_tids(&toast_pointer, data_todo, toasterid);
++		chunk_tids = (ItemPointer)(VARATT_CUSTOM_GET_DATA(*p_chunk_tids) + TOAST_POINTER_SIZE + sizeof(uint32));
++	}
++	else
++		chunk_tids = NULL;
++
+ 	jsonx_toast_write_slice(toastrel, toastidxs, num_indexes, validIndex,
+ 					  toast_pointer.va_valueid, 0, 0, data_todo, data_p,
+-					  options);
++					  options, chunk_tids);
+ 
+ 	/*
+ 	 * Done - close toast relation and its indexes but keep the lock until
+@@ -338,7 +481,7 @@ Datum
+ jsonx_toast_save_datum(Relation rel, Datum value,
+ 				 struct varlena *oldexternal, int options)
+ {
+-	return jsonx_toast_save_datum_ext(rel, value, oldexternal, options, NULL, 0);
++	return jsonx_toast_save_datum_ext(rel, InvalidOid, value, oldexternal, options, NULL);
+ }
+ 
+ /* ----------
+@@ -508,31 +651,40 @@ jsonx_toast_extract_chunk_fields(Relation toastrel, TupleDesc toasttupDesc,
+ }
+ 
+ static void
+-jsonx_create_fetch_datum_iterator_scan(JsonxFetchDatumIterator iter)
++jsonx_create_fetch_datum_iterator_scan(JsonxFetchDatumIterator iter, int32 first_chunkno)
+ {
+-	int			validIndex;
+-
+ 	MemoryContext oldcxt = MemoryContextSwitchTo(iter->mcxt);
+ 
+-	/*
+-	 * Open the toast relation and its indexes
+-	 */
+-	iter->toastrel = table_open(iter->toast_pointer.va_toastrelid, AccessShareLock);
++	if (!iter->toastrel)
++	{
++		/*
++		 * Open the toast relation and its indexes
++		 */
++		iter->toastrel = table_open(iter->toast_pointer.va_toastrelid, AccessShareLock);
++
++		/* Look for the valid index of the toast relation */
++		iter->valid_index = toast_open_indexes(iter->toastrel,
++											   AccessShareLock,
++											   &iter->toastidxs,
++											   &iter->num_indexes);
+ 
+-	/* Look for the valid index of the toast relation */
+-	validIndex = toast_open_indexes(iter->toastrel,
+-									AccessShareLock,
+-									&iter->toastidxs,
+-									&iter->num_indexes);
++		init_toast_snapshot(&iter->snapshot);
++	}
+ 
+ 	/*
+ 	 * Setup a scan key to fetch from the index by va_valueid
+ 	 */
+-	ScanKeyInit(&iter->toastkey,
++	ScanKeyInit(&iter->toastkey[0],
+ 				(AttrNumber) 1,
+ 				BTEqualStrategyNumber, F_OIDEQ,
+ 				ObjectIdGetDatum(iter->toast_pointer.va_valueid));
+ 
++	if (first_chunkno > 0)
++		ScanKeyInit(&iter->toastkey[1],
++					(AttrNumber) 2,
++					BTGreaterEqualStrategyNumber, F_INT4GE,
++					Int32GetDatum(first_chunkno));
++
+ 	/*
+ 	 * Read the chunks by index
+ 	 *
+@@ -541,9 +693,12 @@ jsonx_create_fetch_datum_iterator_scan(JsonxFetchDatumIterator iter)
+ 	 * for it.
+ 	 */
+ 
+-	init_toast_snapshot(&iter->snapshot);
+-	iter->toastscan = systable_beginscan_ordered(iter->toastrel, iter->toastidxs[validIndex],
+-												 &iter->snapshot, 1, &iter->toastkey);
++	iter->toastscan = systable_beginscan_ordered(iter->toastrel,
++												 iter->toastidxs[iter->valid_index],
++												 &iter->snapshot,
++												 first_chunkno > 0 ? 2 : 1,
++												 iter->toastkey);
++	iter->nextidx = first_chunkno;
+ 
+ 	MemoryContextSwitchTo(oldcxt);
+ }
+@@ -569,14 +724,16 @@ jsonx_create_fetch_datum_iterator(struct varlena *attr)
+ 	/* Must copy to access aligned fields */
+ 	VARATT_EXTERNAL_GET_POINTER(iter->toast_pointer, attr);
+ 
++	iter->chunksize = TOAST_MAX_CHUNK_SIZE;
+ 	iter->ressize = VARATT_EXTERNAL_GET_EXTSIZE(iter->toast_pointer);
+-	iter->numchunks = ((iter->ressize - 1) / TOAST_MAX_CHUNK_SIZE) + 1;
++	iter->numchunks = ((iter->ressize - 1) / iter->chunksize) + 1;
+ 
+ 	iter->buf = create_toast_buffer(iter->ressize + VARHDRSZ,
+ 									VARATT_EXTERNAL_IS_COMPRESSED(iter->toast_pointer));
+ 
+ 	iter->nextidx = 0;
+ 	iter->done = false;
++	iter->chunks_bitmap = palloc0((iter->numchunks + 7) / 8);
+ 
+ 	return iter;
+ }
+@@ -587,16 +744,63 @@ jsonx_free_fetch_datum_iterator(JsonxFetchDatumIterator iter)
+ 	if (iter == NULL)
+ 		return;
+ 
+-	if (!iter->done && iter->toastscan)
++	if (!iter->done)
+ 	{
+-		systable_endscan_ordered(iter->toastscan);
+-		toast_close_indexes(iter->toastidxs, iter->num_indexes, AccessShareLock);
+-		table_close(iter->toastrel, AccessShareLock);
++		if (iter->toastscan)
++			systable_endscan_ordered(iter->toastscan);
++
++		if (!iter->cached)
++		{
++			if (iter->toastrel)
++			{
++				if (iter->num_indexes > 0)
++					toast_close_indexes(iter->toastidxs, iter->num_indexes, AccessShareLock);
++				table_close(iter->toastrel, AccessShareLock);
++			}
++
++			if (iter->slot)
++				ExecDropSingleTupleTableSlot(iter->slot);
++
++			if (iter->heapfetch)
++				table_index_fetch_end(iter->heapfetch);
++		}
++
++		if (iter->compressed_chunk_tids)
++			pfree(iter->chunk_tids);
+ 	}
+ 	free_toast_buffer(iter->buf);
+ 	pfree(iter);
+ }
+ 
++typedef struct ToastTIdScanCache
++{
++	Relation toastrel;
++	struct TupleTableSlot *slot;
++	struct IndexFetchTableData *heapfetch;
++	ResourceOwner resowner;
++	MemoryContextCallback free_callback;
++} ToastTIdScanCache;
++
++static void
++jsonx_free_toast_cache(void *arg)
++{
++	ToastTIdScanCache *cache = arg;
++	ResourceOwner old_resowner = CurrentResourceOwner;
++
++	CurrentResourceOwner = cache->resowner;
++
++	if (cache->toastrel)
++		table_close(cache->toastrel, AccessShareLock);
++
++	if (cache->slot)
++		ExecDropSingleTupleTableSlot(cache->slot);
++
++	if (cache->heapfetch)
++		table_index_fetch_end(cache->heapfetch);
++
++	CurrentResourceOwner = old_resowner;
++}
++
+ /* ----------
+  * fetch_datum_iterate -
+  *
+@@ -616,8 +820,115 @@ jsonx_fetch_datum_iterate(JsonxFetchDatumIterator iter)
+ 
+ 	Assert(iter != NULL && !iter->done);
+ 
++	if (iter->chunk_tids)
++	{
++		bool		all_dead = false;
++		bool		found;
++		bool		heap_continue = false;
++		bool		shouldFree = false;
++
++		ToastTIdScanCache *cache = NULL;
++
++		if (0 && jsonb_iter_cache)
++		{
++			cache = *jsonb_iter_cache;
++
++			if (!cache)
++			{
++				*jsonb_iter_cache = cache = MemoryContextAllocZero(jsonb_iter_cache_mcxt, sizeof(*cache));
++
++				cache->free_callback.func = jsonx_free_toast_cache;
++				cache->free_callback.arg = cache;
++				MemoryContextRegisterResetCallback(jsonb_iter_cache_mcxt, &cache->free_callback);
++			}
++		}
++
++		if (!iter->toastrel)
++		{
++			MemoryContext oldcxt = MemoryContextSwitchTo(cache ? jsonb_iter_cache_mcxt : iter->mcxt);
++
++			if (cache && cache->toastrel)
++			{
++				iter->toastrel = cache->toastrel;
++				iter->slot = cache->slot;
++				iter->heapfetch = cache->heapfetch;
++
++				init_toast_snapshot(&iter->snapshot);
++			}
++			else
++			{
++				if (!iter->toastrel)
++				{
++					iter->toastrel = table_open(iter->toast_pointer.va_toastrelid, AccessShareLock);
++
++#if 0
++					/* Look for the valid index of the toast relation */
++					iter->valid_index = toast_open_indexes(iter->toastrel,
++														   AccessShareLock,
++														   &iter->toastidxs,
++														   &iter->num_indexes);
++#endif
++					init_toast_snapshot(&iter->snapshot);
++				}
++
++				iter->slot = table_slot_create(iter->toastrel, NULL);
++				iter->heapfetch = table_index_fetch_begin(iter->toastrel);
++
++				if (cache)
++				{
++					cache->toastrel = iter->toastrel;
++					cache->slot = iter->slot;
++					cache->heapfetch = iter->heapfetch;
++					cache->resowner = CurrentResourceOwner;
++
++					iter->cached = true;
++				}
++			}
++
++			MemoryContextSwitchTo(oldcxt);
++		}
++
++		if (iter->nextidx >= iter->nchunk_tids)
++			found = false;
++		else
++		{
++			ItemPointerData tid;
++
++			if (iter->compressed_chunk_tids)
++				jsonx_toast_decompress_tid(iter->compressed_chunk_tids, iter->chunk_tids, iter->nextidx);
++
++			tid = iter->chunk_tids[iter->nextidx];
++
++			found = table_index_fetch_tuple(iter->heapfetch, &tid,
++											&iter->snapshot, iter->slot,
++											&heap_continue, &all_dead);
++
++			//Assert(!heap_continue);
++		}
++
++		if (!found)
++		{
++			if (!iter->cached)
++			{
++				table_index_fetch_end(iter->heapfetch);
++				if (iter->num_indexes > 0)
++					toast_close_indexes(iter->toastidxs, iter->num_indexes, AccessShareLock);
++				table_close(iter->toastrel, AccessShareLock);
++				ExecDropSingleTupleTableSlot(iter->slot);
++			}
++
++			iter->done = true;
++			return;
++		}
++
++		ttup = ExecFetchSlotHeapTuple(iter->slot, false, &shouldFree);
++		Assert(!shouldFree);
++	}
++	else
++	{
++
+ 	if (!iter->toastscan)
+-		jsonx_create_fetch_datum_iterator_scan(iter);
++		jsonx_create_fetch_datum_iterator_scan(iter, iter->nextidx);
+ 
+ 	ttup = systable_getnext_ordered(iter->toastscan, ForwardScanDirection);
+ 	if (ttup == NULL)
+@@ -641,6 +952,7 @@ jsonx_fetch_datum_iterate(JsonxFetchDatumIterator iter)
+ 		iter->done = true;
+ 		return;
+ 	}
++	}
+ 
+ 	/*
+ 	 * Have a chunk, extract the sequence number and the data
+@@ -691,9 +1003,31 @@ jsonx_fetch_datum_iterate(JsonxFetchDatumIterator iter)
+ 	memcpy(iter->buf->limit, chunkdata, chunksize);
+ 	iter->buf->limit += chunksize;
+ 
++	iter->chunks_bitmap[iter->nextidx / 8] |= 1 << (iter->nextidx % 8);
++
+ 	iter->nextidx++;
+ }
+ 
++
++static void
++jsonx_fetch_datum_iterate_to(JsonxFetchDatumIterator iter, int32 chunkno)
++{
++	if (iter->nextidx != chunkno)
++	{
++		if (iter->toastscan)
++			systable_endscan_ordered(iter->toastscan);
++
++		if (iter->chunk_tids)
++			iter->nextidx = chunkno;
++		else
++			jsonx_create_fetch_datum_iterator_scan(iter, chunkno);
++
++		iter->buf->limit = (char *) VARDATA(iter->buf->buf) + (Size) iter->chunksize * chunkno;
++	}
++
++	jsonx_fetch_datum_iterate(iter);
++}
++
+ static void
+ jsonx_free_detoast_iterator_internal(JsonxDetoastIterator iter)
+ {
+@@ -745,7 +1079,75 @@ jsonx_create_detoast_iterator(struct varlena *attr)
+ 	struct varatt_external toast_pointer;
+ 	JsonxDetoastIterator iter;
+ 
+-	if (VARATT_IS_EXTERNAL_ONDISK(attr))
++	if (VARATT_IS_CUSTOM(attr))
++	{
++		JsonxFetchDatumIterator fetch_iter;
++		char	   *data = (char *) INTALIGN((intptr_t) VARATT_CUSTOM_GET_DATA(attr));
++		char	   *inlineData;
++		uint32		inlineSize;
++		uint32		ntids;
++
++		if (!VARATT_IS_EXTERNAL_ONDISK(data))
++			return NULL;
++
++		VARATT_EXTERNAL_GET_POINTER(toast_pointer, data);
++
++		iter = (JsonxDetoastIterator) palloc0(sizeof(JsonxDetoastIteratorData));
++		iter->done = false;
++		iter->nrefs = 1;
++		iter->gen.free_callback.func = (void (*)(void *)) jsonx_free_detoast_iterator_internal;
++
++		data = VARATT_CUSTOM_GET_DATA(attr);
++		inlineData = data + TOAST_POINTER_SIZE;
++		inlineSize = VARATT_CUSTOM_GET_DATA_SIZE(attr) - (data - (char *) VARATT_CUSTOM_GET_DATA(attr)) - TOAST_POINTER_SIZE;
++
++		iter->fetch_datum_iterator = fetch_iter = jsonx_create_fetch_datum_iterator((struct varlena *) data);
++		fetch_iter->toasterid = VARATT_CUSTOM_GET_TOASTERID(attr);
++
++		memcpy(&ntids, inlineData, sizeof(uint32));
++
++		fetch_iter->chunk_tids_inline_size = inlineSize;
++
++		if (inlineSize <= 0)
++		{
++			fetch_iter->nchunk_tids = 0;
++			fetch_iter->chunk_tids = NULL;
++			fetch_iter->compressed_chunk_tids = NULL;
++		}
++		else if (ntids & 0x80000000)
++		{
++			fetch_iter->nchunk_tids = ntids & 0x7FFFFFFF;
++			fetch_iter->chunk_tids = palloc0(sizeof(ItemPointerData) * fetch_iter->nchunk_tids);
++			fetch_iter->compressed_chunk_tids = (char *) inlineData + sizeof(uint32);
++		}
++		else
++		{
++			fetch_iter->nchunk_tids = ntids;
++			fetch_iter->chunk_tids = (ItemPointer)((char *) inlineData + sizeof(uint32));
++			fetch_iter->compressed_chunk_tids = NULL;
++			Assert(fetch_iter->nchunk_tids == (inlineSize - sizeof(uint32)) / sizeof(ItemPointerData));
++		}
++
++		if (VARATT_EXTERNAL_IS_COMPRESSED(toast_pointer))
++		{
++			iter->compressed = true;
++			iter->compression_method = VARATT_EXTERNAL_GET_COMPRESS_METHOD(toast_pointer);
++
++			/* prepare buffer to received decompressed data */
++			iter->buf = create_toast_buffer(toast_pointer.va_rawsize, false);
++		}
++		else
++		{
++			iter->compressed = false;
++			iter->compression_method = TOAST_INVALID_COMPRESSION_ID;
++
++			/* point the buffer directly at the raw data */
++			iter->buf = fetch_iter->buf;
++		}
++
++		return iter;
++	}
++	else if (VARATT_IS_EXTERNAL_ONDISK(attr))
+ 	{
+ 		JsonxFetchDatumIterator fetch_iter;
+ 
+@@ -858,3 +1260,74 @@ jsonx_detoast_iterate(JsonxDetoastIterator detoast_iter, const char *destend)
+ #endif
+ 	}
+ }
++
++void
++jsonx_detoast_iterate_slice(JsonxDetoastIterator detoast_iter, int32 offset, int32 length)
++{
++	JsonxFetchDatumIterator fetch_iter = detoast_iter->fetch_datum_iterator;
++	int32		first_read_chunk_offset = -1;
++	int32		maxoffset = offset - 4 + length;
++
++	Assert(offset >= 0);
++	Assert(length > 0);
++
++	if (detoast_iter->compressed)
++	{
++		const char *need = detoast_iter->buf->buf + offset + length;
++
++		Assert(need <= detoast_iter->buf->capacity);
++
++		while (!detoast_iter->done && need > detoast_iter->buf->limit)
++			jsonx_detoast_iterate(detoast_iter, need);
++
++		return;
++	}
++
++#if 0
++	if (fetch_iter->compressed_chunks)
++	{
++#define BITMAP_CHUNK_SIZE 128
++		int32		maxoffset2 = (maxoffset + BITMAP_CHUNK_SIZE - 1) & ~(BITMAP_CHUNK_SIZE - 1);
++
++		for (int32 byteno = (offset - 4) / BITMAP_CHUNK_SIZE; byteno < (maxoffset + BITMAP_CHUNK_SIZE - 1) / BITMAP_CHUNK_SIZE;)
++		{
++			uint8		mask = fetch_iter->chunks_bitmap[byteno / 8];
++
++			if (mask == 0xFF)
++				byteno = (byteno + 8) & ~7;
++			else
++			{
++				if (!(mask & (1 << (byteno % 8))))
++				{
++					fetch_datum_iterate_to(fetch_iter, byteno * BITMAP_CHUNK_SIZE, maxoffset2);
++
++					Assert(fetch_iter->chunks_bitmap[byteno / 8] & (1 << (byteno % 8)));
++
++					if (first_read_chunk_offset < 0)
++						first_read_chunk_offset = 4 + byteno * BITMAP_CHUNK_SIZE;
++				}
++
++				byteno++;
++			}
++		}
++	}
++	else
++#endif
++	{
++		int32		maxchunk = (maxoffset + fetch_iter->chunksize - 1) / fetch_iter->chunksize;
++
++		for (int32 chunkno = (offset - 4) / fetch_iter->chunksize;
++			 chunkno < maxchunk;
++			 chunkno++)
++		{
++			if (!(fetch_iter->chunks_bitmap[chunkno / 8] & (1 << (chunkno % 8))))
++			{
++				jsonx_fetch_datum_iterate_to(fetch_iter, chunkno /*, maxoffset */);
++				if (first_read_chunk_offset < 0)
++					first_read_chunk_offset = 4 + fetch_iter->chunksize * chunkno;
++			}
++		}
++	}
++
++	//Assert(need <= detoast_iter->buf->limit);
++}
+diff --git a/contrib/jsonb_toaster/jsonb_toaster.c b/contrib/jsonb_toaster/jsonb_toaster.c
+index 7d9d56d71d..62d50b29d3 100644
+--- a/contrib/jsonb_toaster/jsonb_toaster.c
++++ b/contrib/jsonb_toaster/jsonb_toaster.c
+@@ -78,8 +78,13 @@ typedef struct JsonbToastedContainerPointer
+ typedef struct JsonbToastedContainerPointerData
+ {
+ 	struct varlena *toast_ptr;
++	const void *tail_data;
+ 	struct varatt_external ptr;
++	uint32		tail_size;
+ 	uint32		container_offset;
++	Oid			toasterid;
++	bool		has_tids;
++	bool		compressed_chunks;
+ } JsonbToastedContainerPointerData;
+ 
+ typedef struct JsonbCompressedContainerData
+@@ -143,6 +148,7 @@ typedef struct jsonbIterator
+ 	const JsonbContainerHeader *container;
+ 
+ 	CompressedJsonx *compressed;	/* compressed jsonb container, if any */
++	Oid			toasterid;		/* TOASTER Oid */
+ 
+ 	uint32		nElems;			/* Number of elements in children array (will
+ 								 * be nPairs for objects) */
+@@ -169,7 +175,8 @@ typedef struct jsonbIterator
+ 	JsonbIterState state;
+ } jsonbIterator;
+ 
+-static void jsonxFillValue(const JsonbContainerHeader *container, int index,
++static void jsonxFillValue(const JsonbContainerHeader *container,
++						   Oid toasterid, int index,
+ 						   char *base_addr, uint32 offset,
+ 						   JsonbValue *result);
+ static void convertJsonbValue(StringInfo buffer, JEntry *header, const JsonbValue *val, int level);
+@@ -187,6 +194,7 @@ static void jsonxzInitWithHeader(JsonContainerData *jc, Datum value, JsonbContai
+ 
+ static JsonbValue *fillCompressedJsonbValue(CompressedJsonx *cjb,
+ 											const JsonbContainerHeader *container,
++											Oid toasterid,
+ 											int index, char *base_addr,
+ 											uint32 offset, JsonValue *result);
+ static JsonbContainerHeader *jsonxzDecompress(JsonContainer *jc);
+@@ -203,6 +211,8 @@ static bool JsonValueIsCompressed(JsonValue *jv, JsonbCompressedContainerData *j
+ static bool jsonb_toast_fields = true;				/* GUC */
+ static bool jsonb_toast_fields_recursively = true;	/* GUC */
+ static bool jsonb_compress_fields = true;			/* GUC */
++static bool jsonb_direct_toast = false;				/* GUC */
++static bool jsonb_compress_chunk_tids = false;		/* GUC */
+ 
+ static JsonContainerOps jsonxContainerOps;
+ static JsonContainerOps jsonxzContainerOps;
+@@ -210,6 +220,28 @@ static JsonContainerOps jsonxzContainerOps;
+ static struct varlena *
+ jsonxMakeToastPointer(JsonbToastedContainerPointerData *ptr)
+ {
++	if (ptr->has_tids)
++	{
++		struct varlena *custom_ptr = (struct varlena *)
++			palloc(VARATT_CUSTOM_SIZE(TOAST_POINTER_SIZE + ptr->tail_size));
++		char	   *data;
++
++		SET_VARTAG_EXTERNAL(custom_ptr, VARTAG_CUSTOM);
++
++		VARATT_CUSTOM_SET_TOASTERID(custom_ptr, ptr->toasterid);
++		VARATT_CUSTOM_SET_DATA_RAW_SIZE(custom_ptr, ptr->ptr.va_rawsize);
++		VARATT_CUSTOM_SET_DATA_SIZE(custom_ptr, TOAST_POINTER_SIZE + ptr->tail_size);
++
++		data = VARATT_CUSTOM_GET_DATA(custom_ptr);
++		Assert((intptr_t) data == INTALIGN((intptr_t) data));
++
++		SET_VARTAG_EXTERNAL(data, VARTAG_ONDISK);
++		memcpy(VARDATA_EXTERNAL(data), &ptr->ptr, sizeof(ptr->ptr));
++		memcpy(data + TOAST_POINTER_SIZE, ptr->tail_data, ptr->tail_size);
++
++		return custom_ptr;
++	}
++
+ 	struct varlena *toast_ptr = palloc(TOAST_POINTER_SIZE);
+ 
+ 	SET_VARTAG_EXTERNAL(toast_ptr, VARTAG_ONDISK);
+@@ -223,6 +255,28 @@ jsonxWriteToastPointer(StringInfo buffer, JsonbToastedContainerPointerData *ptr)
+ {
+ 	char		toast_ptr[TOAST_POINTER_SIZE];
+ 
++	if (ptr->has_tids)
++	{
++		char		custom_ptr[VARATT_CUSTOM_SIZE(0)];
++
++		SET_VARTAG_EXTERNAL(custom_ptr, VARTAG_CUSTOM);
++
++		VARATT_CUSTOM_SET_TOASTERID(custom_ptr, ptr->toasterid);
++		VARATT_CUSTOM_SET_DATA_RAW_SIZE(custom_ptr, ptr->ptr.va_rawsize);
++		VARATT_CUSTOM_SET_DATA_SIZE(custom_ptr, TOAST_POINTER_SIZE + ptr->tail_size);
++
++		appendToBuffer(buffer, custom_ptr, sizeof(custom_ptr));
++		Assert(buffer->len == INTALIGN(buffer->len));
++
++		SET_VARTAG_EXTERNAL(toast_ptr, VARTAG_ONDISK);
++		memcpy(VARDATA_EXTERNAL(toast_ptr), &ptr->ptr, sizeof(ptr->ptr));
++		appendToBuffer(buffer, toast_ptr, sizeof(toast_ptr));
++
++		appendToBuffer(buffer, ptr->tail_data, ptr->tail_size);
++
++		return;
++	}
++
+ 	SET_VARTAG_EXTERNAL(toast_ptr, VARTAG_ONDISK);
+ 	memcpy(VARDATA_EXTERNAL(toast_ptr), &ptr->ptr, sizeof(ptr->ptr));
+ 	appendToBuffer(buffer, toast_ptr, sizeof(toast_ptr));
+@@ -284,15 +338,19 @@ typedef struct JsonbArrayIterator
+ {
+ 	const JsonbContainerHeader *container;
+ 	char			   *base_addr;
++	Oid					toasterid;
+ 	int					index;
+ 	int					count;
+ 	uint32				offset;
+ } JsonbArrayIterator;
+ 
+ static void
+-JsonbArrayIteratorInit(JsonbArrayIterator *it, const JsonbContainerHeader *container)
++JsonbArrayIteratorInit(JsonbArrayIterator *it, JsonContainer *jsc)
+ {
++	const JsonbContainerHeader *container = JsonContainerDataPtr(jsc);
++
+ 	it->container = container;
++	it->toasterid = jsc->toasterid;
+ 	it->index = 0;
+ 	it->count = (container->header & JBC_CMASK);
+ 	it->offset = 0;
+@@ -305,7 +363,8 @@ JsonbArrayIteratorNext(JsonbArrayIterator *it, JsonbValue *result)
+ 	if (it->index >= it->count)
+ 		return false;
+ 
+-	jsonxFillValue(it->container, it->index, it->base_addr, it->offset, result);
++	jsonxFillValue(it->container, it->toasterid, it->index,
++				   it->base_addr, it->offset, result);
+ 
+ 	JBE_ADVANCE_OFFSET(it->offset, it->container->children[it->index]);
+ 
+@@ -324,7 +383,7 @@ JsonbArrayIteratorGetIth(JsonbArrayIterator *it, uint32 i)
+ 
+ 	result = palloc(sizeof(JsonbValue));
+ 
+-	jsonxFillValue(it->container, i, it->base_addr,
++	jsonxFillValue(it->container, it->toasterid, i, it->base_addr,
+ 				   getJsonbOffset(it->container, i),
+ 				   result);
+ 
+@@ -332,13 +391,13 @@ JsonbArrayIteratorGetIth(JsonbArrayIterator *it, uint32 i)
+ }
+ 
+ static JsonbValue *
+-jsonxFindValueInArrayContainer(const JsonbContainerHeader *container,
++jsonxFindValueInArrayContainer(JsonContainer *jsc,
+ 							   const JsonbValue *key)
+ {
+ 	JsonbArrayIterator	it;
+ 	JsonbValue		   *result = palloc(sizeof(JsonbValue));
+ 
+-	JsonbArrayIteratorInit(&it, container);
++	JsonbArrayIteratorInit(&it, jsc);
+ 
+ 	while (JsonbArrayIteratorNext(&it, result))
+ 	{
+@@ -356,7 +415,7 @@ jsonxFindValueInArrayContainer(const JsonbContainerHeader *container,
+ static JsonbValue *
+ jsonxFindValueInArray(JsonContainer *jsc, const JsonbValue *key)
+ {
+-	return jsonxFindValueInArrayContainer(JsonContainerDataPtr(jsc), key);
++	return jsonxFindValueInArrayContainer(jsc, key);
+ }
+ 
+ static void *
+@@ -434,7 +493,7 @@ jsonxFindKeyInObject(JsonContainer *jsc,
+ 			if (!res)
+ 				res = palloc(sizeof(JsonbValue));
+ 
+-			jsonxFillValue(container, index, baseAddr,
++			jsonxFillValue(container, jsc->toasterid, index, baseAddr,
+ 						   getJsonbOffset(container, index),
+ 						   res);
+ 
+@@ -466,7 +525,7 @@ jsonxGetArrayElement(JsonContainer *jsc, uint32 i)
+ 	if (!JsonContainerIsArray(jsc))
+ 		elog(ERROR, "not a jsonb array");
+ 
+-	JsonbArrayIteratorInit(&it, JsonContainerDataPtr(jsc));
++	JsonbArrayIteratorInit(&it, jsc);
+ 
+ 	return JsonbArrayIteratorGetIth(&it, i);
+ }
+@@ -484,7 +543,7 @@ jsonxGetArrayElement(JsonContainer *jsc, uint32 i)
+  * expanded.
+  */
+ static void
+-jsonxFillValue(const JsonbContainerHeader *container, int index,
++jsonxFillValue(const JsonbContainerHeader *container, Oid toasterid, int index,
+ 			   char *base_addr, uint32 offset,
+ 			   JsonbValue *result)
+ {
+@@ -525,7 +584,7 @@ jsonxFillValue(const JsonbContainerHeader *container, int index,
+ 						   (JsonbContainerHeader *)(base_addr + INTALIGN(offset)),
+ 						   getJsonbLength(container, index) -
+ 						   (INTALIGN(offset) - offset),
+-						   InvalidOid);
++						   toasterid);
+ 
+ 		JsonValueInitBinary(result, cont);
+ 	}
+@@ -539,6 +598,7 @@ jsonxFillValue(const JsonbContainerHeader *container, int index,
+ 
+ 		jsonxzInitWithHeader(cont, PointerGetDatum(toast_ptr), &jbcptr->header);
+ 		JsonValueInitBinary(result, cont);
++		cont->toasterid = toasterid;	/* FIXME */
+ 	}
+ 	else
+ 		elog(ERROR, "invalid JEntry type: %x", entry);
+@@ -622,6 +682,7 @@ recurse:
+ 			}
+ 
+ 			fillCompressedJsonbValue((*it)->compressed, (*it)->container,
++									 (*it)->toasterid,
+ 									 (*it)->curIndex, (*it)->dataProper,
+ 									 (*it)->curDataOffset, val);
+ 
+@@ -676,6 +737,7 @@ recurse:
+ 			{
+ 				/* Return key of a key/value pair.  */
+ 				fillCompressedJsonbValue((*it)->compressed, (*it)->container,
++										 (*it)->toasterid,
+ 										 (*it)->curIndex, (*it)->dataProper,
+ 										 (*it)->curDataOffset, val);
+ 
+@@ -694,6 +756,7 @@ recurse:
+ 			entry_index = JSONB_KVMAP_ENTRY(&(*it)->kvmap, (*it)->curIndex) + (*it)->nElems;
+ 
+ 			fillCompressedJsonbValue((*it)->compressed, (*it)->container,
++									 (*it)->toasterid,
+ 									 entry_index,
+ 									 (*it)->dataProper,
+ 									 (*it)->kvmap.entry_size ?
+@@ -758,6 +821,7 @@ JsonxIteratorInit(JsonContainer *cont, const JsonbContainerHeader *container,
+ 	it->ji.parent = NULL;
+ 	it->ji.next = JsonxIteratorNext;
+ 	it->container = container;
++	it->toasterid = cont->toasterid;
+ 	it->nElems = container->header & JBC_CMASK;
+ 	it->compressed = cjb;
+ 
+@@ -1063,14 +1127,16 @@ estimateJsonbValueSize(const JsonbValue *jbv)
+ static void
+ jsonxInitToastedContainerPointer(JsonbToastedContainerPointerData *jbcptr,
+ 								 varatt_external *toast_ptr,
++ 								 uint32 tail_size, const void *tail_data,
++								 bool has_tids, Oid toasterid,
+ 								 uint32 container_offset)
+ {
+-	/*
+-	jbcptr->header =
+-		(JsonContainerIsArray(jc) ? JBC_TARRAY : JBC_TOBJECT) |
+-		(jc->ops == &jsonxzContainerOps ? JBC_TOBJECT_TOASTED : 0) |
+-		JsonContainerSize(jc);*/
++	//jbcptr->header = jsonxContainerHeader(jc);
+ 	jbcptr->ptr = *toast_ptr;
++	jbcptr->tail_size = tail_size;
++	jbcptr->tail_data = tail_data;
++	jbcptr->has_tids = has_tids;
++	jbcptr->toasterid = toasterid;
+ 	jbcptr->container_offset = container_offset;
+ }
+ 
+@@ -1088,6 +1154,7 @@ JsonContainerIsToasted(JsonContainer *jc, JsonbToastedContainerPointerData *jbcp
+ 			if (jbcptr)
+ 				jsonxInitToastedContainerPointer(jbcptr,
+ 												 &fetch_iter->toast_pointer,
++												 0, NULL, false, InvalidOid,
+ 												 cjb->offset);
+ 			return true;
+ 		}
+@@ -1097,6 +1164,23 @@ JsonContainerIsToasted(JsonContainer *jc, JsonbToastedContainerPointerData *jbcp
+ 	{
+ 		CompressedJsonx *cjb = jsonxzGetCompressedJsonx(jc);
+ 		JsonxFetchDatumIterator fetch_iter = cjb->iter->fetch_datum_iterator;
++		const void  *inline_data;
++		int			inline_size;
++
++		if (fetch_iter->chunk_tids_inline_size)
++		{
++			inline_size = fetch_iter->chunk_tids_inline_size;
++
++			if (fetch_iter->compressed_chunk_tids)
++				inline_data = (char *) fetch_iter->compressed_chunk_tids - sizeof(uint32);  /* FIXME */
++			else
++				inline_data = (char *) fetch_iter->chunk_tids - sizeof(uint32);  /* FIXME */
++		}
++		else
++		{
++			inline_size = 0;
++			inline_data = NULL;
++		}
+ 
+ 		if (fetch_iter->toast_pointer.va_rawsize > 0 &&
+ 			cjb->offset == offsetof(JsonbDatum, root))
+@@ -1104,6 +1188,10 @@ JsonContainerIsToasted(JsonContainer *jc, JsonbToastedContainerPointerData *jbcp
+ 			if (jbcptr)
+ 				jsonxInitToastedContainerPointer(jbcptr,
+ 												 &fetch_iter->toast_pointer,
++												 inline_size,
++												 inline_data,
++												 fetch_iter->nchunk_tids > 0,
++												 fetch_iter->toasterid,
+ 												 cjb->offset);
+ 			return true;
+ 		}
+@@ -1504,7 +1592,7 @@ convertJsonbScalar(StringInfo buffer, JEntry *jentry, const JsonbValue *scalarVa
+ static int
+ jsonxToastPointerSize(JsonbToastedContainerPointerData *jbcptr_data)
+ {
+-	return TOAST_POINTER_SIZE; /* TOAST_INLINE_POINTER_SIZE + jbcptr_data->tail_size; */
++	return jbcptr_data->has_tids ? VARATT_CUSTOM_SIZE(TOAST_POINTER_SIZE + jbcptr_data->tail_size) : TOAST_POINTER_SIZE;
+ }
+ 
+ static JsonbContainerHdr
+@@ -1625,6 +1713,10 @@ jsonxInitContainer(JsonContainerData *jc, JsonbContainerHeader *jbc, int len, Oi
+ 	jsonxInitContainerFromHeader(jc, jbc->header);
+ }
+ 
++
++static void
++jsonxzInit(JsonContainerData *jc, Datum value);
++
+ static void
+ jsonxInit(JsonContainerData *jc, Datum value)
+ {
+@@ -1632,10 +1724,15 @@ jsonxInit(JsonContainerData *jc, Datum value)
+ 
+ 	Assert(VARATT_IS_CUSTOM(value));
+ 	jb = (void *) VARATT_CUSTOM_GET_DATA(value);
++
++	Assert((intptr_t) jb == INTALIGN((intptr_t) jb));
+ 	jb = (void *) INTALIGN((intptr_t) jb);		/* FIXME alignment */
+ 
+-	jsonxInitContainer(jc, &jb->root, VARSIZE_ANY_EXHDR(jb),
+-					   VARATT_CUSTOM_GET_TOASTERID(value));
++	if (VARATT_IS_EXTERNAL_ONDISK(jb) ||  VARATT_IS_COMPRESSED(jb))
++		jsonxzInit(jc, value);
++	else
++		jsonxInitContainer(jc, &jb->root, VARSIZE_ANY_EXHDR(jb),
++						   VARATT_CUSTOM_GET_TOASTERID(value));
+ }
+ 
+ static void
+@@ -1651,6 +1748,8 @@ jsonxzInitContainer(JsonContainerData *jc, CompressedJsonx *cjb,
+ 
+ 	jc->ops = &jsonxzContainerOps;
+ 	jc->len = len;
++	jc->toasterid = cjb->iter->fetch_datum_iterator ? cjb->iter->fetch_datum_iterator->toasterid : InvalidOid;	/* FIXME */
++
+ 	jsonxInitContainerFromHeader(jc, header);
+ }
+ 
+@@ -1666,6 +1765,12 @@ jsonxzDecompressTo(CompressedJsonx *cjb, Size offset)
+ 	JSONX_DETOAST_ITERATE(cjb->iter, cjb->iter->buf->buf + offset);
+ }
+ 
++static void
++jsonxzDecompressSlice(CompressedJsonx *cjb, Size offset, Size length)
++{
++	JSONX_DETOAST_ITERATE_SLICE(cjb->iter, offset, length);
++}
++
+ static JsonbContainerHeader *
+ jsonxzDecompress(JsonContainer *jc)
+ {
+@@ -1681,7 +1786,8 @@ jsonxzDecompress(JsonContainer *jc)
+ static JsonbValue *
+ fillCompressedJsonbValue(CompressedJsonx *cjb,
+ 						 const JsonbContainerHeader *container,
+-						 int index, char *base_addr, uint32 offset,
++						 Oid toasterid, int index,
++						 char *base_addr, uint32 offset,
+ 						 JsonValue *result)
+ {
+ 	JEntry		entry = container->children[index];
+@@ -1690,7 +1796,7 @@ fillCompressedJsonbValue(CompressedJsonx *cjb,
+ 
+ 	if (!cjb)
+ 	{
+-		jsonxFillValue(container, index, base_addr, offset, result);
++		jsonxFillValue(container, toasterid, index, base_addr, offset, result);
+ 		return result;
+ 	}
+ 
+@@ -1715,18 +1821,19 @@ fillCompressedJsonbValue(CompressedJsonx *cjb,
+ 	}
+ 	else
+ 	{
+-		jsonxzDecompressTo(cjb, base_offset + offset + len);
+-		jsonxFillValue(container, index, base_addr, offset, result);
++		jsonxzDecompressSlice(cjb, base_offset + offset, len);
++		jsonxFillValue(container, toasterid, index, base_addr, offset, result);
+ 	}
+ 
+ 	return result;
+ }
+ 
+ static JsonbValue *
+-findValueInCompressedJsonbObject(CompressedJsonx *cjb, const char *keystr,
+-								 int keylen, JsonValue *res)
++findValueInCompressedJsonbObject(CompressedJsonx *cjb, Oid toasterid,
++								 const char *keystr, int keylen,
++								 JsonValue *res)
+ {
+-	JsonbDatum	   *jb = (JsonbDatum *) cjb->iter->buf->buf;
++	JsonbDatum *jb = (JsonbDatum *) cjb->iter->buf->buf;
+ 	JsonbContainerHeader *container = (JsonbContainerHeader *)((char *) jb + cjb->offset);
+ 	JsonbValue	key;
+ 	JEntry	   *children = container->children;
+@@ -1767,7 +1874,7 @@ findValueInCompressedJsonbObject(CompressedJsonx *cjb, const char *keystr,
+ 		offset = getJsonbOffset(container, stopMiddle);
+ 		len = getJsonbLength(container, stopMiddle);
+ 
+-		jsonxzDecompressTo(cjb, base_offset + offset + len);
++		jsonxzDecompressSlice(cjb, base_offset + offset, len);
+ 
+ 		difference = lengthCompareJsonbString(base_addr + offset, len,
+ 											  key.val.string.val,
+@@ -1781,7 +1888,8 @@ findValueInCompressedJsonbObject(CompressedJsonx *cjb, const char *keystr,
+ 			if (!res)
+ 				res = palloc(sizeof(*res));
+ 
+-			return fillCompressedJsonbValue(cjb, container, index, base_addr,
++			return fillCompressedJsonbValue(cjb, container, toasterid,
++											index, base_addr,
+ 											getJsonbOffset(container, index),
+ 											res);
+ 		}
+@@ -1820,7 +1928,7 @@ jsonxzFindKeyInObject(JsonContainer *jc, const char *key, int len, JsonValue *re
+ 	jsonxzDecompressTo(cjb, cjb->offset + offsetof(JsonbContainerHeader, children));
+ #endif
+ 
+-	return findValueInCompressedJsonbObject(cjb, key, len, res);
++	return findValueInCompressedJsonbObject(cjb, jc->toasterid, key, len, res);
+ }
+ 
+ typedef struct JsonbzArrayIterator
+@@ -1828,13 +1936,15 @@ typedef struct JsonbzArrayIterator
+ 	CompressedJsonx *cjb;
+ 	const JsonbContainerHeader *container;
+ 	char	   *base_addr;
++	Oid			toasterid;
+ 	int			index;
+ 	int			count;
+ 	uint32		offset;
+ } JsonbzArrayIterator;
+ 
+ static void
+-JsonbzArrayIteratorInit(JsonbzArrayIterator *it, CompressedJsonx *cjb)
++JsonbzArrayIteratorInit(JsonbzArrayIterator *it, CompressedJsonx *cjb,
++						Oid toasterid)
+ {
+ 	JsonbDatum	   *jb = (JsonbDatum *) cjb->iter->buf->buf;
+ 	const JsonbContainerHeader *jbc = (const JsonbContainerHeader *)((char *) jb + cjb->offset);
+@@ -1847,6 +1957,7 @@ JsonbzArrayIteratorInit(JsonbzArrayIterator *it, CompressedJsonx *cjb)
+ 
+ 	it->cjb = cjb;
+ 	it->container = jbc;
++	it->toasterid = toasterid;
+ 	it->index = 0;
+ 	it->offset = 0;
+ 	it->base_addr = (char *) &jbc->children[it->count];
+@@ -1862,8 +1973,7 @@ JsonbzArrayIteratorNext(JsonbzArrayIterator *it, JsonValue *result)
+ 		return false;
+ 
+ 	jsonxzDecompressTo(it->cjb, (char *) &jbc->children[it->count] - (char *) jb);
+-
+-	fillCompressedJsonbValue(it->cjb, it->container, it->index, it->base_addr,
++	fillCompressedJsonbValue(it->cjb, it->container, it->toasterid, it->index, it->base_addr,
+ 							 it->offset, result);
+ 
+ 	JBE_ADVANCE_OFFSET(it->offset, it->container->children[it->index]);
+@@ -1881,10 +1991,12 @@ JsonbzArrayIteratorGetIth(JsonbzArrayIterator *it, uint32 index)
+ 	if (index >= it->count)
+ 		return NULL;
+ 
+-	jsonxzDecompressTo(it->cjb, (char *) &jbc->children[index + 1] - (char *) jb);
++	jsonxzDecompressSlice(it->cjb,
++						  (char *) &jbc->children[index & ~31] - (char *) jb,
++						  sizeof(jbc->children[0]) * (index + 1 - (index & ~31)));
+ 
+-	return fillCompressedJsonbValue(it->cjb, it->container, index,
+-									it->base_addr,
++	return fillCompressedJsonbValue(it->cjb, it->container, it->toasterid,
++									index, it->base_addr,
+ 									getJsonbOffset(it->container, index),
+ 									palloc(sizeof(JsonValue)));
+ }
+@@ -1896,7 +2008,7 @@ jsonxzFindValueInArray(JsonContainer *jc, const JsonValue *val)
+ 	JsonbzArrayIterator it;
+ 	JsonValue  *result = palloc(sizeof(JsonValue));
+ 
+-	JsonbzArrayIteratorInit(&it, cjb);
++	JsonbzArrayIteratorInit(&it, cjb, jc->toasterid);
+ 
+ 	while (JsonbzArrayIteratorNext(&it, result))
+ 	{
+@@ -1918,7 +2030,7 @@ jsonxzGetArrayElement(JsonContainer *jc, uint32 index)
+ 	if (!JsonContainerIsArray(jc))
+ 		elog(ERROR, "not a jsonb array");
+ 
+-	JsonbzArrayIteratorInit(&it, cjb);
++	JsonbzArrayIteratorInit(&it, cjb, jc->toasterid);
+ 
+ 	return JsonbzArrayIteratorGetIth(&it, index);
+ }
+@@ -2053,23 +2165,20 @@ jsonxzInitContainerFromDatum(JsonContainer *jc, Datum toasted_val)
+ 	bool		is_jsonx;
+ 
+ 	Assert(VARATT_IS_EXTERNAL_ONDISK(toasted_val) ||
+-		   VARATT_IS_COMPRESSED(toasted_val));
++		   VARATT_IS_COMPRESSED(toasted_val) ||
++		   (VARATT_IS_CUSTOM(toasted_val) &&
++			VARATT_IS_EXTERNAL_ONDISK(INTALIGN((intptr_t) VARATT_CUSTOM_GET_DATA(toasted_val)))));
+ 
+ 	is_jsonx = jc->ops == &jsonxContainerOps || jc->ops == &jsonxzContainerOps;
+-
+-	header =
+-		(JsonContainerIsArray(jc) ? JBC_TARRAY : JBC_TOBJECT) |
+-		(is_jsonx ? JBC_TOBJECT_TOASTED : 0) |
+-		JsonContainerSize(jc);
+-
+ 	tjc = JsonContainerAlloc(is_jsonx ? &jsonxzContainerOps : &jsonbzContainerOps);	/* FIXME optimize */
++	header = jsonxContainerHeader(jc);
+ 	jsonxzInitWithHeader(tjc, toasted_val, &header);
+ 
+ 	return tjc;
+ }
+ 
+ static bool
+-jsonb_toaster_save_object(Relation rel, JsonContainer *root,
++jsonb_toaster_save_object(Relation rel, Oid toasterid, JsonContainer *root,
+ 						  /* XXX bool uniquified, */ Size max_size, char cmethod,
+ 						  JsonValue	*object)
+ {
+@@ -2089,7 +2198,7 @@ jsonb_toaster_save_object(Relation rel, JsonContainer *root,
+ 	JsonbPair  *pairs;
+ 	int			nkeys;
+ 	int			i = 0;
+-	int			pass = 1;
++	int			pass = jsonb_compress_fields ? 1 : 2;
+ 	bool		res = false;
+ 
+ 	nkeys = JsonContainerSize(root);
+@@ -2204,8 +2313,9 @@ jsonb_toaster_save_object(Relation rel, JsonContainer *root,
+ 		{
+ 			if (pairs[i].value.type == jbvBinary &&
+ 				fields[i].size > max_key_size &&
+-				fields[i].status != 't' && /* FIXME inline */
+-				(pass != 1 ||
++				(fields[i].status != 't' || /* FIXME inline */
++				 (pass > 2 && fields[i].size > offsetof(JsonbToastedContainerPointer, data) + TOAST_POINTER_SIZE)) &&
++				(pass > 1 ||
+ 				 (fields[i].status != 'c' || fields[i].size >= max_size)))
+ 			{
+ 				max_key_idx = i;
+@@ -2216,9 +2326,9 @@ jsonb_toaster_save_object(Relation rel, JsonContainer *root,
+ 		if (max_key_idx < 0 ||
+ 			max_key_size <= offsetof(JsonbToastedContainerPointer, data) + TOAST_POINTER_SIZE)
+ 		{
+-			if (pass == 1)
++			if (pass < 3 && jsonb_toast_fields)
+ 			{
+-				pass = 2;
++				pass++;
+ 				continue;
+ 			}
+ 
+@@ -2232,6 +2342,22 @@ jsonb_toaster_save_object(Relation rel, JsonContainer *root,
+ 		{
+ 			compressed_val = PointerGetDatum(fields[max_key_idx].value);
+ 		}
++		else if (fields[max_key_idx].status == 't')
++		{
++			CompressedJsonx *cjb = jsonxzGetCompressedJsonx(pairs[max_key_idx].value.val.binary.data);
++			JsonxFetchDatumIterator fetch_iter = cjb->iter->fetch_datum_iterator;
++
++			if (fetch_iter->chunk_tids_inline_size > 0)
++			{
++				fetch_iter->chunk_tids_inline_size = 0;
++				fields[max_key_idx].size = offsetof(JsonbToastedContainerPointer, data) + TOAST_POINTER_SIZE;
++
++				total_size += INTALIGN(fields[max_key_idx].size + 3);
++				continue;
++			}
++
++			goto exit;	/* FIXME inline head/tail */
++		}
+ 		else
+ 		{
+ 			if (jsonb_toast_fields_recursively &&
+@@ -2240,7 +2366,7 @@ jsonb_toaster_save_object(Relation rel, JsonContainer *root,
+ 				JsonValue	jv;
+ 
+ 				if (JsonContainerIsObject(jc) &&
+-					jsonb_toaster_save_object(rel, jc, /* XXX uniquified,*/ max_size - total_size, cmethod, &jv))
++					jsonb_toaster_save_object(rel, toasterid, jc, /* XXX uniquified,*/ max_size - total_size, cmethod, &jv))
+ 				{
+ 					pairs[max_key_idx].value = jv;
+ 					break;
+@@ -2256,7 +2382,11 @@ jsonb_toaster_save_object(Relation rel, JsonContainer *root,
+ 			memcpy(VARDATA(val), jbc, max_key_size);
+ 			SET_VARSIZE(val, max_key_size + sizeof(struct varlena));
+ 
++#if 1
+ 			compressed_val = toast_compress_datum(val, cmethod);
++#else
++			compressed_val = (Datum) 0;
++#endif
+ 
+ 			if (compressed_val == (Datum) 0)
+ 				compressed_val = val;
+@@ -2278,17 +2408,62 @@ jsonb_toaster_save_object(Relation rel, JsonContainer *root,
+ 
+ 				continue;
+ 			}
++
++#if 1
++			if (compressed_val != val)
++			{
++				if (DatumGetPointer(compressed_val))
++					pfree(DatumGetPointer(compressed_val));
++				compressed_val = val;
++			}
++#endif
+ 		}
+ 
+-		toasted_val = jsonx_toast_save_datum(rel, compressed_val, NULL, 0);
++		if (!jsonb_toast_fields)
++			goto exit;
++
++		if (jsonb_direct_toast && VARSIZE_ANY(compressed_val) / 1900 * 1 + TOAST_POINTER_SIZE + 4 + min_values_length < max_size)
++		{
++			struct varlena *chunks;
++
++			toasted_val = jsonx_toast_save_datum_ext(rel, toasterid, compressed_val, NULL, 0, &chunks);
++
++			if (VARSIZE_ANY(chunks) + min_values_length < max_size)
++			{
++				pfree(DatumGetPointer(toasted_val));
++				toasted_val = PointerGetDatum(chunks);
++			}
++			else
++			{
++				if (jsonb_compress_chunk_tids)
++				{
++					struct varlena *compressed_chunks = jsonx_toast_compress_tids(chunks, max_size - min_values_length);
++
++					if (compressed_chunks)
++					{
++						if (VARSIZE_ANY(compressed_chunks) + min_values_length < max_size)
++						{
++							pfree(DatumGetPointer(toasted_val));
++							toasted_val = PointerGetDatum(compressed_chunks);
++						}
++						else
++							pfree(compressed_chunks);
++					}
++				}
++
++				pfree(chunks);
++			}
++		}
++		else
++			toasted_val = jsonx_toast_save_datum(rel, compressed_val, NULL, 0);
+ 
+ 		if (fields[max_key_idx].status != 'c' &&	/* FIXME free compressed at pass 1 */
+ 			compressed_val != val)
+ 			pfree(DatumGetPointer(compressed_val));
+ 
+-		Assert(VARSIZE_ANY(toasted_val) == TOAST_POINTER_SIZE);
++		//Assert(VARSIZE_ANY(toasted_val) == TOAST_POINTER_SIZE);
+ 
+-		fields[max_key_idx].size = offsetof(JsonbToastedContainerPointer, data) + TOAST_POINTER_SIZE;
++		fields[max_key_idx].size = offsetof(JsonbToastedContainerPointer, data) + VARSIZE_ANY(toasted_val); //TOAST_POINTER_SIZE;
+ 		fields[max_key_idx].status = 't';
+ 		pairs[max_key_idx].value.val.binary.data = jsonxzInitContainerFromDatum(jc, toasted_val);
+ 
+@@ -2316,13 +2491,13 @@ jsonb_toaster_save(Relation rel, Oid toasterid, Json *js,
+ 	JsonValue	object;
+ 	Datum		jb = (Datum) 0;
+ 
+-	if (!jsonb_toast_fields || max_size <= 0)
++	if (!(jsonb_toast_fields || jsonb_compress_fields) || max_size <= 0)
+ 		return (Datum) 0;
+ 
+ 	if (!JsonContainerIsObject(root))
+ 		return (Datum) 0;
+ 
+-	if (!jsonb_toaster_save_object(rel, root, /* XXX JsonIsUniquified(js), */
++	if (!jsonb_toaster_save_object(rel, toasterid, root, /* XXX JsonIsUniquified(js), */
+ 								   max_size, cmethod, &object))
+ 		return (Datum) 0;
+ 
+@@ -2926,4 +3101,27 @@ _PG_init(void)
+ 							 NULL,
+ 							 NULL,
+ 							 NULL);
++
++
++	DefineCustomBoolVariable("jsonb_toaster.direct_toast",
++							 "Use direct TID pointers to TOAST chunks.",
++							 NULL,
++							 &jsonb_direct_toast,
++							 false,
++							 PGC_USERSET,
++							 0,
++							 NULL,
++							 NULL,
++							 NULL);
++
++	DefineCustomBoolVariable("jsonb_toaster.compress_chunk_tids",
++							 "Compress arrays of chunk TID pointers.",
++							 NULL,
++							 &jsonb_compress_chunk_tids,
++							 false,
++							 PGC_USERSET,
++							 0,
++							 NULL,
++							 NULL,
++							 NULL);
+ }
+diff --git a/contrib/jsonb_toaster/jsonb_toaster.h b/contrib/jsonb_toaster/jsonb_toaster.h
+index 1a028fecbe..aa21bc0181 100644
+--- a/contrib/jsonb_toaster/jsonb_toaster.h
++++ b/contrib/jsonb_toaster/jsonb_toaster.h
+@@ -21,14 +21,28 @@ typedef struct JsonxFetchDatumIteratorData
+ 	Relation	*toastidxs;
+ 	MemoryContext mcxt;
+ 	SysScanDesc	toastscan;
+-	ScanKeyData	toastkey;
++	ScanKeyData	toastkey[2];
+ 	SnapshotData snapshot;
+ 	struct varatt_external toast_pointer;
+ 	int32		ressize;
+ 	int32		nextidx;
++	int32		chunksize;
+ 	int32		numchunks;
++	int			valid_index;
+ 	int			num_indexes;
+ 	bool		done;
++
++	bool		compressed_chunks;
++	char	   *chunks_bitmap;
++	ItemPointer	chunk_tids;
++	void	   *compressed_chunk_tids;
++	int			nchunk_tids;
++	int			chunk_tids_inline_size;
++	Oid			toasterid;
++
++	struct IndexFetchTableData *heapfetch;
++	struct TupleTableSlot *slot;
++	bool		cached;
+ }				JsonxFetchDatumIteratorData;
+ 
+ typedef struct JsonxFetchDatumIteratorData *JsonxFetchDatumIterator;
+@@ -50,14 +64,18 @@ typedef struct JsonxDetoastIteratorData *JsonxDetoastIterator;
+ extern Datum jsonx_toast_save_datum(Relation rel, Datum value,
+ 									struct varlena *oldexternal,
+ 									int options);
+-
++extern Datum
++jsonx_toast_save_datum_ext(Relation rel, Oid toasterid, Datum value,
++					 struct varlena *oldexternal, int options,
++					 struct varlena **p_chunk_tids);
+ extern void jsonx_toast_delete_datum(Datum value, bool is_speculative);
+ 
+ extern JsonxDetoastIterator jsonx_create_detoast_iterator(struct varlena *attr);
+ extern void jsonx_free_detoast_iterator(JsonxDetoastIterator iter);
+ extern void jsonx_detoast_iterate(JsonxDetoastIterator detoast_iter,
+ 								  const char *destend);
+-
++extern void jsonx_detoast_iterate_slice(JsonxDetoastIterator detoast_iter,
++										int32 offset, int32 length);
+ extern struct varlena *jsonx_toast_compress_tids(struct varlena *chunk_tids,
+ 												 int max_size);
+ 
+@@ -67,7 +85,7 @@ extern struct varlena *jsonx_toast_compress_tids(struct varlena *chunk_tids,
+  * between the beginning and end of iterator's ToastBuffer. The marco
+  * de-TOAST all bytes before "need" into iterator's ToastBuffer.
+  */
+-#define JSONX_DETOAST_ITERATE(iter, need)											\
++#define JSONX_DETOAST_ITERATE(iter, need)										\
+ 	do {																		\
+ 		Assert((need) >= (iter)->buf->buf && (need) <= (iter)->buf->capacity);	\
+ 		while (!(iter)->done && (need) > (iter)->buf->limit) { 					\
+@@ -75,4 +93,21 @@ extern struct varlena *jsonx_toast_compress_tids(struct varlena *chunk_tids,
+ 		}																		\
+ 	} while (0)
+ 
++#if 0
++#define JSONX_DETOAST_ITERATE_SLICE(iter, offset, length) \
++		JSONX_DETOAST_ITERATE(iter, (iter)->buf->buf + (offset) + (length))
++#else
++#define JSONX_DETOAST_ITERATE_SLICE(iter, offset, length)						\
++	do {																		\
++		const char *need = (iter)->buf->buf + (offset) + (length);				\
++		Assert(offset >= 0);													\
++		Assert(length > 0);														\
++		Assert(need <= (iter)->buf->capacity);									\
++		if ((iter)->compressed)													\
++			JSONX_DETOAST_ITERATE(iter, need);									\
++		else																	\
++			jsonx_detoast_iterate_slice(iter, offset, length);					\
++	} while (0)
++#endif
++
+ #endif /* JSONB_TOASTER_H */
+diff --git a/contrib/jsonb_toaster/sql/jsonb_toaster.sql b/contrib/jsonb_toaster/sql/jsonb_toaster.sql
+index 4cccde73b8..7d82976d4f 100644
+--- a/contrib/jsonb_toaster/sql/jsonb_toaster.sql
++++ b/contrib/jsonb_toaster/sql/jsonb_toaster.sql
+@@ -25,5 +25,6 @@ SELECT i, (
+ )
+ FROM generate_series(1, 10) i;
+ 
++SELECT id, key, pg_column_size(value::text) FROM test_jsonb_toaster, jsonb_each(jb);
+ 
+ DROP TABLE test_jsonb_toaster;
+-- 
+2.43.0
+

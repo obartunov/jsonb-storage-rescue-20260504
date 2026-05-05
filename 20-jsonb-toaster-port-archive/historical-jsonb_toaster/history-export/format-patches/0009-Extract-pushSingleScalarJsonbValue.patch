@@ -1,0 +1,74 @@
+From c7734c75b716bc0d1231d062f56f363148fee0bb Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Thu, 28 Jul 2016 17:57:30 +0300
+Subject: [PATCH 009/127] Extract pushSingleScalarJsonbValue()
+
+---
+ src/backend/utils/adt/jsonb.c | 37 ++++++++++++++++-------------------
+ 1 file changed, 17 insertions(+), 20 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonb.c b/src/backend/utils/adt/jsonb.c
+index f700c5b4c9..bada04aa41 100644
+--- a/src/backend/utils/adt/jsonb.c
++++ b/src/backend/utils/adt/jsonb.c
+@@ -354,6 +354,21 @@ jsonb_put_escaped_value(StringInfo out, JsonbValue *scalarVal)
+ 	}
+ }
+ 
++static JsonbValue *
++pushSingleScalarJsonbValue(JsonbParseState **pstate, JsonbValue *jbval)
++{
++	/* single root scalar */
++	JsonbValue	va;
++
++	va.type = jbvArray;
++	va.val.array.rawScalar = true;
++	va.val.array.nElems = 1;
++
++	pushJsonbValue(pstate, WJB_BEGIN_ARRAY, &va);
++	pushJsonbValue(pstate, WJB_ELEM, jbval);
++	return pushJsonbValue(pstate, WJB_END_ARRAY, NULL);
++}
++
+ /*
+  * For jsonb we always want the de-escaped value - that's what's in token
+  */
+@@ -406,16 +421,7 @@ jsonb_in_scalar(void *pstate, char *token, JsonTokenType tokentype)
+ 
+ 	if (_state->parseState == NULL)
+ 	{
+-		/* single scalar */
+-		JsonbValue	va;
+-
+-		va.type = jbvArray;
+-		va.val.array.rawScalar = true;
+-		va.val.array.nElems = 1;
+-
+-		_state->res = pushJsonbValue(&_state->parseState, WJB_BEGIN_ARRAY, &va);
+-		_state->res = pushJsonbValue(&_state->parseState, WJB_ELEM, &v);
+-		_state->res = pushJsonbValue(&_state->parseState, WJB_END_ARRAY, NULL);
++		_state->res = pushSingleScalarJsonbValue(&_state->parseState, &v);
+ 	}
+ 	else
+ 	{
+@@ -903,16 +909,7 @@ datum_to_jsonb(Datum val, bool is_null, JsonbInState *result,
+ 	}
+ 	else if (result->parseState == NULL)
+ 	{
+-		/* single root scalar */
+-		JsonbValue	va;
+-
+-		va.type = jbvArray;
+-		va.val.array.rawScalar = true;
+-		va.val.array.nElems = 1;
+-
+-		result->res = pushJsonbValue(&result->parseState, WJB_BEGIN_ARRAY, &va);
+-		result->res = pushJsonbValue(&result->parseState, WJB_ELEM, &jb);
+-		result->res = pushJsonbValue(&result->parseState, WJB_END_ARRAY, NULL);
++		result->res = pushSingleScalarJsonbValue(&result->parseState, &jb);
+ 	}
+ 	else
+ 	{
+-- 
+2.43.0
+

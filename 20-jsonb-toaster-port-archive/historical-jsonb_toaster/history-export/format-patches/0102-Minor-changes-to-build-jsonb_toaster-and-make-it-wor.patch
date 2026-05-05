@@ -1,0 +1,112 @@
+From aa41d7d2a53ffad11a4f06ab4b07f3b6618880a6 Mon Sep 17 00:00:00 2001
+From: Nikita Malakhov <n.malakhov@postgrespro.ru>
+Date: Mon, 16 May 2022 16:30:51 +0300
+Subject: [PATCH 102/127] Minor changes to build jsonb_toaster and make it work
+
+---
+ contrib/Makefile                   |  1 +
+ src/backend/utils/adt/jsonb.c      | 17 +++++++++++------
+ src/backend/utils/adt/jsonb_util.c |  4 +++-
+ src/backend/utils/adt/numeric.c    |  6 ++++--
+ 4 files changed, 19 insertions(+), 9 deletions(-)
+
+diff --git a/contrib/Makefile b/contrib/Makefile
+index 466646bd6b..4e610297fc 100644
+--- a/contrib/Makefile
++++ b/contrib/Makefile
+@@ -24,6 +24,7 @@ SUBDIRS = \
+ 		earthdistance	\
+ 		file_fdw	\
+ 		fuzzystrmatch	\
++		jsonb_toaster	\
+ 		hstore		\
+ 		intagg		\
+ 		intarray	\
+diff --git a/src/backend/utils/adt/jsonb.c b/src/backend/utils/adt/jsonb.c
+index d65264c99a..deb55c3e3a 100644
+--- a/src/backend/utils/adt/jsonb.c
++++ b/src/backend/utils/adt/jsonb.c
+@@ -108,10 +108,12 @@ jsonb_recv(PG_FUNCTION_ARGS)
+ Datum
+ jsonb_out(PG_FUNCTION_ARGS)
+ {
++	Jsonb	   *jb;
++	char	   *out;
++
+ 	jsonbInitIterators();
+ 
+-	Jsonb	   *jb = PG_GETARG_JSONB_P(0);
+-	char	   *out;
++	jb = PG_GETARG_JSONB_P(0);
+ 
+ 	out = JsonToCString(JsonbRoot(jb), NULL);
+ 
+@@ -129,13 +131,16 @@ jsonb_out(PG_FUNCTION_ARGS)
+ Datum
+ jsonb_send(PG_FUNCTION_ARGS)
+ {
+-	jsonbInitIterators();
+-
+-	Jsonb	   *jb = PG_GETARG_JSONB_P(0);
++	Jsonb	   *jb;
+ 	StringInfoData buf;
+-	StringInfo	jtext = makeStringInfo();
++	StringInfo	jtext;
+ 	int			version = 1;
+ 
++	jsonbInitIterators();
++
++	jb = PG_GETARG_JSONB_P(0);
++	jtext = makeStringInfo();
++	
+ 	(void) JsonToCString(JsonbRoot(jb), jtext);
+ 
+ 	jsonbFreeIterators();
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 3248e43895..cff097cbf5 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -2368,9 +2368,11 @@ convertJsonbBinary(StringInfo buffer, JEntry *pheader, const JsonbValue *val,
+ 		appendToBuffer(buffer, (void *) jbc, jc->len);
+ 		*pheader = JENTRY_ISCONTAINER | (buffer->len - base_offset);
+ 	}
++#if 0 /* XXX jsonv */
+ 	else if (jc->ops == &jsonvContainerOps && !JsonContainerIsScalar(jc))
+ 		convertJsonbValue(buffer, pheader,
+ 						  (const JsonValue *) JsonContainerDataPtr(jc), level);
++#endif
+ 	else
+ 		convertJsonbValue(buffer, pheader, JsonValueUnpackBinary(val), level);
+ }
+@@ -2649,7 +2651,7 @@ jsonbzInitContainer(JsonContainerData *jc, CompressedJsonb *cjb,
+ 	JsonbContainerHdr header = pheader ? *pheader : jbc->header;
+ 
+ 	*(CompressedJsonb *) &jc->_data = *cjb;
+-	((CompressedJsonb *) &jc->_data)->header = header;
++/*	((CompressedJsonb *) &jc->_data)->header = header; */
+ 
+ 	jc->ops = &jsonbzContainerOps;
+ 	jc->len = len;
+diff --git a/src/backend/utils/adt/numeric.c b/src/backend/utils/adt/numeric.c
+index a82574b4aa..37cb6489ed 100644
+--- a/src/backend/utils/adt/numeric.c
++++ b/src/backend/utils/adt/numeric.c
+@@ -734,11 +734,13 @@ numeric_in(PG_FUNCTION_ARGS)
+ Datum
+ numeric_out(PG_FUNCTION_ARGS)
+ {
+-	Assert(!VARATT_IS_COMPRESSED(PG_GETARG_DATUM(0)));
+-	Numeric		num = PG_GETARG_NUMERIC(0);
++	Numeric		num;
+ 	NumericVar	x;
+ 	char	   *str;
+ 
++	Assert(!VARATT_IS_COMPRESSED(PG_GETARG_DATUM(0)));
++	num = PG_GETARG_NUMERIC(0);
++	
+ 	/*
+ 	 * Handle NaN and infinities
+ 	 */
+-- 
+2.43.0
+

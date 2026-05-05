@@ -1,0 +1,2461 @@
+From 9083688b2de08214d03f9a682222e8a1677970fa Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Mon, 11 Jul 2022 17:12:42 +0300
+Subject: [PATCH 121/127] TMP: chunked arrays
+
+---
+ .../jsonb_toaster/expected/jsonb_toaster.out  |  142 ++
+ contrib/jsonb_toaster/jsonb_toast_array.c     | 1482 +++++++++++++++++
+ contrib/jsonb_toaster/jsonb_toast_internals.c |   59 +-
+ contrib/jsonb_toaster/jsonb_toaster.c         |  223 ++-
+ contrib/jsonb_toaster/jsonb_toaster.h         |   38 +-
+ contrib/jsonb_toaster/sql/jsonb_toaster.sql   |   31 +
+ src/backend/utils/adt/jsonpath_exec.c         |    6 +-
+ 7 files changed, 1890 insertions(+), 91 deletions(-)
+ create mode 100644 contrib/jsonb_toaster/jsonb_toast_array.c
+
+diff --git a/contrib/jsonb_toaster/expected/jsonb_toaster.out b/contrib/jsonb_toaster/expected/jsonb_toaster.out
+index 2e8db151b6..995d925312 100644
+--- a/contrib/jsonb_toaster/expected/jsonb_toaster.out
++++ b/contrib/jsonb_toaster/expected/jsonb_toaster.out
+@@ -521,6 +521,34 @@ select id, js -> 100 from test_jsonxa_arr order by id;
+  20 | 101
+ (14 rows)
+ 
++update test_jsonxa_arr set js = json_modify(js, set '$[LAST+1]' = '0') where id = 10;
++select pg_column_size(js) from test_jsonxa_arr where id = 10;
++ pg_column_size 
++----------------
++            134
++(1 row)
++
++update test_jsonxa_arr set js = json_modify(js, set '$[LAST+1]' = '0') where id = 10;
++select pg_column_size(js) from test_jsonxa_arr where id = 10;
++ pg_column_size 
++----------------
++            150
++(1 row)
++
++update test_jsonxa_arr set js = json_modify(js, set '$[LAST+1]' = '0') where id = 10;
++select pg_column_size(js) from test_jsonxa_arr where id = 10;
++ pg_column_size 
++----------------
++            154
++(1 row)
++
++update test_jsonxa_arr set js = json_modify(js, set '$[LAST+1]' = '0') where id = 10;
++select pg_column_size(js) from test_jsonxa_arr where id = 10;
++ pg_column_size 
++----------------
++            158
++(1 row)
++
+ update test_jsonxa_arr set js = json_modify(js, set '$[0 to 3]' = '0');
+ select id, json_query(js, '$[0 to 10]' with wrapper) from test_jsonxa_arr order by id;
+  id |                 json_query                  
+@@ -581,6 +609,26 @@ select id, json_query(js, '$[290 to 310]' with wrapper) from test_jsonxa_arr ord
+  20 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 298, 299, 300, 301, 302, 303, 304, 305, 306, 307]
+ (14 rows)
+ 
++update test_jsonxa_arr set js = json_modify(js, set '$[100,500,1000]' = '0');
++select id, json_query(js, '$[95 to 105, 495 to 505, 995 to 1005]' with wrapper) from test_jsonxa_arr order by id;
++ id |                                                                                json_query                                                                                
++----+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------
++  7 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", null, null, null, null, null, "0", null, null, null, null, null, null, null, null, null, null, "0"]
++  8 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", null, null, null, null, null, "0", null, null, null, null, null, null, null, null, null, null, "0"]
++  9 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 492, 493, 494, 495, 496, "0", 498, 499, 500, 501, 502, null, null, null, null, null, "0"]
++ 10 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 492, 493, 494, 495, 496, "0", 498, 499, 500, 501, 502, 992, 993, 994, 995, 996, "0", 998, 999, 1000, 1001, 1002]
++ 11 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 492, 493, 494, 495, 496, "0", 498, 499, 500, 501, 502, 992, 993, 994, 995, 996, "0", 998, 999, 1000, 1001, 1002]
++ 12 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 492, 493, 494, 495, 496, "0", 498, 499, 500, 501, 502, 992, 993, 994, 995, 996, "0", 998, 999, 1000, 1001, 1002]
++ 13 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 492, 493, 494, 495, 496, "0", 498, 499, 500, 501, 502, 992, 993, 994, 995, 996, "0", 998, 999, 1000, 1001, 1002]
++ 14 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 492, 493, 494, 495, 496, "0", 498, 499, 500, 501, 502, 992, 993, 994, 995, 996, "0", 998, 999, 1000, 1001, 1002]
++ 15 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 492, 493, 494, 495, 496, "0", 498, 499, 500, 501, 502, 992, 993, 994, 995, 996, "0", 998, 999, 1000, 1001, 1002]
++ 16 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 492, 493, 494, 495, 496, "0", 498, 499, 500, 501, 502, 992, 993, 994, 995, 996, "0", 998, 999, 1000, 1001, 1002]
++ 17 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 492, 493, 494, 495, 496, "0", 498, 499, 500, 501, 502, 992, 993, 994, 995, 996, "0", 998, 999, 1000, 1001, 1002]
++ 18 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 492, 493, 494, 495, 496, "0", 498, 499, 500, 501, 502, 992, 993, 994, 995, 996, "0", 998, 999, 1000, 1001, 1002]
++ 19 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 492, 493, 494, 495, 496, "0", 498, 499, 500, 501, 502, 992, 993, 994, 995, 996, "0", 998, 999, 1000, 1001, 1002]
++ 20 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 492, 493, 494, 495, 496, "0", 498, 499, 500, 501, 502, 992, 993, 994, 995, 996, "0", 998, 999, 1000, 1001, 1002]
++(14 rows)
++
+ update test_jsonxa_arr set js = json_modify(js, insert '$[1000003 to 1000005]' = '0');
+ select id, json_query(js, '$[1000000 to 1000010]' with wrapper) from test_jsonxa_arr order by id;
+  id |                                      json_query                                      
+@@ -601,3 +649,97 @@ select id, json_query(js, '$[1000000 to 1000010]' with wrapper) from test_jsonxa
+  20 | [999997, 999998, 999999, "0", 1000000, "0", 1000001, "0", 1000002, 1000003, 1000004]
+ (14 rows)
+ 
++truncate test_jsonxa_arr;
++insert into test_jsonxa_arr
++select i, (select jsonb_agg(j) from generate_series(1, (2 ^ i)::int) j)
++from generate_series(7, 20) i;
++update test_jsonxa_arr set js = json_modify(js, remove '$[0 to 10]');
++select id, json_query(js, '$[0 to 20]' with wrapper) from test_jsonxa_arr order by id;
++ id |                                      json_query                                      
++----+--------------------------------------------------------------------------------------
++  7 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
++  8 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
++  9 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
++ 10 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
++ 11 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
++ 12 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
++ 13 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
++ 14 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
++ 15 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
++ 16 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
++ 17 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
++ 18 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
++ 19 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
++ 20 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
++(14 rows)
++
++update test_jsonxa_arr set js = json_modify(js, remove '$[20 to 200]');
++select id, json_query(js, '$[0 to 30]' with wrapper) from test_jsonxa_arr order by id;
++ id |                                                               json_query                                                                
++----+-----------------------------------------------------------------------------------------------------------------------------------------
++  7 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
++  8 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]
++  9 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]
++ 10 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]
++ 11 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]
++ 12 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]
++ 13 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]
++ 14 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]
++ 15 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]
++ 16 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]
++ 17 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]
++ 18 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]
++ 19 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]
++ 20 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]
++(14 rows)
++
++update test_jsonxa_arr set js = json_modify(js, remove '$[30 to 100000]');
++select id, json_query(js, '$[0 to 40]' with wrapper) from test_jsonxa_arr order by id;
++ id |                                                                                                         json_query                                                                                                         
++----+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
++  7 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
++  8 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222]
++  9 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222]
++ 10 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222]
++ 11 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222]
++ 12 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222]
++ 13 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222]
++ 14 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222]
++ 15 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222]
++ 16 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222]
++ 17 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 100194, 100195, 100196, 100197, 100198, 100199, 100200, 100201, 100202, 100203, 100204]
++ 18 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 100194, 100195, 100196, 100197, 100198, 100199, 100200, 100201, 100202, 100203, 100204]
++ 19 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 100194, 100195, 100196, 100197, 100198, 100199, 100200, 100201, 100202, 100203, 100204]
++ 20 | [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 100194, 100195, 100196, 100197, 100198, 100199, 100200, 100201, 100202, 100203, 100204]
++(14 rows)
++
++-- test vacuum full
++truncate test_jsonxa_arr;
++insert into test_jsonxa_arr
++select i, (select jsonb_agg(j) from generate_series(1, (2 ^ i)::int) j)
++from generate_series(7, 20) i;
++update test_jsonxa_arr set js = json_modify(js, set '$[1, 101, 201, 301, 401, 501, 1001, 1501, 2001, 3001, 5001]' = '0');
++select format('vacuum full pg_toast.pg_toast_%s', 'test_jsonxa_arr'::regclass::oid)
++\gexec
++vacuum full pg_toast.pg_toast_16461
++WARNING:  skipping "pg_toast_16461" --- VACUUM FULL is disabled by toaster
++vacuum full test_jsonxa_arr;
++select id, json_query(js, '$[0 to 2, 100 to 102, 200 to 202, 300 to 302, 400 to 402, 500 to 502, 1000 to 1002, 1500 to 1502, 2000 to 2002, 3000 to 3002, 5000 to 5002]' with wrapper) from test_jsonxa_arr order by id;
++ id |                                                                                  json_query                                                                                   
++----+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
++  7 | [1, "0", 3, 101, "0", 103, null, "0", null, null, "0", null, null, "0", null, null, "0", null, null, "0", null, null, "0", null, null, "0", null, null, "0", null, null, "0"]
++  8 | [1, "0", 3, 101, "0", 103, 201, "0", 203, null, "0", null, null, "0", null, null, "0", null, null, "0", null, null, "0", null, null, "0", null, null, "0", null, null, "0"]
++  9 | [1, "0", 3, 101, "0", 103, 201, "0", 203, 301, "0", 303, 401, "0", 403, 501, "0", 503, null, "0", null, null, "0", null, null, "0", null, null, "0", null, null, "0"]
++ 10 | [1, "0", 3, 101, "0", 103, 201, "0", 203, 301, "0", 303, 401, "0", 403, 501, "0", 503, 1001, "0", 1003, null, "0", null, null, "0", null, null, "0", null, null, "0"]
++ 11 | [1, "0", 3, 101, "0", 103, 201, "0", 203, 301, "0", 303, 401, "0", 403, 501, "0", 503, 1001, "0", 1003, 1501, "0", 1503, 2001, "0", 2003, null, "0", null, null, "0"]
++ 12 | [1, "0", 3, 101, "0", 103, 201, "0", 203, 301, "0", 303, 401, "0", 403, 501, "0", 503, 1001, "0", 1003, 1501, "0", 1503, 2001, "0", 2003, 3001, "0", 3003, null, "0"]
++ 13 | [1, "0", 3, 101, "0", 103, 201, "0", 203, 301, "0", 303, 401, "0", 403, 501, "0", 503, 1001, "0", 1003, 1501, "0", 1503, 2001, "0", 2003, 3001, "0", 3003, 5001, "0", 5003]
++ 14 | [1, "0", 3, 101, "0", 103, 201, "0", 203, 301, "0", 303, 401, "0", 403, 501, "0", 503, 1001, "0", 1003, 1501, "0", 1503, 2001, "0", 2003, 3001, "0", 3003, 5001, "0", 5003]
++ 15 | [1, "0", 3, 101, "0", 103, 201, "0", 203, 301, "0", 303, 401, "0", 403, 501, "0", 503, 1001, "0", 1003, 1501, "0", 1503, 2001, "0", 2003, 3001, "0", 3003, 5001, "0", 5003]
++ 16 | [1, "0", 3, 101, "0", 103, 201, "0", 203, 301, "0", 303, 401, "0", 403, 501, "0", 503, 1001, "0", 1003, 1501, "0", 1503, 2001, "0", 2003, 3001, "0", 3003, 5001, "0", 5003]
++ 17 | [1, "0", 3, 101, "0", 103, 201, "0", 203, 301, "0", 303, 401, "0", 403, 501, "0", 503, 1001, "0", 1003, 1501, "0", 1503, 2001, "0", 2003, 3001, "0", 3003, 5001, "0", 5003]
++ 18 | [1, "0", 3, 101, "0", 103, 201, "0", 203, 301, "0", 303, 401, "0", 403, 501, "0", 503, 1001, "0", 1003, 1501, "0", 1503, 2001, "0", 2003, 3001, "0", 3003, 5001, "0", 5003]
++ 19 | [1, "0", 3, 101, "0", 103, 201, "0", 203, 301, "0", 303, 401, "0", 403, 501, "0", 503, 1001, "0", 1003, 1501, "0", 1503, 2001, "0", 2003, 3001, "0", 3003, 5001, "0", 5003]
++ 20 | [1, "0", 3, 101, "0", 103, 201, "0", 203, 301, "0", 303, 401, "0", 403, 501, "0", 503, 1001, "0", 1003, 1501, "0", 1503, 2001, "0", 2003, 3001, "0", 3003, 5001, "0", 5003]
++(14 rows)
++
+diff --git a/contrib/jsonb_toaster/jsonb_toast_array.c b/contrib/jsonb_toaster/jsonb_toast_array.c
+new file mode 100644
+index 0000000000..111c62db4a
+--- /dev/null
++++ b/contrib/jsonb_toaster/jsonb_toast_array.c
+@@ -0,0 +1,1482 @@
++/*-------------------------------------------------------------------------
++ *
++ * jsonb_toast_array.c
++ *		JSONB array logically toasted into chunks.
++ *
++ * Portions Copyright (c) 2014-2021, PostgreSQL Global Development Group
++ * Portions Copyright (c) 2021-2022, PostgrePro
++ *
++ * IDENTIFICATION
++ *	  contrib/jsonb_toaster/jsonb_toast_array.c
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#include "postgres.h"
++#include "jsonb_toaster.h"
++#include "access/heapam.h"
++#include "access/heaptoast.h"
++#include "access/table.h"
++#include "access/tableam.h"
++#include "catalog/toasting.h"
++
++typedef struct JsonxaState
++{
++	JsonxArray *jxa;
++	bool		need_free;
++} JsonxaState;
++
++#define JsonxaStateGet(jc) ((JsonxaState *) &(jc)->_data)
++#define JsonxaArrayGet(jc) (((JsonxaState *) &(jc)->_data)->jxa)
++
++typedef struct JsonxaArrayIterator
++{
++	JsonxArray *array;
++	int			cur_chunk;
++	int			cur_index;
++	JsonxArrayChunkPtr *chunk_ptrs;
++	char	   *inline_chunks;
++	Json	   *cur_chunk_js;
++	JsonIterator *cur_chunk_iter;
++	int			cur_chunk_idx;
++
++	Relation toastrel;
++	MemoryContext mcxt;
++	struct TupleTableSlot *slot;
++	struct IndexFetchTableData *heapfetch;
++	SnapshotData snapshot;
++
++	MemoryContextCallback free_cb;
++} JsonxaArrayIterator;
++
++static void
++jsonxaArrayIteratorClose(JsonxaArrayIterator *iter)
++{
++	if (iter->toastrel)
++	{
++		table_close(iter->toastrel, AccessShareLock);
++		iter->toastrel = NULL;
++	}
++
++	if (iter->heapfetch)
++	{
++		table_index_fetch_end(iter->heapfetch);
++		iter->heapfetch = NULL;
++	}
++
++	if (iter->slot)
++	{
++		ExecDropSingleTupleTableSlot(iter->slot);
++		iter->slot = NULL;
++	}
++}
++
++static void
++jsonxaArrayIteratorFree(JsonxaArrayIterator *it)
++{
++	jsonxaArrayIteratorClose(it);
++
++	if (it->cur_chunk_iter)
++		JsonIteratorFree(it->cur_chunk_iter);
++}
++
++static Datum
++jsonxaArrayIteratorFetchChunk(JsonxaArrayIterator *it, JsonxArrayChunkPtr ptr)
++{
++	bool		all_dead = false;
++	bool		heap_continue = false;
++	bool		shouldFree = false;
++	bool		found;
++	HeapTuple	ttup;
++	Pointer		chunk;
++	int32		seqno PG_USED_FOR_ASSERTS_ONLY;
++	bool		isnull;
++
++	if (!it->slot)
++	{
++		MemoryContext oldcxt = MemoryContextSwitchTo(it->mcxt);
++
++		if (!it->toastrel)
++		{
++			it->toastrel = table_open(it->array->toastrelid, AccessShareLock);
++			init_toast_snapshot(&it->snapshot);
++		}
++
++		it->slot = table_slot_create(it->toastrel, NULL);
++		it->heapfetch = table_index_fetch_begin(it->toastrel);
++
++		MemoryContextSwitchTo(oldcxt);
++	}
++
++	//if (iter->compressed_chunk_tids)
++	//	jsonx_toast_decompress_tid(it->compressed_chunk_tids, iter->chunk_tids, iter->nextidx);
++
++	found = table_index_fetch_tuple(it->heapfetch, &ptr,
++									&it->snapshot, it->slot,
++									&heap_continue, &all_dead);
++	//Assert(!heap_continue);
++
++	if (!found)
++	{
++		ereport(ERROR,
++				(errcode(ERRCODE_DATA_CORRUPTED),
++				 errmsg_internal("missing jsonb array chunk: %d:%d",
++								 ItemPointerGetBlockNumber(&ptr),
++								 ItemPointerGetOffsetNumber(&ptr))));
++
++		return (Datum) 0;
++	}
++
++	ttup = ExecFetchSlotHeapTuple(it->slot, false, &shouldFree);
++	Assert(!shouldFree);
++
++	/*
++	 * Have a chunk, extract the sequence number and the data
++	 */
++	seqno = DatumGetInt32(fastgetattr(ttup, 2, it->toastrel->rd_att, &isnull));
++	Assert(!isnull);
++	Assert(seqno == 0);
++
++	chunk = DatumGetPointer(fastgetattr(ttup, 3, it->toastrel->rd_att, &isnull));
++	Assert(!isnull);
++
++	return PointerGetDatum(chunk);
++}
++
++static void
++jsonxaArrayIteratorInit(JsonxaArrayIterator *it, JsonxArray *jxa, bool autofree)
++{
++	memset(it, 0, sizeof(*it));
++
++	it->array = jxa;
++	it->cur_chunk = 0;
++	it->cur_index = -1;
++	it->cur_chunk_idx = -1;
++	it->cur_chunk_iter = NULL;
++	it->chunk_ptrs = JSONX_ARRAY_CHUNK_PTRS(jxa);
++	it->inline_chunks = (char *) INTALIGN((Pointer) &it->chunk_ptrs[jxa->n_chunks]);
++	it->mcxt = CurrentMemoryContext;
++
++	if (autofree)
++	{
++		it->free_cb.func = (void (*)(void *)) jsonxaArrayIteratorFree;
++		it->free_cb.arg = it;
++		MemoryContextRegisterResetCallback(CurrentMemoryContext, &it->free_cb);
++	}
++}
++
++static bool
++jsonxaArrayIteratorNextFromChunk(JsonxaArrayIterator *it, JsonValue *jv)
++{
++	JsonIteratorToken tok;
++
++	if (!it->cur_chunk_iter)
++		return false;
++
++	tok = JsonIteratorNext(&it->cur_chunk_iter, jv, true);
++	if (tok == WJB_ELEM)
++	{
++		it->cur_chunk_idx++;
++		it->cur_index++;
++		return true;
++	}
++
++	Assert(tok == WJB_END_ARRAY);
++	tok = JsonIteratorNext(&it->cur_chunk_iter, jv, true);
++	Assert(tok == WJB_DONE);
++	Assert(!it->cur_chunk_iter);
++
++	return false;
++}
++
++static void
++jsonxaArrayIteratorLoadCurrentChunk(JsonxaArrayIterator *it)
++{
++	JsonxArrayChunkPtr ptr = it->chunk_ptrs[it->cur_chunk];
++	Datum		data;
++
++	if (ItemPointerIsValid(&ptr))
++		data = jsonxaArrayIteratorFetchChunk(it, ptr);
++	else
++	{
++		int			inline_offset = ItemPointerGetBlockNumberNoCheck(&ptr);
++
++		data = PointerGetDatum(it->inline_chunks + inline_offset);
++	}
++
++	it->cur_chunk_js = DatumGetJsonbP(data);
++}
++
++static bool
++jsonxaArrayIteratorNext(JsonxaArrayIterator *it, JsonValue *jv)
++{
++	for (;;)
++	{
++		if (!it->cur_chunk_iter)
++		{
++			JsonIteratorToken tok PG_USED_FOR_ASSERTS_ONLY;
++
++			if (it->cur_chunk >= it->array->n_chunks)
++			{
++				it->cur_chunk = it->array->n_chunks;
++				it->cur_chunk_js = NULL;
++				jsonxaArrayIteratorClose(it);
++				return false;
++			}
++
++			jsonxaArrayIteratorLoadCurrentChunk(it);
++
++			it->cur_chunk_iter = JsonIteratorInit(JsonRoot(it->cur_chunk_js));
++			tok = JsonIteratorNext(&it->cur_chunk_iter, jv, true);
++			Assert(tok == WJB_BEGIN_ARRAY);
++		}
++
++		if (jsonxaArrayIteratorNextFromChunk(it, jv))
++			return true;
++
++		it->cur_chunk_js = NULL;
++		it->cur_chunk_iter = NULL;
++		it->cur_chunk_idx = -1;
++		it->cur_chunk++;
++	}
++}
++
++typedef struct JsonxaIterator
++{
++	JsonIterator jit;
++	JsonxaArrayIterator *jxait;
++	enum { JXAITER_BEGIN, JXAITER_ELEM, JXAITER_END } state;
++} JsonxaIterator;
++
++static JsonIteratorToken
++jsonxaIteratorNext(JsonIterator **jsit, JsonValue *jbv, bool skipNested)
++{
++	JsonxaIterator *it = *(JsonxaIterator **) jsit;
++	JsonIterator *child_it;
++
++	if (!it)
++		return WJB_DONE;
++
++	if (it->state == JXAITER_BEGIN)
++	{
++		it->state = JXAITER_ELEM;
++		JsonValueInitArray(jbv, it->jxait->array->n_elems, 0, false);
++		return WJB_BEGIN_ARRAY;
++	}
++
++	Assert(it->state == JXAITER_ELEM);
++
++	if (!jsonxaArrayIteratorNext(it->jxait, jbv))
++	{
++		*jsit = JsonIteratorFreeAndGetParent(*jsit);
++		return WJB_END_ARRAY;
++	}
++
++	if (skipNested || jbv->type != jbvBinary)
++		return WJB_ELEM;
++
++	child_it = JsonIteratorInit(jbv->val.binary.data);
++	child_it->parent = *jsit;
++	*jsit = child_it;
++
++	return JsonIteratorNext(&child_it, jbv, true);
++}
++
++static JsonIterator *
++jsonxaIteratorInit(JsonContainer *jc)
++{
++	JsonxArray *jxa = JsonxaArrayGet(jc);
++	JsonxaIterator *it = palloc(sizeof(*it));
++
++	it->jit.next = jsonxaIteratorNext;
++	it->jit.container = jc;
++	it->jit.parent = NULL;
++
++	it->state = JXAITER_BEGIN;
++
++	it->jxait = palloc(sizeof(*it->jxait));
++	jsonxaArrayIteratorInit(it->jxait, jxa, true);
++
++	return &it->jit;
++}
++
++static JsonbValue *
++jsonxaFindKeyInObject(JsonContainer *jsc,
++					 const char *keyVal, int keyLen, JsonbValue *res,
++					 JsonFieldPtr *ptr)
++{
++	elog(ERROR, "cannot find object key in jsonb array");
++	return NULL;
++}
++
++static int
++jsonxaFindChunkByIndex(JsonxArray *jxa, int index, JsonxArrayChunkPtr *chunk_ptr)
++{
++	JsonxArrayChunkPtr *chunk_ptrs = JSONX_ARRAY_CHUNK_PTRS(jxa);
++	int			lo = 0;
++	int			hi = jxa->n_chunks - 1;
++
++	if (index < 0 || index >= jxa->n_elems)
++		return -1;
++
++	while (lo < hi)
++	{
++		int			mid = lo + (hi - lo + 1) / 2;
++		JsonxArrayChunkOffset offs = jxa->chunk_offsets[mid];
++
++		if (offs == index)
++		{
++			lo = hi = mid;
++			break;
++		}
++
++		if (offs > index)
++			hi = mid - 1;
++		else
++			lo = mid;
++	}
++
++	Assert(lo == hi);
++	Assert(index >= jxa->chunk_offsets[lo]);
++	Assert(lo >= jxa->n_chunks - 1 || index < jxa->chunk_offsets[lo + 1]);
++
++	ItemPointerCopy(&chunk_ptrs[lo], chunk_ptr);
++
++	return lo;
++}
++
++static JsonbValue *
++jsonxaGetArrayElement(JsonContainer *jc, uint32 index, JsonFieldPtr *ptr)
++{
++	JsonxArray *jxa = JsonxaArrayGet(jc);
++	JsonxArrayChunkPtr chunk_ptr;
++	JsonxaArrayIterator it;
++	int			i = jsonxaFindChunkByIndex(jxa, index, &chunk_ptr);
++
++	if (i < 0)
++		return NULL;
++
++	jsonxaArrayIteratorInit(&it, jxa, false);
++	it.cur_chunk = i;
++	jsonxaArrayIteratorLoadCurrentChunk(&it);
++	jsonxaArrayIteratorFree(&it);
++
++	return JsonGetArrayElement(JsonRoot(it.cur_chunk_js),
++							   index - jxa->chunk_offsets[i]);
++}
++
++static JsonbValue *
++jsonxaFindValueInArray(const JsonContainer *jc, const JsonValue *key)
++{
++	JsonxaArrayIterator it;
++	JsonxArray *jxa = JsonxaArrayGet(jc);
++	JsonValue	elem;
++	JsonValue  *result = NULL;
++
++	jsonxaArrayIteratorInit(&it, jxa, false);
++
++	while (jsonxaArrayIteratorNext(&it, &elem))
++	{
++		if (key->type == elem.type &&
++			equalsJsonbScalarValue(key, &elem))
++		{
++			result = palloc(sizeof(*result));
++			*result = elem;
++			break;
++		}
++	}
++
++	jsonxaArrayIteratorFree(&it);
++
++	return result;
++}
++
++static void
++jsonxaInitContainer(JsonContainerData *jc, JsonxArray *jxa, int len,
++					Oid toasterid, bool need_free)
++{
++	JsonxaState *state = JsonxaStateGet(jc);
++
++	state->jxa = jxa;
++	state->need_free = need_free;
++
++	jc->ops = &jsonxaContainerOps;
++	jc->len = len;
++	jc->toasterid = toasterid;
++	jc->type = jbvArray;
++	jc->size = jxa->n_elems;
++}
++
++static JsonxArray *
++jsonxaGetArray(Datum value)
++{
++	uint32		header PG_USED_FOR_ASSERTS_ONLY;
++
++	Assert(VARATT_IS_CUSTOM(value));
++
++	header = JSONX_CUSTOM_PTR_GET_HEADER(value);
++	Assert((header & JSONX_POINTER_TYPE_MASK) == JSONX_CHUCKED_ARRAY);
++
++	return (void *) JSONX_CUSTOM_PTR_GET_DATA(value);
++}
++
++void
++jsonxaInit(JsonContainerData *jc, Datum value)
++{
++	JsonxArray *jxa = jsonxaGetArray(value);
++
++	jsonxaInitContainer(jc, jxa,
++						VARSIZE_ANY(value) - JSONX_CUSTOM_PTR_HEADER_SIZE, // FIXME
++						VARATT_CUSTOM_GET_TOASTERID(value),
++						false);
++}
++
++static JsonContainer *
++jsonxaCopy(JsonContainer *jc)
++{
++	JsonContainer *jc_copy = JsonContainerAlloc(&jsonxaContainerOps);
++	JsonxaState *state = JsonxaStateGet(jc_copy);
++
++	memcpy((JsonContainerData *) jc_copy, jc, JsonContainerAllocSize(jsonxaContainerOps.data_size));
++
++	state->jxa = memcpy(palloc(jc->len), state->jxa, jc->len);
++	state->need_free = true;
++
++	return jc_copy;
++}
++
++static void
++jsonxaFree(JsonContainer *jc)
++{
++	JsonxaState *state = JsonxaStateGet(jc);
++
++	if (state->need_free)
++		pfree(state->jxa);
++}
++
++static JsonObjectMutator *
++jsonxaObjectMutatorInit(JsonContainer *jc, JsonMutator *parent)
++{
++	elog(ERROR, "cannot create object mutator for jsonb array");
++	return NULL;
++}
++
++typedef struct JsonxaMutator
++{
++	JsonArrayMutator array;
++	JsonxaArrayIterator iter;
++
++	JsonxArrayChunkInfo	*chunks;
++
++	JsonbParseState *chunk_mut;
++	int			mut_chunk_offset;
++	int			mut_chunk_no;
++	int			cur_chunk_offset;
++	int			last_copied_chunk;
++
++	Oid			toasterid;
++	int			n_elems;
++	int			n_chunks;
++	int			offset_diff;
++	bool		changed;
++} JsonxaMutator;
++
++static void
++jsonxaMutatorFinishMutatedChunk(JsonxaMutator *jxamut)
++{
++	JsonValue  *jbv_arr;
++	JsonxaArrayIterator *iter = &jxamut->iter;
++	int			i = jxamut->n_chunks;
++
++	if (jxamut->mut_chunk_no == iter->cur_chunk)
++	{
++		if (jxamut->array.mutator.cur_exists)
++			pushJsonbValue(&jxamut->chunk_mut, WJB_ELEM, &jxamut->array.mutator.cur_val);
++
++		if (iter->cur_chunk_iter)
++		{
++			JsonIteratorToken tok;
++			JsonValue	elem;
++
++			while ((tok = JsonIteratorNext(&iter->cur_chunk_iter, &elem, true)) == WJB_ELEM)
++				pushJsonbValue(&jxamut->chunk_mut, WJB_ELEM, &elem);
++
++			Assert(tok == WJB_END_ARRAY);
++			tok = JsonIteratorNext(&iter->cur_chunk_iter, &elem, true);
++			Assert(tok == WJB_DONE);
++			iter->cur_chunk_iter = NULL;
++		}
++	}
++
++	jbv_arr = pushJsonbValue(&jxamut->chunk_mut, WJB_END_ARRAY, NULL);
++
++	jxamut->chunks[i].jb = JsonValueToJsonbDatum(jbv_arr);
++	jxamut->chunks[i].offset = JSONXA_INLINE_CHUNK | jxamut->mut_chunk_offset;
++	ItemPointerSetInvalid(&jxamut->chunks[i].ptr);
++
++	jxamut->n_chunks++;
++	jxamut->last_copied_chunk = jxamut->mut_chunk_no;
++	jxamut->chunk_mut = NULL;
++}
++
++static void
++jsonxaMutatorCopyChunk(JsonxaMutator *jxamut, int i)
++{
++	JsonxaArrayIterator *iter = &jxamut->iter;
++	int			n_chunks = jxamut->n_chunks;
++
++	Assert(i >= 0);
++
++	jxamut->chunks[jxamut->n_chunks].offset = iter->array->chunk_offsets[i] + jxamut->offset_diff;
++	ItemPointerCopy(&iter->chunk_ptrs[i], &jxamut->chunks[n_chunks].ptr);
++
++	if (!ItemPointerIsValid(&jxamut->chunks[n_chunks].ptr))
++	{
++		int			offset = ItemPointerGetBlockNumberNoCheck(&jxamut->chunks[n_chunks].ptr);
++
++		jxamut->chunks[n_chunks].offset |= JSONXA_INLINE_CHUNK;
++		jxamut->chunks[n_chunks].jb = PointerGetDatum(iter->inline_chunks + offset);
++	}
++
++	jxamut->n_chunks = ++n_chunks;
++	jxamut->last_copied_chunk = i;
++}
++
++static bool
++jsonxaMutatorNext(JsonArrayMutator *mut)
++{
++	JsonxaMutator *jxamut = (JsonxaMutator *) mut;
++
++	if (jxamut->chunk_mut && mut->mutator.cur_exists &&
++		jxamut->mut_chunk_no == jxamut->iter.cur_chunk)
++		pushJsonbValue(&jxamut->chunk_mut, WJB_ELEM, &mut->mutator.cur_val);
++
++	mut->mutator.cur_exists = jsonxaArrayIteratorNext(&jxamut->iter, &mut->mutator.cur_val);
++
++	return mut->mutator.cur_exists;
++}
++
++static bool
++jsonxaMutatorFindIndex(JsonArrayMutator *mut, int index)
++{
++	JsonxaMutator *jxamut = (JsonxaMutator *) mut;
++	JsonxArray *jxa = jxamut->iter.array;
++	JsonxArrayChunkPtr chunk_ptr;
++	int			chunk_no;
++	int			chunk_offs;
++	JsonValue   *elem;
++
++	if (jxamut->chunk_mut)
++		elog(ERROR, "jsonb array already modified by iteration");
++
++	chunk_no = jsonxaFindChunkByIndex(jxa, index, &chunk_ptr);
++	chunk_offs = jxa->chunk_offsets[chunk_no];
++
++	if (chunk_no < 0)
++	{
++		mut->mutator.cur_exists = false;
++		mut->cur_index = index;
++		return false;
++	}
++
++	if (jxamut->iter.cur_chunk_iter)
++	{
++		JsonIteratorFree(jxamut->iter.cur_chunk_iter);
++		jxamut->iter.cur_chunk_iter = NULL;
++	}
++
++	if (chunk_no != jxamut->iter.cur_chunk ||
++		!jxamut->iter.cur_chunk_js)
++	{
++		jxamut->iter.cur_chunk = chunk_no;
++		jsonxaArrayIteratorLoadCurrentChunk(&jxamut->iter);
++	}
++
++	elem = JsonGetArrayElement(JsonRoot(jxamut->iter.cur_chunk_js),
++							   index - chunk_offs);
++
++	if (!elem)
++		elog(ERROR, "missing element in jsonb array chunk");
++
++	mut->mutator.cur_val = *elem;
++	mut->mutator.cur_exists = true;
++	mut->cur_index = index;
++	jxamut->iter.cur_chunk_idx = index - chunk_offs;
++
++	pfree(elem);
++
++	return true;
++}
++
++static void
++jsonxaMutatorFindLast(JsonArrayMutator *mut)
++{
++	JsonxaMutator *jxamut = (JsonxaMutator *) mut;
++	JsonxArray *jxa = jxamut->iter.array;
++
++	if (jxamut->chunk_mut)
++		elog(ERROR, "jsonb array already modified by iteration");
++
++	jxamut->iter.cur_chunk = jxa->n_chunks;
++	mut->mutator.cur_exists = false;
++	mut->cur_index = jxa->n_elems;
++}
++
++static void
++jsonxaMutatorCreateCurChunkMutator(JsonxaMutator *jxamut)
++{
++	int			cur_chunk = jxamut->iter.cur_chunk;
++	JsonIteratorToken tok;
++	JsonValue	elem;
++
++	Assert(cur_chunk >= 0);
++
++	if (jxamut->chunk_mut &&
++		jxamut->mut_chunk_no == cur_chunk)
++		return;
++
++	if (!jxamut->chunk_mut ||
++		jxamut->mut_chunk_no != cur_chunk - 1)
++	{
++		if (jxamut->chunk_mut)
++			jsonxaMutatorFinishMutatedChunk(jxamut);
++
++		for (int i = jxamut->last_copied_chunk + 1; i < cur_chunk; i++)
++			jsonxaMutatorCopyChunk(jxamut, i);
++
++		if (jxamut->iter.cur_chunk >= jxamut->iter.array->n_chunks)
++		{
++			Assert(jxamut->iter.cur_chunk_idx == -1);
++			jxamut->mut_chunk_offset = jxamut->n_elems;
++		}
++		else
++		{
++			/* save current chunk offset before modification of offset_diff */
++			jxamut->mut_chunk_offset =
++				jxamut->iter.array->chunk_offsets[cur_chunk] + jxamut->offset_diff;
++		}
++
++		jxamut->chunk_mut = NULL;
++		pushJsonbValue(&jxamut->chunk_mut, WJB_BEGIN_ARRAY, NULL);
++	}
++
++	jxamut->mut_chunk_no = cur_chunk;
++
++	if (jxamut->iter.cur_chunk_idx < 0 ||
++		(jxamut->iter.cur_chunk_idx == 0 && jxamut->iter.cur_chunk_iter))
++		return;
++
++	Assert(jxamut->iter.cur_chunk_js);
++
++	if (jxamut->iter.cur_chunk_iter)
++		JsonIteratorFree(jxamut->iter.cur_chunk_iter);
++
++	jxamut->iter.cur_chunk_iter =
++		JsonIteratorInit(JsonRoot(jxamut->iter.cur_chunk_js));
++
++	tok = JsonIteratorNext(&jxamut->iter.cur_chunk_iter, &elem, true);
++	Assert(tok == WJB_BEGIN_ARRAY);
++
++	for (int i = 0; i < jxamut->iter.cur_chunk_idx; i++)
++	{
++		tok = JsonIteratorNext(&jxamut->iter.cur_chunk_iter, &elem, true);
++
++		if (tok != WJB_ELEM)
++			break;
++
++		pushJsonbValue(&jxamut->chunk_mut, WJB_ELEM, &elem);
++	}
++
++	if (jxamut->iter.cur_chunk_idx >= 0)
++	{
++		tok = JsonIteratorNext(&jxamut->iter.cur_chunk_iter, &jxamut->array.mutator.cur_val, true);
++		jxamut->array.mutator.cur_exists = tok == WJB_ELEM;
++	}
++}
++
++static void
++jsonxaMutatorInsert(JsonArrayMutator *mut, JsonValue *val)
++{
++	JsonxaMutator *jxamut = (JsonxaMutator *) mut;
++
++	jsonxaMutatorCreateCurChunkMutator(jxamut);
++
++	pushJsonbValue(&jxamut->chunk_mut, WJB_ELEM, val);
++
++	jxamut->n_elems++;
++	jxamut->offset_diff++;
++}
++
++static JsonValue *
++jsonxaMutatorReplaceCurrent(JsonMutator *mut, JsonValue *val)
++{
++	JsonxaMutator *jxamut = (JsonxaMutator *) mut;
++
++	jsonxaMutatorCreateCurChunkMutator(jxamut);
++
++	if (mut->cur_exists && !val)
++	{
++		mut->cur_exists = false;
++		jxamut->n_elems--;
++		jxamut->offset_diff--;
++	}
++	else if (!mut->cur_exists && val)
++	{
++		pushJsonbValue(&jxamut->chunk_mut, WJB_ELEM, val);
++		jxamut->n_elems++;
++		jxamut->offset_diff++;
++	}
++	else if (mut->cur_exists)
++	{
++		pushJsonbValue(&jxamut->chunk_mut, WJB_ELEM, val);
++		mut->cur_exists = false;
++	}
++
++	return NULL;
++}
++
++static Datum
++jsonx_toast_array_chunks(Relation rel, Oid toastrelid, Oid toasterid,
++						 int options, int n_elems, int n_chunks,
++						 JsonxArrayChunkInfo *chunks)
++{
++	JsonxArrayChunkOffset *p_chunk_offs;
++	JsonxArrayChunkPtr *p_chunk_ptrs;
++	JsonxArray *array;
++	JsonbParseState *ps = NULL;
++	struct varlena *res;
++	int			inline_chunks_size = 0;
++	char	   *p_inline_chunks;
++	int			inline_offset = 0;
++	int			merged_offset = 0;
++	int			n_merged_chunks = 0;
++	int			allocated_inline_chunks_size PG_USED_FOR_ASSERTS_ONLY;
++	int			chunk_no = 0;
++
++	for (int i = 0; i < n_chunks; i++)
++	{
++		if (chunks[i].jb && (chunks[i].offset & JSONXA_INLINE_CHUNK))
++		{
++			inline_chunks_size += INTALIGN(VARSIZE_ANY(chunks[i].jb));
++
++			if (i > 0 && chunks[i - 1].jb && (chunks[i - 1].offset & JSONXA_INLINE_CHUNK))
++				n_merged_chunks++;
++		}
++	}
++
++	allocated_inline_chunks_size = inline_chunks_size;
++	res = jsonx_toast_make_pointer_array(toasterid, n_chunks - n_merged_chunks, inline_chunks_size, &array);
++
++	array->n_elems = n_elems;
++	array->n_chunks = n_chunks - n_merged_chunks;
++	array->toastrelid = toastrelid;
++
++	p_chunk_offs = &array->chunk_offsets[0];
++	p_chunk_ptrs = JSONX_ARRAY_CHUNK_PTRS(array);
++	p_inline_chunks = (char *) INTALIGN((Pointer) &p_chunk_ptrs[array->n_chunks]);
++
++	for (int i = 0; i < n_chunks; i++)
++	{
++		Datum		jb = chunks[i].jb;
++		JsonxArrayChunkOffset offs = chunks[i].offset;
++
++		if (jb == (Datum) 0)
++		{
++			Assert(!(offs & JSONXA_INLINE_CHUNK));
++			Assert(ItemPointerIsValid(&chunks[i].ptr));
++			ItemPointerCopy(&chunks[i].ptr, &p_chunk_ptrs[chunk_no]);
++		}
++		else
++		{
++			if (offs & JSONXA_INLINE_CHUNK)
++			{
++				int			size;
++
++				/* start merge of consecutive inline chunks */
++				if (!ps &&
++					i + 1 < n_chunks &&
++					chunks[i + 1].jb &&
++					(chunks[i + 1].offset & JSONXA_INLINE_CHUNK))
++				{
++					merged_offset = offs;
++					pushJsonbValue(&ps, WJB_BEGIN_ARRAY, NULL);
++				}
++
++				/* merge current chunk */
++				if (ps)
++				{
++					Json	   *js = DatumGetJsonbP(jb);
++					JsonIterator *it = JsonIteratorInit(JsonRoot(js));
++					JsonIteratorToken tok;
++					JsonValue	elem;
++					JsonValue  *jbv_arr;
++
++					/* copy current chunk's array */
++					tok = JsonIteratorNext(&it, &elem, true);
++					Assert(tok == WJB_BEGIN_ARRAY);
++
++					while ((tok = JsonIteratorNext(&it, &elem, true)) == WJB_ELEM)
++						pushJsonbValue(&ps, WJB_ELEM, &elem);
++
++					Assert(tok == WJB_END_ARRAY);
++					tok = JsonIteratorNext(&it, &elem, true);
++					Assert(tok == WJB_DONE);
++
++					/* continue merge if not last inline chunk in sequence */
++					if (i + 1 < n_chunks &&
++						chunks[i + 1].jb &&
++						(chunks[i + 1].offset & JSONXA_INLINE_CHUNK))
++						continue;
++
++					/* finish merge */
++					jbv_arr = pushJsonbValue(&ps, WJB_END_ARRAY, NULL);
++					jb = JsonValueToJsonbDatum(jbv_arr);
++					ps = NULL;
++					offs = merged_offset;
++				}
++
++				ItemPointerSet(&p_chunk_ptrs[chunk_no], inline_offset, InvalidOffsetNumber);
++
++				size = VARSIZE_ANY(DatumGetPointer(jb));
++				memcpy(p_inline_chunks, DatumGetPointer(jb), size);
++
++				p_inline_chunks += INTALIGN(size);
++				inline_offset += INTALIGN(size);
++
++				offs &= ~JSONXA_INLINE_CHUNK;
++			}
++			else
++			{
++				Datum		chunk;
++				ItemPointerData chunk_tids[1];
++				struct varatt_external toast_ptr;
++
++				Assert(rel);
++				Assert(VARSIZE_ANY(DatumGetPointer(jb)) <= TOAST_MAX_CHUNK_SIZE);
++
++				chunk =	jsonx_toast_save_datum_ext(rel, toasterid, jb,
++												   NULL, options, NULL, chunk_tids,
++												   false /* compress_chunks*/);
++
++				Assert(VARATT_IS_EXTERNAL(chunk));
++				VARATT_EXTERNAL_GET_POINTER(toast_ptr, chunk);
++				Assert(toastrelid == toast_ptr.va_toastrelid);
++
++				ItemPointerCopy(&chunk_tids[0], &p_chunk_ptrs[chunk_no]);
++			}
++		}
++
++		p_chunk_offs[chunk_no] = offs;
++		chunk_no++;
++	}
++
++	Assert(chunk_no = array->n_chunks);
++	Assert(inline_chunks_size <= allocated_inline_chunks_size);
++
++	return PointerGetDatum(res);
++}
++
++static JsonValue *
++jsonxaMutatorClose(JsonArrayMutator *mut)
++{
++	JsonxaMutator *jxamut = (JsonxaMutator *) mut;
++	JsonxaArrayIterator *iter = &jxamut->iter;
++	JsonxArray *jxa = iter->array;
++	JsonContainerData *jc;
++	JsonValue  *jbv;
++	Datum		res;
++
++	if (!jxamut->changed)
++	{
++		/* TODO */
++	}
++
++	/* finish current inline chunk, if changed */
++	if (jxamut->chunk_mut)
++		jsonxaMutatorFinishMutatedChunk(jxamut);
++
++	/* copy remaining chunk pointers */
++	for (int i = jxamut->last_copied_chunk + 1; i < jxa->n_chunks; i++)
++		jsonxaMutatorCopyChunk(jxamut, i);
++
++	/* make resulting datum */
++	res = jsonx_toast_array_chunks(NULL, jxa->toastrelid,
++								   jxamut->toasterid, 0,
++								   jxamut->n_elems, jxamut->n_chunks,
++								   jxamut->chunks);
++
++	jc = JsonContainerAlloc(&jsonxaContainerOps);
++	jsonxaInit(jc, res);
++
++	jbv = palloc(sizeof(*jbv));
++	JsonValueInitBinary(jbv, jc);
++
++	jsonxaArrayIteratorFree(&jxamut->iter);
++
++	for (int i = 0; i < jxamut->n_chunks; i++)
++	{
++		if (jxamut->chunks[i].jb != (Datum) 0 &&
++			!(jxamut->chunks[i].offset & JSONXA_INLINE_CHUNK))
++			pfree(DatumGetPointer(jxamut->chunks[i].jb));
++	}
++
++	pfree(jxamut->chunks);
++
++	if (mut->mutator.parent)
++		JsonMutatorReplaceCurrent(mut->mutator.parent, jbv);
++
++	return jbv;
++}
++
++static JsonObjectMutator *
++jsonxaObjectMutatorOpen(JsonMutator *mut)
++{
++	if (mut->cur_exists && mut->cur_val.type != jbvBinary)
++	{
++		Assert(mut->cur_val.type != jbvObject);
++		elog(ERROR, "invalid jsonb object value type: %d", mut->cur_val.type);
++	}
++
++	if (mut->cur_exists)
++		return JsonObjectMutatorInit(mut->cur_val.val.binary.data, mut);
++	else
++		return JsonObjectMutatorInitGeneric(NULL, mut);
++}
++
++static JsonArrayMutator *
++jsonxaArrayMutatorOpen(JsonMutator *mut)
++{
++	if (mut->cur_exists && mut->cur_val.type != jbvBinary)
++	{
++		Assert(mut->cur_val.type != jbvArray);
++		elog(ERROR, "invalid array object value type: %d", mut->cur_val.type);
++	}
++
++	if (mut->cur_exists)
++		return JsonArrayMutatorInit(mut->cur_val.val.binary.data, mut);
++	else
++		return JsonArrayMutatorInitGeneric(NULL, mut);
++}
++
++static JsonArrayMutator *
++jsonxaArrayMutatorInit(JsonContainer *jc, JsonMutator *parent)
++{
++	JsonxArray *jxa = JsonxaArrayGet(jc);
++	JsonxaMutator *mut = palloc(sizeof(*mut));
++
++	mut->array.mutator.parent = parent;
++	mut->array.mutator.type = jbvArray;
++	mut->array.mutator.cur_key = NULL;
++	mut->array.mutator.cur_exists = false;
++	mut->array.mutator.replace = jsonxaMutatorReplaceCurrent;
++	mut->array.mutator.openObject = jsonxaObjectMutatorOpen;
++	mut->array.mutator.openArray = jsonxaArrayMutatorOpen;
++
++	mut->array.next = jsonxaMutatorNext;
++	mut->array.find = jsonxaMutatorFindIndex;
++	mut->array.last = jsonxaMutatorFindLast;
++	mut->array.insert = jsonxaMutatorInsert;
++	mut->array.close = jsonxaMutatorClose;
++	mut->array.cur_index = -1;
++
++	jsonxaArrayIteratorInit(&mut->iter, jxa, false);
++
++	mut->n_elems = jxa->n_elems;
++	mut->n_chunks = 0;
++	mut->toasterid = jc->toasterid;
++	mut->changed = false;
++
++	mut->chunk_mut = NULL;
++	mut->mut_chunk_offset = 0;
++	mut->mut_chunk_no = 0;
++	mut->last_copied_chunk = -1;
++	mut->offset_diff = 0;
++
++	mut->chunks = palloc0(sizeof(*mut->chunks) * (jxa->n_chunks + 1));
++
++	return &mut->array;
++}
++
++static void *
++jsonxaEncode(JsonValue *jv, JsonContainerOps *ops, Oid toasterid)
++{
++	if (ops == &jsonbContainerOps && jv->type == jbvBinary &&
++		jv->val.binary.data->ops == &jsonxaContainerOps)
++	{
++		JsonContainer *jc = jv->val.binary.data;
++		JsonxArray *jxa = JsonxaArrayGet(jc);
++
++		return jsonx_toast_wrap_array_into_pointer(toasterid, jxa, jc->len);
++	}
++
++	return NULL;
++}
++
++JsonContainerOps
++jsonxaContainerOps =
++{
++	sizeof(JsonxaState),
++	jsonxaInit,
++	jsonxaIteratorInit,
++	jsonxaFindKeyInObject,
++	jsonxaFindValueInArray,
++	jsonxaGetArrayElement,
++	NULL,
++	JsonbToCStringRaw,
++	jsonxaCopy,
++	jsonxaFree,
++	jsonxaEncode,
++	//JsonObjectMutatorInitGeneric,
++	//JsonArrayMutatorInitGeneric,
++	jsonxaObjectMutatorInit,
++	jsonxaArrayMutatorInit
++};
++
++static int
++jsonxaSliceArray(JsonContainer *root, Size max_size,
++				 JsonxArrayChunkInfo **p_chunks)
++{
++	JsonIterator *it = JsonIteratorInit(root);
++	JsonIteratorToken tok;
++	int			max_chunk_size = TOAST_MAX_CHUNK_SIZE;
++	int			chunk_hdr_size = offsetof(JsonbDatum, root.children);
++	int			chunk_size = chunk_hdr_size;
++	int			max_chunks = (max_size - JSONX_ARRAY_HDR_SIZE) /
++		(sizeof(JsonxArrayChunkPtr) + sizeof(JsonxArrayChunkOffset));
++	JsonValue	jbv;
++	JsonValue	jbv_chunk;
++	JsonValue  *jbv_elems = palloc(sizeof(*jbv_elems) * (max_chunk_size / sizeof(JEntry)));
++	JsonxArrayChunkInfo *chunks = palloc(sizeof(*chunks) * max_chunks);
++	int			n_elems = 0;
++	int			n_chunks = 0;
++
++	jbv_chunk.type = jbvArray;
++	jbv_chunk.val.array.elems = jbv_elems;
++	jbv_chunk.val.array.nElems = 0;
++	jbv_chunk.val.array.rawScalar = false;
++
++	tok = JsonIteratorNext(&it, &jbv, true);
++	Assert(tok == WJB_BEGIN_ARRAY);
++
++	chunks[0].offset = 0;
++
++	while ((tok = JsonIteratorNext(&it, &jbv, true)) == WJB_ELEM)
++	{
++		int			size = chunk_size;
++		bool		align4 = false;
++
++		switch (jbv.type)
++		{
++			case jbvNull:
++				size = 0;
++				break;
++			case jbvBool:
++				size = 1;
++				break;
++			case jbvString:
++				size = jbv.val.string.len;
++				break;
++			case jbvNumeric:
++				size = VARSIZE_ANY(jbv.val.numeric);
++				align4 = true;
++				break;
++			case jbvBinary:
++				Assert(jbv.val.binary.data->ops == &jsonbContainerOps);
++				size = jbv.val.binary.data->len;
++				align4 = true;
++				break;
++			default:
++				elog(ERROR, "jsonb value type: %d", jbv.type);
++				break;
++		}
++
++		if (chunk_hdr_size + size + sizeof(JEntry) > max_chunk_size)
++			goto end;	// TODO toast long elements separately
++
++		chunk_size = (align4 ? INTALIGN(chunk_size) : chunk_size) + size + sizeof(JEntry);
++
++		if (chunk_size > max_chunk_size)
++		{
++			if (n_chunks + 1 >= max_chunks)
++				goto end;
++
++			chunks[n_chunks].jb = JsonValueToJsonbDatum(&jbv_chunk);
++			ItemPointerSetInvalid(&chunks[n_chunks].ptr);
++
++			chunk_size = chunk_hdr_size;
++			chunk_size = (align4 ? INTALIGN(chunk_size) : chunk_size) + size + sizeof(JEntry);
++
++			chunks[++n_chunks].offset = n_elems;
++			jbv_chunk.val.array.nElems = 0;
++		}
++
++		jbv_elems[jbv_chunk.val.array.nElems++] = jbv;
++		n_elems++;
++	}
++
++	Assert(tok == WJB_END_ARRAY);
++	tok = JsonIteratorNext(&it, &jbv, true);
++	Assert(tok == WJB_DONE);
++
++	ItemPointerSetInvalid(&chunks[n_chunks].ptr);
++	chunks[n_chunks++].jb = JsonValueToJsonbDatum(&jbv_chunk);
++
++	*p_chunks = chunks;
++	Assert(JsonContainerSize(root) == n_elems);
++
++	return n_chunks;
++
++end:
++	for (int i = 0; i < n_chunks; i++)
++	{
++		if (chunks[i].jb == (Datum) 0)
++			break;
++		pfree(DatumGetPointer(chunks[i].jb));
++	}
++
++	pfree(jbv_elems);
++	pfree(chunks);
++
++	return -1;
++}
++
++static int
++jsonxaResliceArray(JsonxArray *jxa, Size max_size, JsonxArrayChunkInfo **p_chunks)
++{
++	JsonxArrayChunkInfo *chunks;
++	JsonxArrayChunkPtr *ptrs = JSONX_ARRAY_CHUNK_PTRS(jxa);
++	char	   *inline_chunks = (void *)(INTALIGN((Pointer) &ptrs[jxa->n_chunks]));
++	int			max_chunks = (max_size - JSONX_ARRAY_HDR_SIZE) /
++		(sizeof(JsonxArrayChunkPtr) + sizeof(JsonxArrayChunkOffset));
++	int			inline_size = 0;
++	int			n_chunks = 0;
++	int			n_chunks_allocated;
++	bool		toast_chunks = true;
++
++	if (jxa->n_chunks > max_chunks)
++		return -1;
++
++	for (int i = 0; i < jxa->n_chunks; i++)
++	{
++		if (ItemPointerIsValid(&ptrs[i]))
++			n_chunks++;
++		else
++		{
++			int			offset = ItemPointerGetBlockNumberNoCheck(&ptrs[i]);
++			Datum		jb = PointerGetDatum(&inline_chunks[offset]);
++			int			size = VARSIZE_ANY(jb);
++
++			inline_size += INTALIGN(size);
++
++			n_chunks += (size + TOAST_MAX_CHUNK_SIZE - 1) / TOAST_MAX_CHUNK_SIZE;
++		}
++
++		if (n_chunks > max_chunks)
++			return -1;
++	}
++
++	n_chunks_allocated = n_chunks;
++	chunks = palloc(sizeof(*chunks) * n_chunks_allocated);
++
++	n_chunks = 0;
++
++	for (int i = 0; i < jxa->n_chunks; i++)
++	{
++		Datum		jb_datum;
++		JsonxArrayChunkInfo *jb_chunks = NULL;
++		int			n_jb_chunks;
++
++		if (n_chunks >= max_chunks)
++			goto err;
++
++		if (ItemPointerIsValid(&ptrs[i]))
++		{
++			n_jb_chunks = 1;
++			jb_datum = (Datum) 0;
++		}
++		else
++		{
++			int			offset = ItemPointerGetBlockNumberNoCheck(&ptrs[i]);
++
++			jb_datum = PointerGetDatum(&inline_chunks[offset]);
++
++			if (toast_chunks)
++			{
++				Json	   *jb = DatumGetJsonbP(jb_datum);
++
++				n_jb_chunks = jsonxaSliceArray(JsonRoot(jb), max_size, &jb_chunks);
++
++				if (n_jb_chunks < 0)
++					goto err;
++			}
++			else
++			{
++				n_jb_chunks = 1;
++			}
++		}
++
++		if (n_chunks + n_jb_chunks > max_chunks)
++			goto err;
++
++		if (n_chunks + n_jb_chunks >= n_chunks_allocated)
++		{
++			n_chunks_allocated = Max(n_chunks_allocated * 2, n_chunks + n_jb_chunks);
++			chunks = repalloc(chunks, sizeof(*chunks) * n_chunks_allocated);
++		}
++
++		if (jb_chunks)
++		{
++			int			chunk_offs = jxa->chunk_offsets[i];
++
++			for (int j = 0; j < n_jb_chunks; j++)
++			{
++				ItemPointerSetInvalid(&chunks[n_chunks].ptr);
++				chunks[n_chunks].offset = jb_chunks[j].offset + chunk_offs;
++				chunks[n_chunks].jb = jb_chunks[j].jb;
++
++				n_chunks++;
++			}
++
++			inline_size -= INTALIGN(VARSIZE_ANY(jb_datum));
++
++			if (JSONX_ARRAY_SIZE(n_chunks + (jxa->n_chunks - i + 1)) + inline_size <= max_size)
++				toast_chunks = false;
++		}
++		else
++		{
++			chunks[n_chunks].jb = jb_datum;
++
++			if (jb_datum == (Datum) 0)
++			{
++				ItemPointerCopy(&ptrs[i], &chunks[n_chunks].ptr);
++				chunks[n_chunks].offset = jxa->chunk_offsets[i];
++			}
++			else
++			{
++				ItemPointerSetInvalid(&chunks[n_chunks].ptr);
++				chunks[n_chunks].offset = jxa->chunk_offsets[i] | JSONXA_INLINE_CHUNK;
++			}
++
++			n_chunks++;
++		}
++	}
++
++	*p_chunks = chunks;
++
++	return n_chunks;
++
++err:
++	for (int i = 0; i < n_chunks; i++)
++	{
++		if (chunks[i].jb != (Datum) 0 &&
++			!(chunks[i].offset & JSONXA_INLINE_CHUNK))
++			pfree(DatumGetPointer(chunks[i].jb));
++	}
++
++	pfree(chunks);
++
++	return -1;
++}
++
++bool
++jsonb_toaster_save_array(Relation rel, Oid toasterid, JsonContainer *root,
++						 Size max_size, char cmethod, int options, Datum *res)
++{
++	JsonxArrayChunkInfo *chunks;
++	int			n_chunks;
++	int			n_elems;
++	Oid			toastrelid;
++
++	*res = (Datum) 0;
++
++	if (root->ops == &jsonxaContainerOps)
++	{
++		JsonxArray *jxa = JsonxaArrayGet(root);
++
++		n_elems = jxa->n_elems;
++		n_chunks = jsonxaResliceArray(jxa, max_size, &chunks);
++	}
++	else
++	{
++		n_elems = JsonContainerSize(root);
++		n_chunks = jsonxaSliceArray(root, max_size, &chunks);
++	}
++
++	if (n_chunks < 0)
++		return false;
++
++	if (OidIsValid(rel->rd_toastoid))
++		toastrelid = rel->rd_toastoid;
++	else
++		toastrelid = rel->rd_rel->reltoastrelid;
++
++	*res = jsonx_toast_array_chunks(rel, toastrelid, toasterid,
++								    options, n_elems, n_chunks, chunks);
++
++	Assert(VARSIZE_ANY(*res) <= max_size);
++
++	for (int i = 0; i < n_chunks; i++)
++	{
++		if (chunks[i].jb != (Datum) 0 &&
++			!(chunks[i].offset & JSONXA_INLINE_CHUNK))
++			pfree(DatumGetPointer(chunks[i].jb));
++	}
++
++	pfree(chunks);
++
++	return true;
++}
++
++void
++jsonxa_toaster_delete(JsonContainer *jc, bool is_speculative)
++{
++	JsonxArray *jxa = JsonxaArrayGet(jc);
++	JsonxArrayChunkPtr *ptrs = JSONX_ARRAY_CHUNK_PTRS(jxa);
++	Relation	toastrel;
++
++	toastrel = table_open(jxa->toastrelid, RowExclusiveLock);
++
++	for (int i = 0; i < jxa->n_chunks; i++)
++	{
++		if (ItemPointerIsValid(&ptrs[i]))
++		{
++			if (is_speculative)
++				heap_abort_speculative(toastrel, &ptrs[i]);
++			else
++				simple_heap_delete(toastrel, &ptrs[i]);
++		}
++	}
++
++	/*
++	 * End scan and close relations but keep the lock until commit, so
++	 * as a concurrent reindex done directly on the toast relation
++	 * would be able to wait for this transaction.
++	 */
++	table_close(toastrel, NoLock);
++}
++
++static Datum
++jsonxa_toaster_copy_chunks(Relation rel, Oid toasterid, int options,
++						   JsonxArray *jxa, int len, int start_chunk)
++{
++	JsonxaArrayIterator iter;
++	JsonxArrayChunkPtr *ptrs = JSONX_ARRAY_CHUNK_PTRS(jxa);
++	struct varlena *res = NULL;
++
++	for (int i = start_chunk; i < jxa->n_chunks; i++)
++	{
++		Datum		chunk;
++		ItemPointerData chunk_tids[1];
++
++		if (!ItemPointerIsValid(&ptrs[i]))
++			continue;
++
++		if (!res)
++		{
++			res = jsonx_toast_wrap_array_into_pointer(toasterid, jxa, len);
++			jxa = jsonxaGetArray(PointerGetDatum(res));
++			ptrs = JSONX_ARRAY_CHUNK_PTRS(jxa);
++
++			jsonxaArrayIteratorInit(&iter, jxa, false);
++
++			if (jxa->toastrelid == RelationGetRelid(rel))
++				iter.toastrel = rel;
++		}
++
++		chunk = jsonxaArrayIteratorFetchChunk(&iter, ptrs[i]);
++
++		Assert(VARSIZE_ANY(DatumGetPointer(chunk)) <= TOAST_MAX_CHUNK_SIZE);
++
++		chunk =	jsonx_toast_save_datum_ext(rel, toasterid, chunk,
++										   NULL, options, NULL, chunk_tids,
++										   false /* compress_chunks*/);
++
++		ItemPointerCopy(&chunk_tids[0], &ptrs[i]);
++	}
++
++	if (res)
++	{
++		if (jxa->toastrelid == RelationGetRelid(rel))
++			iter.toastrel = NULL;
++
++		jsonxaArrayIteratorFree(&iter);
++
++		if (OidIsValid(rel->rd_toastoid))
++			jxa->toastrelid = rel->rd_toastoid;
++		else
++			jxa->toastrelid = rel->rd_rel->reltoastrelid;
++	}
++
++	return PointerGetDatum(res);
++}
++
++Datum
++jsonxa_toaster_copy(Relation rel, Oid toasterid, JsonContainer *jc, char cmethod)
++{
++	JsonxArray *jxa = JsonxaArrayGet(jc);
++
++	return jsonxa_toaster_copy_chunks(rel, toasterid, 0 /* FIXME options */,
++									  jxa, jc->len, 0);
++}
++
++Datum
++jsonxa_toaster_cmp(Relation rel, Oid toasterid, JsonContainer *new_jc,
++				   JsonContainer *old_jc, char cmethod)
++{
++	JsonxArray *old_jxa = JsonxaArrayGet(old_jc);
++	JsonxArray *new_jxa = JsonxaArrayGet(new_jc);
++	JsonxArrayChunkPtr *old_ptrs = JSONX_ARRAY_CHUNK_PTRS(old_jxa);
++	JsonxArrayChunkPtr *new_ptrs = JSONX_ARRAY_CHUNK_PTRS(new_jxa);
++	int			new_i;
++	int			old_n_chunks = old_jxa->n_chunks;
++	int			new_n_chunks = new_jxa->n_chunks;
++	bool		is_speculative = false; /* FIXME */
++	int			options = 0; /* FIXME */
++	Datum		res = (Datum) 0;
++	Oid			toastrelid = rel->rd_rel->reltoastrelid;
++	Relation	toastrel = NULL;
++
++	if (old_jxa->toastrelid != toastrelid ||
++		new_jxa->toastrelid != toastrelid)
++	{
++		Datum		res = jsonxa_toaster_copy(rel, toasterid, new_jc, cmethod);
++
++		jsonxa_toaster_delete(old_jc, is_speculative);
++		return res;
++	}
++
++	/* delete old removed chunks */
++	for (int old_i = new_i = 0; old_i < old_n_chunks; old_i++)
++	{
++		if (!ItemPointerIsValid(&old_ptrs[old_i]))
++			continue;
++
++		while (new_i < new_n_chunks &&
++			   !ItemPointerIsValid(&new_ptrs[new_i]))
++			new_i++;
++
++		if (new_i < new_n_chunks &&
++			ItemPointerEquals(&old_ptrs[old_i], &new_ptrs[new_i]))
++			new_i++;
++		else
++		{
++			if (!toastrel)
++				toastrel = table_open(toastrelid, RowExclusiveLock);
++
++			if (is_speculative)
++				heap_abort_speculative(toastrel, &old_ptrs[old_i]);
++			else
++				simple_heap_delete(toastrel, &old_ptrs[old_i]);
++		}
++	}
++
++	if (toastrel)
++		table_close(toastrel, NoLock);
++
++	/* copy remaining new chunks */
++	if (new_i < new_n_chunks)
++		res = jsonxa_toaster_copy_chunks(rel, toasterid, options,
++										 new_jxa, new_jc->len, new_i);
++
++	return res;
++}
+diff --git a/contrib/jsonb_toaster/jsonb_toast_internals.c b/contrib/jsonb_toaster/jsonb_toast_internals.c
+index eb5dd7b915..70f2e6cfb2 100644
+--- a/contrib/jsonb_toaster/jsonb_toast_internals.c
++++ b/contrib/jsonb_toaster/jsonb_toast_internals.c
+@@ -167,6 +167,44 @@ jsonx_toast_make_pointer_diff(Oid toasterid,
+ 	return result;
+ }
+ 
++struct varlena *
++jsonx_toast_make_pointer_array(Oid toasterid, int n_chunks, int inline_chunks_size,
++							   JsonxArray **p_array)
++{
++	int			data_size = JSONX_ARRAY_SIZE(n_chunks);
++	char	   *data;
++	struct varlena *ptr;
++
++	if (inline_chunks_size)
++		data_size = INTALIGN(data_size) + inline_chunks_size;
++
++	ptr = jsonx_toast_make_custom_pointer(toasterid,
++										  JSONX_CHUCKED_ARRAY, // | n_elems FIXME
++										  data_size,
++										  data_size + JSONX_CUSTOM_PTR_HEADER_SIZE, // FIXME
++										  &data);
++
++	Assert((intptr_t) data == INTALIGN((intptr_t) data));
++
++	*p_array = (JsonxArray *) data;
++
++	return ptr;
++}
++
++struct varlena *
++jsonx_toast_wrap_array_into_pointer(Oid toasterid, JsonxArray *array, int data_size)
++{
++	char	   *data;
++	struct varlena *ptr =
++		jsonx_toast_make_custom_pointer(toasterid, JSONX_CHUCKED_ARRAY, // | n_elems FIXME
++										data_size, data_size + JSONX_CUSTOM_PTR_HEADER_SIZE, // FIXME
++										&data);
++
++	memcpy(data, array, data_size);
++
++	return ptr;
++}
++
+ struct varlena *
+ jsonxMakeToastPointer(JsonbToastedContainerPointerData *ptr)
+ {
+@@ -585,7 +623,8 @@ jsonx_toast_write_slice(Relation toastrel, Relation *toastidxs,
+ Datum
+ jsonx_toast_save_datum_ext(Relation rel, Oid toasterid, Datum value,
+ 						   struct varlena *oldexternal, int options,
+-						   struct varlena **p_chunk_tids,
++						   struct varlena **p_chunk_tids_ptr,
++						   ItemPointerData *chunk_tids,
+ 						   bool compress_chunks)
+ {
+ 	Relation	toastrel;
+@@ -597,7 +636,6 @@ jsonx_toast_save_datum_ext(Relation rel, Oid toasterid, Datum value,
+ 	Pointer		dval = DatumGetPointer(value);
+ 	int			num_indexes;
+ 	int			validIndex;
+-	ItemPointer	chunk_tids;
+ 
+ 	Assert(!(VARATT_IS_EXTERNAL(value)));
+ 
+@@ -743,14 +781,12 @@ jsonx_toast_save_datum_ext(Relation rel, Oid toasterid, Datum value,
+ 		}
+ 	}
+ 
+-	if (p_chunk_tids)
+-	{
++	if (chunk_tids)
+ 		compress_chunks = false;
+-		*p_chunk_tids = jsonx_toast_make_pointer_with_tids(toasterid, &toast_pointer, data_todo, &chunk_tids);
+-	}
+-	else
++	else if (p_chunk_tids_ptr)
+ 	{
+-		chunk_tids = NULL;
++		compress_chunks = false;
++		*p_chunk_tids_ptr = jsonx_toast_make_pointer_with_tids(toasterid, &toast_pointer, data_todo, &chunk_tids);
+ 	}
+ 
+ 	jsonx_toast_write_slice(toastrel, toastidxs, num_indexes, validIndex,
+@@ -786,7 +822,8 @@ Datum
+ jsonx_toast_save_datum(Relation rel, Datum value,
+ 				 struct varlena *oldexternal, int options)
+ {
+-	return jsonx_toast_save_datum_ext(rel, InvalidOid, value, oldexternal, options, NULL, false);
++	return jsonx_toast_save_datum_ext(rel, InvalidOid, value, oldexternal,
++									  options, NULL, NULL, false);
+ }
+ 
+ /* ----------
+@@ -1031,6 +1068,10 @@ jsonx_create_fetch_datum_iterator(struct varlena *attr, Oid toasterid,
+ 			Assert(iter->nchunk_tids == inline_size / sizeof(ItemPointerData));
+ 		}
+ 	}
++	else
++	{
++		elog(ERROR, "invalid jsonx type: %d", type);
++	}
+ 
+ 	iter->chunksize = TOAST_MAX_CHUNK_SIZE;
+ 	iter->ressize = VARATT_EXTERNAL_GET_EXTSIZE(iter->toast_pointer);
+diff --git a/contrib/jsonb_toaster/jsonb_toaster.c b/contrib/jsonb_toaster/jsonb_toaster.c
+index 966fcfd127..64340efa2a 100644
+--- a/contrib/jsonb_toaster/jsonb_toaster.c
++++ b/contrib/jsonb_toaster/jsonb_toaster.c
+@@ -207,6 +207,7 @@ static bool JsonContainerContainsToasted(JsonContainer *jc);
+ static bool JsonContainerContainsToastedOrCompressed(JsonContainer *jc, bool *toasted, bool *compressed);
+ static bool JsonValueContainsToastedOrCompressed(const JsonValue *jv, bool *toasted, bool *compressed);
+ 
++static bool jsonb_toast_arrays = true;				/* GUC */
+ static bool jsonb_toast_fields = true;				/* GUC */
+ static bool jsonb_toast_fields_recursively = true;	/* GUC */
+ static bool jsonb_compress_fields = true;			/* GUC */
+@@ -1345,7 +1346,6 @@ JsonValueContainsToastedOrCompressed(const JsonValue *jv,
+ 	return *toasted || *compressed;
+ }
+ 
+-
+ static void
+ convertJsonbObject(StringInfo buffer, JEntry *pheader, const JsonbValue *val, int level)
+ {
+@@ -1736,19 +1736,26 @@ jsonxInitContainer(JsonContainerData *jc, JsonbContainerHeader *jbc, int len, Oi
+ static void
+ jsonxInit(JsonContainerData *jc, Datum value)
+ {
+-	JsonbDatum	   *jb;
++	uint32			header;
+ 
+ 	Assert(VARATT_IS_CUSTOM(value));
+-	jb = (void *) JSONX_CUSTOM_PTR_GET_DATA(value);
+-
+-	Assert((intptr_t) jb == INTALIGN((intptr_t) jb));
+-	jb = (void *) INTALIGN((intptr_t) jb);		/* FIXME alignment */
++	header = JSONX_CUSTOM_PTR_GET_HEADER(value);
+ 
+-	if (VARATT_IS_EXTERNAL_ONDISK(jb) ||  VARATT_IS_COMPRESSED(jb))
+-		jsonxzInit(jc, value);
++	if ((header & JSONX_POINTER_TYPE_MASK) == JSONX_CHUCKED_ARRAY)
++		jsonxaInit(jc, value);
+ 	else
+-		jsonxInitContainer(jc, &jb->root, VARSIZE_ANY_EXHDR(jb),
+-						   VARATT_CUSTOM_GET_TOASTERID(value));
++	{
++		JsonbDatum	   *jb = (void *) JSONX_CUSTOM_PTR_GET_DATA(value);
++
++		Assert((intptr_t) jb == INTALIGN((intptr_t) jb));
++		jb = (void *) INTALIGN((intptr_t) jb);		/* FIXME alignment */
++
++		if (VARATT_IS_EXTERNAL_ONDISK(jb) || VARATT_IS_COMPRESSED(jb))
++			jsonxzInit(jc, value);
++		else
++			jsonxInitContainer(jc, &jb->root, VARSIZE_ANY_EXHDR(jb),
++							   VARATT_CUSTOM_GET_TOASTERID(value));
++	}
+ }
+ 
+ static void
+@@ -2770,8 +2777,8 @@ jsonxzInitContainerFromDatum(JsonContainer *jc, Datum toasted_val)
+ 
+ static bool
+ jsonb_toaster_save_object(Relation rel, Oid toasterid, JsonContainer *root,
+-						  /* XXX bool uniquified, */ Size max_size, char cmethod,
+-						  JsonValue	*object)
++						  /* XXX bool uniquified, */ Size max_size,
++						  char cmethod, int options, JsonValue *object)
+ {
+ 	JsonIterator *it;
+ 	JsonValue	jsv;
+@@ -2967,8 +2974,20 @@ jsonb_toaster_save_object(Relation rel, Oid toasterid, JsonContainer *root,
+ 			{
+ 				JsonValue	jv;
+ 
++#if 0 // TODO
++				if (JsonContainerIsArray(jc) && jsonb_toast_arrays &&
++					jsonb_toaster_save_array(rel, toasterid, jc, max_size - total_size,
++											 cmethod, options, &jv))
++				{
++					pairs[max_key_idx].value = jv;
++					break;
++				}
++#endif
++
+ 				if (JsonContainerIsObject(jc) &&
+-					jsonb_toaster_save_object(rel, toasterid, jc, /* XXX uniquified,*/ max_size - total_size, cmethod, &jv))
++					jsonb_toaster_save_object(rel, toasterid, jc, /* XXX uniquified,*/
++											  max_size - total_size,
++											  cmethod, options, &jv))
+ 				{
+ 					pairs[max_key_idx].value = jv;
+ 					break;
+@@ -3044,7 +3063,9 @@ jsonb_toaster_save_object(Relation rel, Oid toasterid, JsonContainer *root,
+ 		{
+ 			struct varlena *chunks = NULL;
+ 
+-			toasted_val = jsonx_toast_save_datum_ext(rel, toasterid, value_to_toast, NULL, 0, &chunks, compress_chunks);
++			toasted_val = jsonx_toast_save_datum_ext(rel, toasterid, value_to_toast,
++													 NULL, options,
++													 &chunks, NULL, compress_chunks);
+ 
+ 			if (!chunks)
+ 				;
+@@ -3075,7 +3096,8 @@ jsonb_toaster_save_object(Relation rel, Oid toasterid, JsonContainer *root,
+ 			}
+ 		}
+ 		else
+-			toasted_val = jsonx_toast_save_datum_ext(rel, toasterid, value_to_toast, NULL, 0, NULL, compress_chunks);
++			toasted_val = jsonx_toast_save_datum_ext(rel, toasterid, value_to_toast,
++													 NULL, options, NULL, NULL, compress_chunks);
+ 
+ 		if (fields[max_key_idx].status != 'c' &&	/* FIXME free compressed at pass 1 */
+ 			compressed_val != val)
+@@ -3110,29 +3132,41 @@ exit:
+ 
+ static Datum
+ jsonb_toaster_save(Relation rel, Oid toasterid, Json *js,
+-				   int max_size, char cmethod)
++				   int max_size, char cmethod, int options)
+ {
+ 	JsonContainer *root = JsonRoot(js);
+-	JsonValue	object;
+-	Datum		jb = (Datum) 0;
+ 
+-	if (!(jsonb_toast_fields || jsonb_compress_fields) || max_size <= 0)
++	if (max_size <= 0)
+ 		return (Datum) 0;
+ 
+-	if (!JsonContainerIsObject(root))
+-		return (Datum) 0;
++	if (JsonContainerIsObject(root) &&
++		(jsonb_toast_fields || jsonb_compress_fields))
++	{
++		JsonValue	object;
++		Datum		jb = (Datum) 0;
+ 
+-	if (!jsonb_toaster_save_object(rel, toasterid, root, /* XXX JsonIsUniquified(js), */
+-								   max_size, cmethod, &object))
+-		return (Datum) 0;
++		if (!jsonb_toaster_save_object(rel, toasterid, root, /* XXX JsonIsUniquified(js), */
++									   max_size, cmethod, options, &object))
++			return (Datum) 0;
+ 
+-	jb = PointerGetDatum(JsonValueFlatten(&object, JsonxEncode,
+-										  &jsonxContainerOps,
+-										  (void *)(intptr_t) toasterid));
++		jb = PointerGetDatum(JsonValueFlatten(&object, JsonxEncode,
++											  &jsonxContainerOps,
++											  (void *)(intptr_t) toasterid));
+ 
+-	pfree(object.val.object.pairs);
++		pfree(object.val.object.pairs);
++
++		return jb;
++	}
+ 
+-	return jb;
++	if (JsonContainerIsArray(root) && jsonb_toast_arrays)
++	{
++		Datum		jb = (Datum) 0;
++
++		if (jsonb_toaster_save_array(rel, toasterid, root, max_size, cmethod, options, &jb))
++			return jb;
++	}
++
++	return (Datum) 0;
+ }
+ 
+ static uint32
+@@ -3157,13 +3191,14 @@ JsonbIteratorGetValuePtr(jsonbIterator *it, uint32 offset)
+ }
+ 
+ static Datum
+-jsonb_toaster_copy(Relation rel, JsonContainer *jc, char cmethod, bool apply_changes);
++jsonb_toaster_copy(Relation rel, Oid toasterid, JsonContainer *jc,
++				   char cmethod, bool apply_changes);
+ 
+ static void
+-jsonb_toaster_copy_recursive(Relation rel, JsonContainer *jc, char cmethod);
++jsonb_toaster_copy_recursive(Relation rel, Oid toasterid, JsonContainer *jc, char cmethod);
+ 
+ static bool
+-jsonb_toaster_replace_toasted(Relation rel, JsonValue *jsv,
++jsonb_toaster_replace_toasted(Relation rel, Oid toasterid, JsonValue *jsv,
+ 							  jsonbIterator *it, uint32 offset, char cmethod)
+ {
+ 	JsonContainer *jc;
+@@ -3175,7 +3210,7 @@ jsonb_toaster_replace_toasted(Relation rel, JsonValue *jsv,
+ 
+ 	if (JsonContainerIsToasted(jc, NULL))
+ 	{
+-		Datum		copied = jsonb_toaster_copy(rel, jc, cmethod, false);
++		Datum		copied = jsonb_toaster_copy(rel, toasterid, jc, cmethod, false);
+ 		Datum		compressed;
+ 		Datum		toasted;
+ 		JsonbToastedContainerPointer *jbcptr;
+@@ -3196,14 +3231,14 @@ jsonb_toaster_replace_toasted(Relation rel, JsonValue *jsv,
+ 	}
+ 	else if (JsonContainerContainsToasted(jc))
+ 	{
+-		jsonb_toaster_copy_recursive(rel, jc, cmethod);
++		jsonb_toaster_copy_recursive(rel, toasterid, jc, cmethod);
+ 	}
+ 
+ 	return true;
+ }
+ 
+ static void
+-jsonb_toaster_copy_recursive(Relation rel, JsonContainer *jc, char cmethod)
++jsonb_toaster_copy_recursive(Relation rel, Oid toasterid, JsonContainer *jc, char cmethod)
+ {
+ 	JsonIterator *it;
+ 	JsonIteratorToken tok;
+@@ -3221,17 +3256,20 @@ jsonb_toaster_copy_recursive(Relation rel, JsonContainer *jc, char cmethod)
+ 		if (tok != WJB_VALUE && tok != WJB_ELEM)
+ 			continue;
+ 
+-		jsonb_toaster_replace_toasted(rel, &jsv, (jsonbIterator *) it, offset, cmethod);
++		jsonb_toaster_replace_toasted(rel, toasterid, &jsv, (jsonbIterator *) it, offset, cmethod);
+ 	}
+ }
+ 
+ static Datum
+-jsonb_toaster_copy(Relation rel, JsonContainer *jc, char cmethod,
+-				   bool apply_changes)
++jsonb_toaster_copy(Relation rel, Oid toasterid, JsonContainer *jc,
++				   char cmethod, bool apply_changes)
+ {
+ 	JsonbContainerHeader *jbc;
+ 	void	   *jb;
+ 
++	if (jc->ops == &jsonxaContainerOps)
++		return jsonxa_toaster_copy(rel, toasterid, jc, cmethod);
++
+ 	if (!JsonContainerIsToasted(jc, NULL) &&
+ 		!JsonContainerContainsToasted(jc))
+ 		return (Datum) 0;
+@@ -3256,7 +3294,7 @@ jsonb_toaster_copy(Relation rel, JsonContainer *jc, char cmethod,
+ 
+ 			jsonxInit(JsonRoot(js), PointerGetDatum(jb));
+ 
+-			jsonb_toaster_copy_recursive(rel, JsonRoot(js), cmethod);
++			jsonb_toaster_copy_recursive(rel, toasterid, JsonRoot(js), cmethod);
+ 		}
+ 	}
+ 	else
+@@ -3272,7 +3310,7 @@ jsonb_toaster_copy(Relation rel, JsonContainer *jc, char cmethod,
+ }
+ 
+ static void
+-jsonb_toaster_delete_container(Relation rel, JsonContainer *jc)
++jsonb_toaster_delete_container(Relation rel, JsonContainer *jc, bool is_speculative)
+ {
+ 	JsonbToastedContainerPointerData jbcptr;
+ 
+@@ -3280,16 +3318,23 @@ jsonb_toaster_delete_container(Relation rel, JsonContainer *jc)
+ 	{
+ 		struct varlena *ptr = jsonxMakeToastPointer(&jbcptr);
+ 
+-		jsonx_toast_delete_datum(PointerGetDatum(ptr), false);
++		jsonx_toast_delete_datum(PointerGetDatum(ptr), is_speculative);
+ 		pfree(ptr);
+ 	}
+ }
+ 
+ static void
+-jsonb_toaster_delete_recursive(Relation rel, JsonContainer *jc, bool delete_self)
++jsonb_toaster_delete_recursive(Relation rel, JsonContainer *jc,
++							   bool delete_self, bool is_speculative)
+ {
+ 	check_stack_depth();
+ 
++	if (jc->ops == &jsonxaContainerOps)
++	{
++		jsonxa_toaster_delete(jc, is_speculative);
++		return;
++	}
++
+ 	if (JsonContainerContainsToasted(jc))
+ 	{
+ 		JsonIterator *it = JsonIteratorInit(jc);
+@@ -3308,16 +3353,18 @@ jsonb_toaster_delete_recursive(Relation rel, JsonContainer *jc, bool delete_self
+ 
+ 			jc = jsv.val.binary.data;
+ 
+-			jsonb_toaster_delete_recursive(rel, jc, true);
++			jsonb_toaster_delete_recursive(rel, jc, true, is_speculative);
+ 		}
+ 	}
+ 
+ 	if (delete_self)
+-		jsonb_toaster_delete_container(rel, jc);
++		jsonb_toaster_delete_container(rel, jc, is_speculative);
+ }
+ 
+ static bool
+-jsonb_toaster_cmp_recursive(Relation rel, JsonContainer *old_jc, JsonContainer *new_jc, char cmethod)
++jsonb_toaster_cmp_recursive(Relation rel, Oid toasterid,
++							JsonContainer *old_jc, JsonContainer *new_jc,
++							char cmethod)
+ {
+ 	JsonbToastedContainerPointerData new_jbcptr;
+ 	JsonbToastedContainerPointerData old_jbcptr;
+@@ -3328,6 +3375,7 @@ jsonb_toaster_cmp_recursive(Relation rel, JsonContainer *old_jc, JsonContainer *
+ 	bool		changed = false;
+ 	bool		old_end;
+ 	bool		new_end;
++	bool		is_speculative = false; // FIXME
+ 
+ 	check_stack_depth();
+ 
+@@ -3368,36 +3416,42 @@ jsonb_toaster_cmp_recursive(Relation rel, JsonContainer *old_jc, JsonContainer *
+ 						if (!JsonContainerIsToasted(oldjc, &old_jbcptr) ||
+ 							memcmp(&new_jbcptr.ptr, &old_jbcptr.ptr, sizeof(new_jbcptr.ptr)))
+ 						{
+-							changed |= jsonb_toaster_replace_toasted(rel, &new_jbv, (jsonbIterator *) new_it, offset, cmethod);
+-							jsonb_toaster_delete_recursive(rel, oldjc, true);
++							changed |= jsonb_toaster_replace_toasted(rel, toasterid,
++																	  &new_jbv, (jsonbIterator *) new_it,
++																	  offset, cmethod);
++							jsonb_toaster_delete_recursive(rel, oldjc, true, is_speculative);
+ 						}
+ 					}
+ 					else if (newjc->type != oldjc->type ||
+ 							 newjc->type != jbvObject)
+ 					{
+-						changed |= jsonb_toaster_replace_toasted(rel, &new_jbv, (jsonbIterator *) new_it, offset, cmethod);
+-						jsonb_toaster_delete_recursive(rel, oldjc, true);
++						changed |= jsonb_toaster_replace_toasted(rel, toasterid,
++																 &new_jbv, (jsonbIterator *) new_it,
++																 offset, cmethod);
++						jsonb_toaster_delete_recursive(rel, oldjc, true, is_speculative);
+ 					}
+ 					else if (!JsonContainerContainsToasted(newjc))
+ 					{
+-						jsonb_toaster_delete_recursive(rel, oldjc, false);
++						jsonb_toaster_delete_recursive(rel, oldjc, false, is_speculative);
+ 					}
+ 					else if (!JsonContainerContainsToasted(oldjc))
+-						changed |= jsonb_toaster_replace_toasted(rel, &new_jbv, (jsonbIterator *) new_it, offset, cmethod);
++						changed |= jsonb_toaster_replace_toasted(rel, toasterid,
++																 &new_jbv, (jsonbIterator *) new_it,
++																 offset, cmethod);
+ 					else
+-						changed |= jsonb_toaster_cmp_recursive(rel, oldjc, newjc, cmethod);
++						changed |= jsonb_toaster_cmp_recursive(rel, toasterid, oldjc, newjc, cmethod);
+ 				}
+ 				else
+ 				{
+ 					changed |=
+-						jsonb_toaster_replace_toasted(rel, &new_jbv,
++						jsonb_toaster_replace_toasted(rel, toasterid, &new_jbv,
+ 													  (jsonbIterator *) new_it,
+ 													  offset, cmethod);
+ 				}
+ 			}
+ 			else if (old_jbv.type == jbvBinary)
+ 			{
+-				jsonb_toaster_delete_recursive(rel, old_jbv.val.binary.data, true);
++				jsonb_toaster_delete_recursive(rel, old_jbv.val.binary.data, true, is_speculative);
+ 			}
+ 
+ 			old_end = JsonIteratorNext(&old_it, &old_jbv, true) != WJB_KEY;
+@@ -3410,7 +3464,7 @@ jsonb_toaster_cmp_recursive(Relation rel, JsonContainer *old_jc, JsonContainer *
+ 
+ 			if (old_jbv.type == jbvBinary &&
+ 				JsonContainerIsToasted(old_jbv.val.binary.data, NULL))
+-				jsonb_toaster_delete_recursive(rel, old_jbv.val.binary.data, true);
++				jsonb_toaster_delete_recursive(rel, old_jbv.val.binary.data, true, is_speculative);
+ 
+ 			old_end = JsonIteratorNext(&old_it, &old_jbv, true) != WJB_KEY;
+ 		}
+@@ -3421,7 +3475,7 @@ jsonb_toaster_cmp_recursive(Relation rel, JsonContainer *old_jc, JsonContainer *
+ 			if (JsonIteratorNext(&new_it, &new_jbv, true) != WJB_VALUE)
+ 				break;
+ 
+-			changed |= jsonb_toaster_replace_toasted(rel, &new_jbv, (jsonbIterator *) new_it, offset, cmethod);
++			changed |= jsonb_toaster_replace_toasted(rel, toasterid, &new_jbv, (jsonbIterator *) new_it, offset, cmethod);
+ 
+ 			new_end = JsonIteratorNext(&new_it, &new_jbv, true) != WJB_KEY;
+ 		}
+@@ -3431,7 +3485,8 @@ jsonb_toaster_cmp_recursive(Relation rel, JsonContainer *old_jc, JsonContainer *
+ }
+ 
+ static Datum
+-jsonb_toaster_cmp(Relation rel, JsonContainer *new_jc, JsonContainer *old_jc, char cmethod)
++jsonb_toaster_cmp(Relation rel, Oid toasterid,
++				  JsonContainer *new_jc, JsonContainer *old_jc, char cmethod)
+ {
+ 	JsonbToastedContainerPointerData new_jbcptr;
+ 	JsonbToastedContainerPointerData old_jbcptr;
+@@ -3439,6 +3494,11 @@ jsonb_toaster_cmp(Relation rel, JsonContainer *new_jc, JsonContainer *old_jc, ch
+ 	void	   *jb;
+ 	JsonbContainerHeader *new_jbc;
+ 	bool		changed = false;
++	bool		is_speculative = false; // FIXME
++
++	if (new_jc->ops == &jsonxaContainerOps &&
++		old_jc->ops == &jsonxaContainerOps)
++		return jsonxa_toaster_cmp(rel, toasterid, new_jc, old_jc, cmethod);
+ 
+ 	if (JsonContainerIsToasted(new_jc, &new_jbcptr))
+ 	{
+@@ -3446,28 +3506,30 @@ jsonb_toaster_cmp(Relation rel, JsonContainer *new_jc, JsonContainer *old_jc, ch
+ 			!memcmp(&new_jbcptr.ptr, &old_jbcptr.ptr, sizeof(new_jbcptr.ptr)))
+ 			return (Datum) 0;
+ 
+-		res = jsonb_toaster_copy(rel, new_jc, cmethod, true);
+-		jsonb_toaster_delete_recursive(rel, old_jc, false);
++		res = jsonb_toaster_copy(rel, toasterid, new_jc, cmethod, true);
++		jsonb_toaster_delete_recursive(rel, old_jc, false, is_speculative);
+ 
+ 		return res;
+ 	}
+ 
+ 	if (new_jc->type != old_jc->type ||
+-		new_jc->type != jbvObject)
++		new_jc->type != jbvObject ||
++		new_jc->ops == &jsonxaContainerOps ||
++		old_jc->ops == &jsonxaContainerOps)
+ 	{
+-		res = jsonb_toaster_copy(rel, new_jc, cmethod, true);
+-		jsonb_toaster_delete_recursive(rel, old_jc, false);
++		res = jsonb_toaster_copy(rel, toasterid, new_jc, cmethod, true);
++		jsonb_toaster_delete_recursive(rel, old_jc, false, is_speculative);
+ 		return res;
+ 	}
+ 
+ 	if (!JsonContainerContainsToasted(new_jc))
+ 	{
+-		jsonb_toaster_delete_recursive(rel, old_jc, false);
++		jsonb_toaster_delete_recursive(rel, old_jc, false, is_speculative);
+ 		return (Datum) 0;
+ 	}
+ 
+ 	if (!JsonContainerContainsToasted(old_jc))
+-		return jsonb_toaster_copy(rel, new_jc, cmethod, true);
++		return jsonb_toaster_copy(rel, toasterid, new_jc, cmethod, true);
+ 
+ 	new_jbc =
+ 		new_jc->ops == &jsonbzContainerOps ? jsonbzDecompress(new_jc) :
+@@ -3488,7 +3550,7 @@ jsonb_toaster_cmp(Relation rel, JsonContainer *new_jc, JsonContainer *old_jc, ch
+ 
+ 		jsonxInit(JsonRoot(js), PointerGetDatum(jb));
+ 
+-		changed = jsonb_toaster_cmp_recursive(rel, old_jc, JsonRoot(js), cmethod);
++		changed = jsonb_toaster_cmp_recursive(rel, toasterid, old_jc, JsonRoot(js), cmethod);
+ 	}
+ 
+ 	return PointerGetDatum(changed ? jb : NULL);
+@@ -3516,7 +3578,7 @@ jsonb_toaster_toast2(Relation rel, Oid toasterid, Datum val, Datum compressed_va
+ 	{
+ 		struct varlena *chunks = NULL;
+ 
+-		toasted_val = jsonx_toast_save_datum_ext(rel, toasterid, val, NULL, 0, &chunks, compress_chunks);
++		toasted_val = jsonx_toast_save_datum_ext(rel, toasterid, val, NULL, 0, &chunks, NULL, compress_chunks);
+ 
+ 		if (!chunks)
+ 			;
+@@ -3548,7 +3610,7 @@ jsonb_toaster_toast2(Relation rel, Oid toasterid, Datum val, Datum compressed_va
+ 	}
+ 	else
+ 		toasted_val = jsonx_toast_save_datum_ext(rel, toasterid, val,
+-												 NULL, options, NULL, compress_chunks);
++												 NULL, options, NULL, NULL, compress_chunks);
+ 
+ 	return toasted_val;
+ }
+@@ -3571,7 +3633,7 @@ jsonb_toaster_default_toast(Relation rel, Oid toasterid, char cmethod,
+ 		new_val = PointerGetDatum(JsonEncode(&jbv, JsonbEncode, NULL));
+ 	}
+ 
+-	if (!VARATT_IS_COMPRESSED(new_val))
++	if (0 && !VARATT_IS_COMPRESSED(new_val))
+ 	{
+ 		compressed_val = toast_compress_datum(new_val, cmethod);
+ 
+@@ -3579,14 +3641,15 @@ jsonb_toaster_default_toast(Relation rel, Oid toasterid, char cmethod,
+ 			compressed_val = new_val;
+ 	}
+ 
+-	if (VARSIZE_ANY(compressed_val) <= max_inline_size)
++	if (compressed_val != (Datum) 0 &&
++		VARSIZE_ANY(compressed_val) <= max_inline_size)
+ 		return compressed_val;
+ 
+ 	return jsonb_toaster_toast2(rel, toasterid, new_val, compressed_val,
+ 								max_inline_size, options);
+ 
+ 	return jsonx_toast_save_datum_ext(rel, toasterid, compressed_val,
+-									  NULL, options, NULL, false);
++									  NULL, options, NULL, NULL, false);
+ }
+ 
+ static struct varlena *
+@@ -3602,7 +3665,8 @@ jsonb_toaster_toast(Relation rel, Oid toasterid,
+ 
+ 	new_js = DatumGetJsonbPC(new_val, NULL /* FIXME alloca */, false);
+ 
+-	res = jsonb_toaster_save(rel, toasterid, new_js, max_inline_size, cmethod);
++	res = jsonb_toaster_save(rel, toasterid, new_js, max_inline_size,
++							 cmethod, options);
+ 
+ 	if (res == (Datum) 0)
+ 		/* Fallback to default TOAST */
+@@ -3631,7 +3695,7 @@ jsonb_toaster_update_toast(Relation rel, Oid toasterid,
+ 
+ 	new_js = DatumGetJsonbPC(new_val, NULL, false);
+ 	old_js = DatumGetJsonbPC(old_val, NULL, false);
+-	res = jsonb_toaster_cmp(rel, JsonRoot(new_js), JsonRoot(old_js), cmethod);
++	res = jsonb_toaster_cmp(rel, toasterid, JsonRoot(new_js), JsonRoot(old_js), cmethod);
+ 
+ 	jsonbFreeIterators();
+ 
+@@ -3649,7 +3713,7 @@ jsonb_toaster_copy_toast(Relation rel, Oid toasterid,
+ 	jsonbInitIterators();
+ 
+ 	new_js = DatumGetJsonbPC(new_val, NULL, false);
+-	res = jsonb_toaster_copy(rel, JsonRoot(new_js), cmethod, true);
++	res = jsonb_toaster_copy(rel, toasterid, JsonRoot(new_js), cmethod, true);
+ 
+ 	jsonbFreeIterators();
+ 
+@@ -3664,7 +3728,7 @@ jsonb_toaster_delete_toast(Datum val, bool is_speculative)
+ 	jsonbInitIterators();
+ 
+ 	js = DatumGetJsonbPC(val, NULL, false);
+-	jsonb_toaster_delete_recursive(NULL /* XXX rel */, JsonRoot(js), false);
++	jsonb_toaster_delete_recursive(NULL /* XXX rel */, JsonRoot(js), false, is_speculative);
+ 
+ 	jsonbFreeIterators();
+ }
+@@ -3753,6 +3817,17 @@ jsonb_toaster_handler(PG_FUNCTION_ARGS)
+ void
+ _PG_init(void)
+ {
++	DefineCustomBoolVariable("jsonb_toaster.toast_arrays",
++							 "TOAST arrays object into logical chunks.",
++							 NULL,
++							 &jsonb_toast_arrays,
++							 true,
++							 PGC_USERSET,
++							 0,
++							 NULL,
++							 NULL,
++							 NULL);
++
+ 	DefineCustomBoolVariable("jsonb_toaster.toast_fields",
+ 							 "TOAST jsonb object fields.",
+ 							 NULL,
+diff --git a/contrib/jsonb_toaster/jsonb_toaster.h b/contrib/jsonb_toaster/jsonb_toaster.h
+index 189973ccae..9dd1fb0159 100644
+--- a/contrib/jsonb_toaster/jsonb_toaster.h
++++ b/contrib/jsonb_toaster/jsonb_toaster.h
+@@ -134,7 +134,22 @@ typedef struct JsonxArray
+ 	/* JsonxArrayChunkPtr	chunk_ptrs[FLEXIBLE_ARRAY_MEMBER]; */
+ } JsonxArray;
+ 
+-#define JSONX_ARRAY_HDR_SIZE (JSONX_CUSTOM_PTR_HEADER_SIZE + offsetof(JsonxArray, chunk_offsets))
++#define JSONX_ARRAY_HDR_SIZE \
++	(JSONX_CUSTOM_PTR_HEADER_SIZE + offsetof(JsonxArray, chunk_offsets))
++
++#define JSONX_ARRAY_SIZE(n_chunks) \
++	(JSONX_ARRAY_HDR_SIZE + \
++	 (sizeof(JsonxArrayChunkOffset) + sizeof(JsonxArrayChunkPtr)) * (n_chunks))
++
++#define JSONX_ARRAY_CHUNK_PTRS(jxa) \
++	((JsonxArrayChunkPtr *) &(jxa)->chunk_offsets[(jxa)->n_chunks])
++
++typedef struct JsonxArrayChunkInfo
++{
++	Datum		jb;
++	JsonxArrayChunkOffset offset;
++	JsonxArrayChunkPtr ptr;
++} JsonxArrayChunkInfo;
+ 
+ extern JsonContainerOps jsonxaContainerOps;
+ extern void jsonxaInit(JsonContainerData *jc, Datum value);
+@@ -166,12 +181,9 @@ jsonx_toast_make_pointer_diff(Oid toasterid, struct varatt_external *ptr,
+ 							  int32 diff_offset, int32 diff_len,
+ 							  const void *diff_data);
+ 
+-extern Datum jsonx_toast_array_chunks(Relation rel, Oid toastrelid,
+-									  Oid toasterid, int options,
+-									  int n_elems, int n_chunks,
+-									  JsonxArrayChunkOffset *chunk_offsets,
+-									  JsonxArrayChunkPtr *chunk_ptrs,
+-									  Datum *chunk_jbs);
++extern struct varlena *
++jsonx_toast_make_pointer_array(Oid toasterid, int n_chunks, int inline_chunks_size,
++							   JsonxArray **p_array);
+ 
+ extern struct varlena *
+ jsonx_toast_wrap_array_into_pointer(Oid toasterid, JsonxArray *array,
+@@ -206,6 +218,18 @@ jsonxWriteToastPointer(StringInfo buffer, JsonbToastedContainerPointerData *ptr)
+ extern int
+ jsonxToastPointerSize(JsonbToastedContainerPointerData *jbcptr_data);
+ 
++extern bool
++jsonb_toaster_save_array(Relation rel, Oid toasterid, JsonContainer *root,
++						 Size max_size, char cmethod, int options, Datum *res);
++
++extern void jsonxa_toaster_delete(JsonContainer *jc, bool is_speculative);
++extern Datum jsonxa_toaster_copy(Relation rel, Oid toasterid,
++								 JsonContainer *jc, char cmethod);
++extern Datum jsonxa_toaster_cmp(Relation rel, Oid toasterid,
++								JsonContainer *new_jc,
++								JsonContainer *old_jc, char cmethod);
++
++
+ /*
+  * Support for de-TOASTing toasted value iteratively. "need" is a pointer
+  * between the beginning and end of iterator's ToastBuffer. The marco
+diff --git a/contrib/jsonb_toaster/sql/jsonb_toaster.sql b/contrib/jsonb_toaster/sql/jsonb_toaster.sql
+index 33a1941b22..2fcc96acf9 100644
+--- a/contrib/jsonb_toaster/sql/jsonb_toaster.sql
++++ b/contrib/jsonb_toaster/sql/jsonb_toaster.sql
+@@ -93,6 +93,15 @@ select id, (select count(*) from jsonb_array_elements(js)) from test_jsonxa_arr
+ select id, js -> 0 from test_jsonxa_arr order by id;
+ select id, js -> 100 from test_jsonxa_arr order by id;
+ 
++update test_jsonxa_arr set js = json_modify(js, set '$[LAST+1]' = '0') where id = 10;
++select pg_column_size(js) from test_jsonxa_arr where id = 10;
++update test_jsonxa_arr set js = json_modify(js, set '$[LAST+1]' = '0') where id = 10;
++select pg_column_size(js) from test_jsonxa_arr where id = 10;
++update test_jsonxa_arr set js = json_modify(js, set '$[LAST+1]' = '0') where id = 10;
++select pg_column_size(js) from test_jsonxa_arr where id = 10;
++update test_jsonxa_arr set js = json_modify(js, set '$[LAST+1]' = '0') where id = 10;
++select pg_column_size(js) from test_jsonxa_arr where id = 10;
++
+ update test_jsonxa_arr set js = json_modify(js, set '$[0 to 3]' = '0');
+ select id, json_query(js, '$[0 to 10]' with wrapper) from test_jsonxa_arr order by id;
+ 
+@@ -108,6 +117,12 @@ select id, json_query(js, '$[95 to 105, 495 to 505, 995 to 1005]' with wrapper)
+ update test_jsonxa_arr set js = json_modify(js, insert '$[1000003 to 1000005]' = '0');
+ select id, json_query(js, '$[1000000 to 1000010]' with wrapper) from test_jsonxa_arr order by id;
+ 
++truncate test_jsonxa_arr;
++
++insert into test_jsonxa_arr
++select i, (select jsonb_agg(j) from generate_series(1, (2 ^ i)::int) j)
++from generate_series(7, 20) i;
++
+ update test_jsonxa_arr set js = json_modify(js, remove '$[0 to 10]');
+ select id, json_query(js, '$[0 to 20]' with wrapper) from test_jsonxa_arr order by id;
+ 
+@@ -116,3 +131,19 @@ select id, json_query(js, '$[0 to 30]' with wrapper) from test_jsonxa_arr order
+ 
+ update test_jsonxa_arr set js = json_modify(js, remove '$[30 to 100000]');
+ select id, json_query(js, '$[0 to 40]' with wrapper) from test_jsonxa_arr order by id;
++
++-- test vacuum full
++truncate test_jsonxa_arr;
++
++insert into test_jsonxa_arr
++select i, (select jsonb_agg(j) from generate_series(1, (2 ^ i)::int) j)
++from generate_series(7, 20) i;
++
++update test_jsonxa_arr set js = json_modify(js, set '$[1, 101, 201, 301, 401, 501, 1001, 1501, 2001, 3001, 5001]' = '0');
++
++select format('vacuum full pg_toast.pg_toast_%s', 'test_jsonxa_arr'::regclass::oid)
++\gexec
++
++vacuum full test_jsonxa_arr;
++
++select id, json_query(js, '$[0 to 2, 100 to 102, 200 to 202, 300 to 302, 400 to 402, 500 to 502, 1000 to 1002, 1500 to 1502, 2000 to 2002, 3000 to 3002, 5000 to 5002]' with wrapper) from test_jsonxa_arr order by id;
+diff --git a/src/backend/utils/adt/jsonpath_exec.c b/src/backend/utils/adt/jsonpath_exec.c
+index ed17dcf26a..2481d42a52 100644
+--- a/src/backend/utils/adt/jsonpath_exec.c
++++ b/src/backend/utils/adt/jsonpath_exec.c
+@@ -995,10 +995,14 @@ mutateArray(JsonPathExecContext *cxt, JsonPathItem *jsp,
+ 				mutateItem(cxt, jsp, &mut->mutator, unwrapElements, false);
+ 
+ 			index++;
++
++			if (ranges && index > max_index)
++				break;
+ 		}
+ 	}
+ 
+-	if (!jsp && cxt->update.onMissing == JSTB_CREATE &&
++	if (!jsp && ranges && index <= max_index &&
++		cxt->update.onMissing == JSTB_CREATE &&
+ 		(cxt->update.value || cxt->update.onNull == JSTB_NULL))
+ 	{
+ 		JsonbValue	jbv_null;
+-- 
+2.43.0
+

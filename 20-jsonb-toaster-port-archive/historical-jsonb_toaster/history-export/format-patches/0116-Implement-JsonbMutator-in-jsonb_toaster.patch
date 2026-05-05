@@ -1,0 +1,1942 @@
+From 5ea4a81aa5c6e355d6f486950b9dcf6903ae22a4 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Fri, 10 Jun 2022 16:00:52 +0300
+Subject: [PATCH 116/127] Implement JsonbMutator in jsonb_toaster
+
+---
+ .../jsonb_toaster/expected/jsonb_toaster.out  | 107 +++-
+ contrib/jsonb_toaster/jsonb_toaster.c         | 537 +++++++++++++++++-
+ contrib/jsonb_toaster/sql/jsonb_toaster.sql   |  16 +-
+ src/backend/utils/adt/json_generic.c          | 422 ++++++++++++++
+ src/backend/utils/adt/jsonb_util.c            |   8 +-
+ src/backend/utils/adt/jsonpath_exec.c         | 380 +++----------
+ src/include/utils/json_generic.h              |  77 +++
+ src/include/utils/jsonb.h                     |   2 +
+ src/test/regress/expected/jsonb_jsonpath.out  |  18 +-
+ src/test/regress/expected/jsonb_sqljson.out   |  26 +-
+ 10 files changed, 1270 insertions(+), 323 deletions(-)
+
+diff --git a/contrib/jsonb_toaster/expected/jsonb_toaster.out b/contrib/jsonb_toaster/expected/jsonb_toaster.out
+index 4b26765573..1eb1d9c634 100644
+--- a/contrib/jsonb_toaster/expected/jsonb_toaster.out
++++ b/contrib/jsonb_toaster/expected/jsonb_toaster.out
+@@ -129,7 +129,8 @@ select
+   j id,
+   jsonb_build_object(
+      'a', jsonb_agg(repeat('a', pow(2, 6 + i)::int)),
+-     'b', 'foo'
++     'b', 'foo',
++     'c', jsonb_agg(jsonb_build_object('a', repeat('a', pow(2, 6 + i)::int), 'b', 1))
+   ) js
+ from
+   generate_series(0, 19) j,
+@@ -240,3 +241,107 @@ select id, js->'a'->>0 from test_jsonbz_arr order by id;
+  19 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+ (20 rows)
+ 
++update test_jsonbz_arr set js = jsonb_set(js, '{c,0,a}', to_jsonb(repeat('b', 64)));
++select id, js->'c'->0->>'a' from test_jsonbz_arr order by id;
++ id |                             ?column?                             
++----+------------------------------------------------------------------
++  0 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  1 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  2 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  3 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  4 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  5 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  6 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  7 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  8 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  9 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 10 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 11 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 12 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 13 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 14 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 15 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 16 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 17 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 18 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 19 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++(20 rows)
++
++update test_jsonbz_arr set js = jsonb_set(js, '{c,0,a}', to_jsonb(repeat('c', 64)));
++select id, js->'c'->0->>'a' from test_jsonbz_arr order by id;
++ id |                             ?column?                             
++----+------------------------------------------------------------------
++  0 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  1 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  2 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  3 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  4 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  5 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  6 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  7 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  8 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  9 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 10 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 11 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 12 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 13 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 14 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 15 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 16 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 17 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 18 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 19 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++(20 rows)
++
++update test_jsonbz_arr set js = jsonb_set(js, '{c,0,a}', to_jsonb(repeat('d', 65)));
++select id, js->'c'->0->>'a' from test_jsonbz_arr order by id;
++ id |                             ?column?                              
++----+-------------------------------------------------------------------
++  0 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  1 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  2 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  3 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  4 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  5 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  6 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  7 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  8 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  9 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 10 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 11 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 12 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 13 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 14 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 15 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 16 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 17 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 18 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 19 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++(20 rows)
++
++update test_jsonbz_arr set js = jsonb_set(js, '{c,0,a}', to_jsonb(repeat('e', 65)));
++select id, js->'c'->0->>'a' from test_jsonbz_arr order by id;
++ id |                             ?column?                              
++----+-------------------------------------------------------------------
++  0 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  1 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  2 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  3 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  4 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  5 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  6 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  7 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  8 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  9 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 10 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 11 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 12 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 13 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 14 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 15 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 16 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 17 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 18 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 19 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++(20 rows)
++
+diff --git a/contrib/jsonb_toaster/jsonb_toaster.c b/contrib/jsonb_toaster/jsonb_toaster.c
+index 2a34808f7f..fdb0eaf89e 100644
+--- a/contrib/jsonb_toaster/jsonb_toaster.c
++++ b/contrib/jsonb_toaster/jsonb_toaster.c
+@@ -1114,7 +1114,9 @@ estimateJsonbValueSize(const JsonbValue *jbv)
+ }
+ 
+ static bool
+-JsonContainerIsToasted(JsonContainer *jc, JsonbToastedContainerPointerData *jbcptr)
++JsonContainerIsToastedExt(JsonContainer *jc,
++						  JsonbToastedContainerPointerData *jbcptr,
++						  bool root_only)
+ {
+ 	if (jc->ops == &jsonbzContainerOps)
+ 	{
+@@ -1122,7 +1124,7 @@ JsonContainerIsToasted(JsonContainer *jc, JsonbToastedContainerPointerData *jbcp
+ 		FetchDatumIterator fetch_iter = cjb->iter->fetch_datum_iterator;
+ 
+ 		if (fetch_iter->toast_pointer.va_rawsize > 0 &&
+-			cjb->offset == offsetof(JsonbDatum, root))
++			(!root_only || cjb->offset == offsetof(JsonbDatum, root)))
+ 		{
+ 			if (jbcptr)
+ 				jsonxInitToastedContainerPointer(jbcptr,
+@@ -1138,7 +1140,7 @@ JsonContainerIsToasted(JsonContainer *jc, JsonbToastedContainerPointerData *jbcp
+ 		CompressedJsonx *cjb = jsonxzGetCompressedJsonx(jc);
+ 		JsonxFetchDatumIterator fetch_iter = cjb->iter->fetch_datum_iterator;
+ 
+-		if (cjb->offset != offsetof(JsonbDatum, root))
++		if (root_only && cjb->offset != offsetof(JsonbDatum, root))
+ 			return false;
+ 
+ 		if (jsonxInitToastedContainerPointerFromIterator(fetch_iter, jbcptr, cjb->offset))
+@@ -1160,6 +1162,12 @@ JsonContainerIsToasted(JsonContainer *jc, JsonbToastedContainerPointerData *jbcp
+ 	return false;
+ }
+ 
++static bool
++JsonContainerIsToasted(JsonContainer *jc, JsonbToastedContainerPointerData *jbcptr)
++{
++	return JsonContainerIsToastedExt(jc, jbcptr, true);
++}
++
+ static bool
+ JsonContainerIsCompressed(JsonContainer *jc,
+ 						  JsonbCompressedContainerData *jbcptr)
+@@ -2346,6 +2354,521 @@ jsonxSetObjectKey(JsonContainer *jc,
+ 								   st, level, newval, op_type);
+ }
+ 
++typedef struct JsonxMutatorRoot
++{
++	JsonContainer *container;
++	JsonbToastedContainerPointerData jbcptr;
++	struct
++	{
++		const void *val;
++		int			offset;
++		int			len;
++	}			diff;
++	bool		toasted;
++} JsonxMutatorRoot;
++
++typedef struct JsonxMutator JsonxMutator;
++
++typedef struct JsonxMutatorCommon
++{
++	JsonxMutator *parent;
++	JsonxMutatorRoot *root;
++	JsonContainer *container;
++	JsonbToastedContainerPointerData jbcptr;
++	JsonFieldPtr ptr;
++	bool		inplace;
++} JsonxMutatorCommon;
++
++struct JsonxMutator
++{
++	union
++	{
++		JsonMutator	common;
++		JsonObjectMutator object;
++		JsonArrayMutator array;
++	}			mutator;
++
++	JsonxMutatorCommon jx;
++
++	union
++	{
++		JsonObjectMutator *obj;
++		JsonArrayMutator *arr;
++		JsonMutator  *mut;
++	}			generic;
++
++	union
++	{
++		JsonValue	key;
++		//int			index;
++	}			current;
++};
++
++static JsonContainer *
++jsonxMutatorMakeDiff(JsonxMutatorRoot *jxroot)
++{
++	Datum		toast_diff = PointerGetDatum(
++		jsonx_toast_make_pointer_diff(jxroot->container->toasterid, //jxroot->jbcptr.toasterid,
++									  &jxroot->jbcptr.ptr,
++									  jxroot->jbcptr.compressed_chunks,
++									  jxroot->diff.offset,
++									  jxroot->diff.len, jxroot->diff.val));
++
++	return jsonxzInitContainerFromDatum(jxroot->container, toast_diff);
++}
++
++static void
++jsonxMutatorCopyCurrent(JsonMutator *dst, JsonMutator *src)
++{
++	dst->cur_exists = src->cur_exists;
++
++	if (dst->cur_exists)
++		dst->cur_val = src->cur_val;
++}
++
++static JsonContainer *
++jsonxMutatorSwitchToGeneric(JsonxMutator *jxmut, JsonMutator **pgeneric)
++{
++	if (!jxmut->generic.mut)
++	{
++		JsonMutator *parent_generic = NULL;
++
++		if (jxmut->jx.parent)
++			jxmut->jx.container = jsonxMutatorSwitchToGeneric(jxmut->jx.parent, &parent_generic);
++		else if (jxmut->jx.root->diff.val)
++			jxmut->jx.container = jsonxMutatorMakeDiff(jxmut->jx.root);
++
++		if (jxmut->mutator.common.cur_key)
++		{
++			if (parent_generic)
++				jxmut->generic.obj = JsonObjectMutatorOpen(parent_generic);
++			else
++				jxmut->generic.obj = JsonObjectMutatorInitGeneric(jxmut->jx.container, NULL);
++
++			if (jxmut->current.key.type == jbvString) // FIXME initialization check
++			{
++				JsonObjectMutatorFindKey(jxmut->generic.obj, &jxmut->current.key);
++				jxmut->generic.obj->mutator.cur_exists = jxmut->mutator.common.cur_exists;
++
++				jsonxMutatorCopyCurrent(&jxmut->mutator.common,
++										&jxmut->generic.obj->mutator);
++			}
++		}
++		else
++		{
++			if (parent_generic)
++				jxmut->generic.arr = JsonArrayMutatorOpen(parent_generic);
++			else
++				jxmut->generic.arr = JsonArrayMutatorInitGeneric(jxmut->jx.container, NULL);
++
++			if (jxmut->mutator.array.cur_index >= 0)
++			{
++				JsonArrayMutatorFindElement(jxmut->generic.arr, jxmut->mutator.array.cur_index);
++				jxmut->generic.arr->mutator.cur_exists = jxmut->mutator.common.cur_exists;
++
++				jsonxMutatorCopyCurrent(&jxmut->mutator.common,
++										&jxmut->generic.arr->mutator);
++				jxmut->mutator.array.cur_index = jxmut->generic.arr->cur_index;
++			}
++		}
++	}
++
++	if (pgeneric)
++		*pgeneric = jxmut->generic.mut;
++
++	return jxmut->generic.mut->cur_exists &&
++			jxmut->generic.mut->cur_val.type == jbvBinary ?
++		jxmut->generic.mut->cur_val.val.binary.data : NULL;
++}
++
++static bool
++jsonxMutatorReplaceCurrentInplace(JsonxMutator *jxmut, JsonbValue *new_val)
++{
++	JsonValue	new_val_buf;
++	JsonxMutatorRoot *root = jxmut->jx.root;
++	const void *val;
++	int			len;
++
++	if (!new_val || !jxmut->mutator.common.cur_exists || !jxmut->jx.inplace || root->diff.val)
++		return false;
++
++	if (root->jbcptr.tail_size > 0)
++	{
++		JsonxPointerDiff diff;
++
++		memcpy(&diff, root->jbcptr.tail_data, offsetof(JsonxPointerDiff, data));
++
++		if (jxmut->jx.ptr.offset != diff.offset)
++			return false;
++	}
++
++	if (new_val->type == jbvBinary &&
++		JsonContainerIsScalar(new_val->val.binary.data))
++		new_val = JsonExtractScalar(new_val->val.binary.data, &new_val_buf);
++
++	if (!isValueReplacable(&jxmut->mutator.common.cur_val, new_val))
++		return false;
++
++	switch (new_val->type)
++	{
++		case jbvString:
++			val = new_val->val.string.val;
++			len = new_val->val.string.len;
++			break;
++
++		case jbvNumeric:
++			val = new_val->val.numeric;
++			len = VARSIZE_ANY(new_val->val.numeric);
++			break;
++
++		case jbvBinary:
++			Assert(new_val->val.binary.data->ops == &jsonbContainerOps);
++			val = JsonContainerDataPtr(new_val->val.binary.data);
++			len = new_val->val.binary.data->len;
++			break;
++
++		default:
++			return false;
++	}
++
++	root->diff.val = val;
++	root->diff.len = len;
++	root->diff.offset = jxmut->jx.ptr.offset;
++
++	return true;
++}
++
++static JsonValue *
++jsonxMutatorReplaceCurrent(JsonMutator *mut, JsonbValue *val)
++{
++	JsonxMutator *jxmut = (JsonxMutator *) mut;
++
++	if (!jxmut->generic.mut &&
++		jsonxMutatorReplaceCurrentInplace(jxmut, val))
++		return NULL;
++
++	jsonxMutatorSwitchToGeneric(jxmut, NULL);
++
++	return jxmut->generic.mut->replace(jxmut->generic.mut, val);
++}
++
++static void
++jsonxObjectMutatorInsert(JsonObjectMutator *mut, JsonbValue *key, JsonbValue *val)
++{
++	JsonxMutator *jxmut = (JsonxMutator *) mut;
++
++	jsonxMutatorSwitchToGeneric(jxmut, NULL);
++	JsonObjectMutatorInsert(jxmut->generic.obj, key, val);
++}
++
++static void
++jsonxArrayMutatorInsert(JsonArrayMutator *mut, JsonbValue *val)
++{
++	JsonxMutator *jxmut = (JsonxMutator *) mut;
++
++	jsonxMutatorSwitchToGeneric(jxmut, NULL);
++	JsonArrayMutatorInsert(jxmut->generic.arr, val);
++}
++
++static bool
++jsonxObjectMutatorNext(JsonObjectMutator *mut, JsonbValue *key)
++{
++	JsonxMutator *jxmut = (JsonxMutator *) mut;
++	bool		res;
++
++	jsonxMutatorSwitchToGeneric(jxmut, NULL);
++
++	res = JsonObjectMutatorNext(jxmut->generic.obj, key);
++
++	jsonxMutatorCopyCurrent(&jxmut->mutator.common,
++							jxmut->generic.mut);
++
++	return res;
++}
++
++static bool
++jsonxArrayMutatorNext(JsonArrayMutator *mut)
++{
++	JsonxMutator *jxmut = (JsonxMutator *) mut;
++	bool		res;
++
++	jsonxMutatorSwitchToGeneric(jxmut, NULL);
++
++	res = JsonArrayMutatorNext(jxmut->generic.arr);
++
++	jsonxMutatorCopyCurrent(&jxmut->mutator.common, jxmut->generic.mut);
++	jxmut->mutator.array.cur_index = jxmut->generic.arr->cur_index;
++
++	return res;
++}
++
++static bool
++jsonxMutatorFind(JsonxMutator *jmut, JsonbValue *key, int index)
++{
++	JsonMutator *mut = (JsonMutator *) jmut;
++	JsonxMutatorCommon *jxmut = &jmut->jx;
++	JsonxMutatorRoot *root = jxmut->root;
++	bool		res;
++
++	if (!jmut->generic.mut &&
++		jsonb_inplace_updates &&
++		root->toasted && !root->diff.val &&
++		(!root->jbcptr.tail_data || root->jbcptr.has_diff))
++	{
++		JsonFieldPtr ptr = {0};
++		JsonValue  *old_val;
++
++		if (key)
++			old_val = JsonFindKeyPtrInObject(jxmut->container,
++										     key->val.string.val,
++										     key->val.string.len,
++										     &mut->cur_val, &ptr);
++		else
++		{
++			old_val = JsonGetArrayElementPtr(jxmut->container, index, &ptr);
++
++			if (old_val)
++				mut->cur_val = *old_val;
++		}
++
++		if (ptr.offset)
++		{
++			ptr.offset += jxmut->jbcptr.container_offset;
++
++			mut->cur_exists = old_val != NULL;
++
++			if (key)
++				jmut->current.key = *key;
++			else
++				jmut->mutator.array.cur_index = index;
++
++			jxmut->ptr = ptr;
++			jxmut->inplace = mut->cur_exists;
++
++			return mut->cur_exists;
++		}
++
++		jxmut->inplace = false;
++	}
++
++	jsonxMutatorSwitchToGeneric(jmut, NULL);
++
++	if (key)
++		res = JsonObjectMutatorFindKey(jmut->generic.obj, key);
++	else
++		res = JsonArrayMutatorFindElement(jmut->generic.arr, index);
++
++	jsonxMutatorCopyCurrent(mut, jmut->generic.mut);
++
++	if (key)
++		jmut->current.key = *key;
++	else
++		jmut->mutator.array.cur_index = jmut->generic.arr->cur_index;
++
++	return res;
++}
++
++static bool
++jsonxObjectMutatorFindKey(JsonObjectMutator *mut, JsonbValue *key)
++{
++	return jsonxMutatorFind((JsonxMutator *) mut, key, 0);
++}
++
++static bool
++jsonxArrayMutatorFindIndex(JsonArrayMutator *mut, int index)
++{
++	return jsonxMutatorFind((JsonxMutator *) mut, NULL, index);
++}
++
++static void
++jsonxArrayMutatorFindLast(JsonArrayMutator *mut)
++{
++	JsonxMutator *jxmut = (JsonxMutator *) mut;
++
++	jsonxMutatorSwitchToGeneric(jxmut, NULL);
++	JsonArrayMutatorFindLast(jxmut->generic.arr);
++	jsonxMutatorCopyCurrent(&jxmut->mutator.common, jxmut->generic.mut);
++}
++
++static JsonValue *
++jsonxMutatorGetDiffValue(JsonxMutatorCommon *jxmut)
++{
++	JsonValue   *jbv = palloc(sizeof(*jbv));
++
++	if (jxmut->root->diff.val)
++	{
++		Assert(jxmut->root->toasted);
++		JsonValueInitBinary(jbv, jsonxMutatorMakeDiff(jxmut->root));
++	}
++	else
++		JsonValueInitBinary(jbv, jxmut->container);
++
++	return jbv;
++}
++
++static JsonValue *
++jsonxMutatorClose(JsonxMutator *jxmut, bool is_object)
++{
++	JsonValue *res;
++
++	if (jxmut->generic.mut)
++	{
++		if (is_object)
++			res = JsonObjectMutatorClose(jxmut->generic.obj);
++		else
++			res = JsonArrayMutatorClose(jxmut->generic.arr);
++	}
++	else if (!jxmut->jx.parent)
++		res = jsonxMutatorGetDiffValue(&jxmut->jx);
++	else
++		res = NULL;
++
++	if (jxmut->mutator.common.parent)
++	{
++		Assert(res);
++		JsonMutatorReplaceCurrent(jxmut->mutator.common.parent, res);
++	}
++
++	return res;
++}
++
++static JsonValue *
++jsonxObjectMutatorClose(JsonObjectMutator *mut)
++{
++	return jsonxMutatorClose((JsonxMutator *) mut, true);
++}
++
++static JsonValue *
++jsonxArrayMutatorClose(JsonArrayMutator *mut)
++{
++	return jsonxMutatorClose((JsonxMutator *) mut, false);
++}
++
++static JsonArrayMutator *jsonxArrayMutatorInit(JsonContainer *jc, JsonMutator *parent);
++static JsonObjectMutator *jsonxObjectMutatorInit(JsonContainer *jc, JsonMutator *parent);
++static JsonxMutator *jsonxMutatorInitExt(JsonContainer *jc, JsonxMutator *jxparent, JsonMutator *parent);
++
++static JsonObjectMutator *
++jsonxObjectMutatorOpen(JsonMutator *mut)
++{
++	JsonxMutator *jxmut = (JsonxMutator *) mut;
++	JsonContainer *jc;
++
++	if (mut->cur_exists && mut->cur_val.type != jbvBinary)
++	{
++		Assert(mut->cur_val.type != jbvObject);
++		elog(ERROR, "invalid jsonb object value type: %d", mut->cur_val.type);
++	}
++
++	if (jxmut->generic.mut)
++		return JsonObjectMutatorOpen(jxmut->generic.mut);
++
++	jc = mut->cur_exists ? mut->cur_val.val.binary.data : NULL;
++
++	if (jc && jc->ops->initObjectMutator == jsonxObjectMutatorInit)
++		return &jsonxMutatorInitExt(jc, jxmut, NULL)->mutator.object;
++
++	return JsonObjectMutatorInit(jc, mut);
++}
++
++static JsonArrayMutator *
++jsonxArrayMutatorOpen(JsonMutator *mut)
++{
++	JsonxMutator *jxmut = (JsonxMutator *) mut;
++	JsonContainer *jc;
++
++	if (mut->cur_exists && mut->cur_val.type != jbvBinary)
++	{
++		Assert(mut->cur_val.type != jbvArray);
++		elog(ERROR, "invalid jsonb array value type: %d", mut->cur_val.type);
++	}
++
++	if (jxmut->generic.mut)
++		return JsonArrayMutatorOpen(jxmut->generic.mut);
++
++	jc = mut->cur_exists ? mut->cur_val.val.binary.data : NULL;
++
++	if (jc && jc->ops->initArrayMutator == jsonxArrayMutatorInit)
++		return &jsonxMutatorInitExt(jc, jxmut, NULL)->mutator.array;
++
++	return JsonArrayMutatorInit(jc, mut);
++}
++
++static JsonxMutator *
++jsonxMutatorInitExt(JsonbContainer *jc, JsonxMutator *jxparent, JsonMutator *parent)
++{
++	JsonxMutator *mut = palloc0(sizeof(*mut));
++	bool		is_object = JsonContainerIsObject(jc);
++	bool		toasted;
++
++	mut->mutator.common.parent = parent;
++	mut->mutator.common.type = is_object ? jbvObject : jbvArray;
++	mut->mutator.common.cur_key = is_object ? &mut->current.key : NULL;
++	mut->mutator.common.cur_exists = false;
++	mut->mutator.common.replace = jsonxMutatorReplaceCurrent;
++	mut->mutator.common.openObject = jsonxObjectMutatorOpen;
++	mut->mutator.common.openArray = jsonxArrayMutatorOpen;
++
++	if (is_object)
++	{
++		mut->mutator.object.next = jsonxObjectMutatorNext;
++		mut->mutator.object.find = jsonxObjectMutatorFindKey;
++		mut->mutator.object.insert = jsonxObjectMutatorInsert;
++		mut->mutator.object.close = jsonxObjectMutatorClose;
++	}
++	else
++	{
++		mut->mutator.array.next = jsonxArrayMutatorNext;
++		mut->mutator.array.find = jsonxArrayMutatorFindIndex;
++		mut->mutator.array.last = jsonxArrayMutatorFindLast;
++		mut->mutator.array.insert = jsonxArrayMutatorInsert;
++		mut->mutator.array.close = jsonxArrayMutatorClose;
++		mut->mutator.array.cur_index = -1;
++	}
++
++	toasted = JsonContainerIsToastedExt(jc, &mut->jx.jbcptr, !jxparent);
++
++	if (jxparent &&
++		(!toasted || memcmp(&jxparent->jx.root->jbcptr.ptr,
++							&mut->jx.jbcptr.ptr,
++							sizeof(struct varatt_external))))
++	{
++		Assert(!mut->mutator.common.parent);
++		mut->mutator.common.parent = (JsonMutator *) jxparent;
++		jxparent = NULL;
++		toasted = false;
++	}
++
++	mut->jx.parent = jxparent;
++
++	if (jxparent)
++		mut->jx.root = jxparent->jx.root;
++	else
++	{
++		mut->jx.root = palloc0(sizeof(*mut->jx.root));	// FIXME free
++		mut->jx.root->jbcptr = mut->jx.jbcptr;
++		mut->jx.root->container = jc;
++		mut->jx.root->toasted = toasted;
++	}
++
++	mut->jx.container = jc;
++	mut->generic.mut = NULL;
++
++	return mut;
++}
++
++static JsonObjectMutator *
++jsonxObjectMutatorInit(JsonContainer *jc, JsonMutator *parent)
++{
++	return &jsonxMutatorInitExt(jc, NULL, parent)->mutator.object;
++}
++
++static JsonArrayMutator *
++jsonxArrayMutatorInit(JsonContainer *jc, JsonMutator *parent)
++{
++	return &jsonxMutatorInitExt(jc, NULL, parent)->mutator.array;
++}
++
+ static JsonContainerOps
+ jsonxzContainerOps =
+ {
+@@ -2362,7 +2885,9 @@ jsonxzContainerOps =
+ 	jsonxzEncode,
+ 	jsonxSetPath,
+ 	jsonxSetObjectKey,
+-	jsonxSetArrayElement
++	jsonxSetArrayElement,
++	jsonxObjectMutatorInit,
++	jsonxArrayMutatorInit
+ };
+ 
+ static JsonContainerOps
+@@ -2381,7 +2906,9 @@ jsonxContainerOps =
+ 	jsonxEncode,
+ 	jsonxSetPath,
+ 	jsonxSetObjectKey,
+-	jsonxSetArrayElement
++	jsonxSetArrayElement,
++	jsonxObjectMutatorInit,
++	jsonxArrayMutatorInit
+ };
+ 
+ static JsonContainer *
+diff --git a/contrib/jsonb_toaster/sql/jsonb_toaster.sql b/contrib/jsonb_toaster/sql/jsonb_toaster.sql
+index 70ff111545..941932585b 100644
+--- a/contrib/jsonb_toaster/sql/jsonb_toaster.sql
++++ b/contrib/jsonb_toaster/sql/jsonb_toaster.sql
+@@ -37,7 +37,8 @@ select
+   j id,
+   jsonb_build_object(
+      'a', jsonb_agg(repeat('a', pow(2, 6 + i)::int)),
+-     'b', 'foo'
++     'b', 'foo',
++     'c', jsonb_agg(jsonb_build_object('a', repeat('a', pow(2, 6 + i)::int), 'b', 1))
+   ) js
+ from
+   generate_series(0, 19) j,
+@@ -56,3 +57,16 @@ select id, js->'a'->>0 from test_jsonbz_arr order by id;
+ 
+ update test_jsonbz_arr set js = jsonb_set(js, '{a,0}', to_jsonb(repeat('e', 65)));
+ select id, js->'a'->>0 from test_jsonbz_arr order by id;
++
++
++update test_jsonbz_arr set js = jsonb_set(js, '{c,0,a}', to_jsonb(repeat('b', 64)));
++select id, js->'c'->0->>'a' from test_jsonbz_arr order by id;
++
++update test_jsonbz_arr set js = jsonb_set(js, '{c,0,a}', to_jsonb(repeat('c', 64)));
++select id, js->'c'->0->>'a' from test_jsonbz_arr order by id;
++
++update test_jsonbz_arr set js = jsonb_set(js, '{c,0,a}', to_jsonb(repeat('d', 65)));
++select id, js->'c'->0->>'a' from test_jsonbz_arr order by id;
++
++update test_jsonbz_arr set js = jsonb_set(js, '{c,0,a}', to_jsonb(repeat('e', 65)));
++select id, js->'c'->0->>'a' from test_jsonbz_arr order by id;
+diff --git a/src/backend/utils/adt/json_generic.c b/src/backend/utils/adt/json_generic.c
+index 07c404b35c..7ab22e89d7 100644
+--- a/src/backend/utils/adt/json_generic.c
++++ b/src/backend/utils/adt/json_generic.c
+@@ -201,3 +201,425 @@ JsonCopyFlat(JsonContainer *jc)
+ 
+ 	return res;
+ }
++
++typedef struct JsonbMutatorCommon
++{
++	JsonbParseState **ps;
++	JsonbParseState *pstate;
++	JsonbIterator *iter;
++} JsonbMutatorCommon;
++
++typedef struct JsonbObjectMutator
++{
++	JsonObjectMutator mutator;
++	JsonbMutatorCommon common;
++	JsonbValue	cur_key;
++} JsonbObjectMutator;
++
++typedef struct JsonbArrayMutator
++{
++	JsonArrayMutator mutator;
++	JsonbMutatorCommon common;
++	int			cur_index;
++} JsonbArrayMutator;
++
++static JsonArrayMutator *
++JsonArrayMutatorInitGenericExt(JsonbContainer *jc, JsonbParseState **ps, JsonMutator *parent);
++
++static JsonObjectMutator *
++JsonObjectMutatorInitGenericExt(JsonbContainer *jc, JsonbParseState **ps, JsonMutator *parent);
++
++static JsonbValue *
++jsonbMutatorReplaceCurrent(JsonMutator *mut, JsonbValue *val)
++{
++	JsonbParseState **ps = mut->cur_key
++		? ((JsonbObjectMutator *) mut)->common.ps
++		: ((JsonbArrayMutator *) mut)->common.ps;
++
++	mut->cur_exists = false;
++
++	if (val)
++		return pushJsonbKeyValue(ps, mut->cur_key, val);
++	else
++		return NULL;
++}
++
++static void
++jsonbObjectMutatorInsert(JsonObjectMutator *mut, JsonbValue *key, JsonbValue *val)
++{
++	pushJsonbKeyValue(((JsonbObjectMutator *) mut)->common.ps, key, val);
++}
++
++static void
++jsonbArrayMutatorInsert(JsonArrayMutator *mut, JsonbValue *val)
++{
++	pushJsonbKeyValue(((JsonbArrayMutator *) mut)->common.ps, NULL, val);
++}
++
++static JsonObjectMutator *
++jsonbObjectMutatorOpen(JsonMutator *mut)
++{
++	JsonbContainer *jc = mut->cur_exists ? mut->cur_val.val.binary.data : NULL;
++	JsonbParseState **ps = mut->cur_key
++		? ((JsonbObjectMutator *) mut)->common.ps
++		: ((JsonbArrayMutator *) mut)->common.ps;
++
++	Assert(!mut->cur_exists || mut->cur_val.type == jbvBinary);
++
++	if (!jc || jc->ops->initObjectMutator == JsonObjectMutatorInitGeneric)
++	{
++		if (mut->cur_key)
++			pushJsonbValue(ps, WJB_KEY, mut->cur_key);
++
++		mut->cur_exists = false;
++
++		return JsonObjectMutatorInitGenericExt(jc, ps, NULL);
++	}
++
++	return JsonObjectMutatorInit(jc, mut);
++}
++
++static JsonArrayMutator *
++jsonbArrayMutatorOpen(JsonMutator *mut)
++{
++	JsonbContainer *jc = mut->cur_exists ? mut->cur_val.val.binary.data : NULL;
++	JsonbParseState **ps = mut->cur_key
++		? ((JsonbObjectMutator *) mut)->common.ps
++		: ((JsonbArrayMutator *) mut)->common.ps;
++
++	if (mut->cur_exists && mut->cur_val.type != jbvBinary)
++	{
++		Assert(mut->cur_val.type != jbvArray);
++		elog(ERROR, "invalid jsonb array value type: %d", mut->cur_val.type);
++	}
++
++	if (!jc || jc->ops->initArrayMutator == JsonArrayMutatorInitGeneric)
++	{
++		mut->cur_exists = false;
++
++		if (mut->cur_key)
++			pushJsonbValue(ps, WJB_KEY, mut->cur_key);
++
++		return JsonArrayMutatorInitGenericExt(jc, ps, NULL);
++	}
++
++	return JsonArrayMutatorInit(jc, mut);
++}
++
++static JsonbValue *
++jsonbRootMutatorReplaceCurrent(JsonMutator *mut, JsonbValue *val)
++{
++	mut->cur_exists = val != NULL;
++
++	if (val)
++	{
++		JsonbParseState *ps = NULL;
++
++		mut->cur_val = *val;
++
++		return pushJsonbKeyValue(&ps, NULL, val);
++	}
++	else
++	{
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_PARAMETER_VALUE), /* XXX */
++				 errmsg("cannor remove root jsonb value")));
++
++		return NULL;
++	}
++}
++
++static JsonObjectMutator *
++jsonbRootObjectMutatorOpen(JsonMutator *mut)
++{
++	Assert(mut->cur_exists);
++
++	if (mut->cur_val.type != jbvBinary)
++	{
++		Assert(mut->cur_val.type != jbvObject);
++		elog(ERROR, "invalid jsonb object value type: %d", mut->cur_val.type);
++	}
++
++	return JsonObjectMutatorInit(mut->cur_val.val.binary.data, mut);
++}
++
++static JsonArrayMutator *
++jsonbRootArrayMutatorOpen(JsonMutator *mut)
++{
++	Assert(mut->cur_exists);
++
++	if (mut->cur_val.type != jbvBinary)
++	{
++		Assert(mut->cur_val.type != jbvArray);
++		elog(ERROR, "invalid jsonb array value type: %d", mut->cur_val.type);
++	}
++
++	return JsonArrayMutatorInit(mut->cur_val.val.binary.data, mut);
++}
++
++JsonMutator *
++JsonMutatorInit(JsonValue *jbv)
++{
++	JsonMutator *mutator = palloc0(sizeof(*mutator));
++
++	mutator->parent = NULL;
++	mutator->type = JsonbType(jbv);
++	mutator->cur_val = *jbv;
++	mutator->cur_key = NULL;
++	mutator->cur_exists = true;
++	mutator->replace = jsonbRootMutatorReplaceCurrent;
++	mutator->openObject = jsonbRootObjectMutatorOpen;
++	mutator->openArray = jsonbRootArrayMutatorOpen;
++
++	return mutator;
++}
++
++static bool
++jsonbObjectMutatorNext(JsonObjectMutator *mut, JsonbValue *key)
++{
++	JsonbObjectMutator *jbmut = (JsonbObjectMutator *) mut;
++	JsonbIteratorToken tok;
++
++	if (mut->mutator.cur_exists)
++		pushJsonbKeyValue(jbmut->common.ps, &jbmut->cur_key, &mut->mutator.cur_val);
++
++	tok = JsonbIteratorNext(&jbmut->common.iter, &jbmut->cur_key, true);
++
++	if (tok != WJB_KEY)
++	{
++		Assert(tok == WJB_END_OBJECT);
++		tok = JsonbIteratorNext(&jbmut->common.iter, &jbmut->cur_key, true);
++		Assert(tok == WJB_DONE);
++
++		jbmut->common.iter = NULL;
++		mut->mutator.cur_exists = false;
++
++		return false;
++	}
++
++	tok = JsonbIteratorNext(&jbmut->common.iter, &mut->mutator.cur_val, true);
++	Assert(tok == WJB_VALUE);
++
++	mut->mutator.cur_exists = true;
++	*key = jbmut->cur_key;
++
++	return true;
++}
++
++static bool
++jsonbArrayMutatorNext(JsonArrayMutator *mut)
++{
++	JsonbArrayMutator *jbmut = (JsonbArrayMutator *) mut;
++	JsonbIteratorToken tok;
++
++	if (!jbmut->common.iter)
++		return false;
++
++	if (mut->mutator.cur_exists)
++		pushJsonbKeyValue(jbmut->common.ps, NULL, &mut->mutator.cur_val);
++
++	mut->cur_index++;
++
++	tok = JsonbIteratorNext(&jbmut->common.iter, &mut->mutator.cur_val, true);
++
++	if (tok != WJB_ELEM)
++	{
++		Assert(tok == WJB_END_ARRAY);
++		tok = JsonbIteratorNext(&jbmut->common.iter, &mut->mutator.cur_val, true);
++		Assert(tok == WJB_DONE);
++
++		jbmut->common.iter = NULL;
++		mut->mutator.cur_exists = false;
++
++		return false;
++	}
++
++	mut->mutator.cur_exists = true;
++
++	return true;
++}
++
++static bool
++jsonbObjectMutatorFindKey(JsonObjectMutator *mut, JsonbValue *key)
++{
++	JsonbObjectMutator *jbmut = (JsonbObjectMutator *) mut;
++	JsonbValue	jbv_key;
++
++	while (jsonbObjectMutatorNext(mut, &jbv_key))
++	{
++		int			cmp = lengthCompareJsonbString(jbv_key.val.string.val,
++												   jbv_key.val.string.len,
++												   key->val.string.val,
++												   key->val.string.len);
++		if (!cmp)
++			return true;
++	}
++
++	jbmut->cur_key = *key;
++	mut->mutator.cur_exists = false;
++
++	return false;
++}
++
++static bool
++jsonbArrayMutatorFind(JsonArrayMutator *mut, int index)
++{
++	if (mut->cur_index > index)
++		return false;
++
++	while (mut->cur_index < index)
++	{
++		if (!JsonArrayMutatorNext(mut))
++			return false;
++	}
++
++	return true;
++}
++
++static void
++jsonbArrayMutatorFindLast(JsonArrayMutator *mut)
++{
++	while (JsonArrayMutatorNext(mut))
++		continue;
++}
++
++static JsonbValue *
++jsonbObjectMutatorClose(JsonObjectMutator *mut)
++{
++	JsonbObjectMutator *jbmut = (JsonbObjectMutator *) mut;
++	JsonbValue *res;
++
++	if (mut->mutator.cur_exists)
++	{
++		pushJsonbKeyValue(jbmut->common.ps, &jbmut->cur_key, &mut->mutator.cur_val);
++		mut->mutator.cur_exists = false;
++	}
++
++	if (jbmut->common.iter)
++		while (jsonbObjectMutatorNext(mut, &jbmut->cur_key))
++			continue;
++
++	res = pushJsonbValue(jbmut->common.ps, WJB_END_OBJECT, NULL);
++
++	if (mut->mutator.parent)
++		JsonMutatorReplaceCurrent(mut->mutator.parent, res);
++
++	return res;
++}
++
++static JsonbValue *
++jsonbArrayMutatorClose(JsonArrayMutator *mut)
++{
++	JsonbArrayMutator *jbmut = (JsonbArrayMutator *) mut;
++	JsonbValue *res;
++
++	if (mut->mutator.cur_exists)
++	{
++		pushJsonbKeyValue(jbmut->common.ps, NULL, &mut->mutator.cur_val);
++		mut->mutator.cur_exists = false;
++	}
++
++	if (jbmut->common.iter)
++		while (jsonbArrayMutatorNext(mut))
++			continue;
++
++	res = pushJsonbValue(jbmut->common.ps, WJB_END_ARRAY, NULL);
++
++	if (mut->mutator.parent)
++		JsonMutatorReplaceCurrent(mut->mutator.parent, res);
++
++	return res;
++}
++
++static JsonObjectMutator *
++JsonObjectMutatorInitGenericExt(JsonbContainer *jc, JsonbParseState **ps,
++								JsonMutator *parent)
++{
++	JsonbObjectMutator *mut = palloc0(sizeof(*mut));
++
++	mut->mutator.mutator.parent = parent;
++	mut->mutator.mutator.type = jbvObject;
++	mut->mutator.mutator.cur_key = &mut->cur_key;
++	mut->mutator.mutator.cur_exists = false;
++	mut->mutator.mutator.replace = jsonbMutatorReplaceCurrent;
++	mut->mutator.mutator.openObject = jsonbObjectMutatorOpen;
++	mut->mutator.mutator.openArray = jsonbArrayMutatorOpen;
++
++	mut->mutator.next = jsonbObjectMutatorNext;
++	mut->mutator.find = jsonbObjectMutatorFindKey;
++	mut->mutator.insert = jsonbObjectMutatorInsert;
++	mut->mutator.close = jsonbObjectMutatorClose;
++
++	if (!ps)
++		ps = &mut->common.pstate;
++
++	mut->common.ps = ps;
++	mut->common.iter = NULL;
++
++	if (jc)
++	{
++		JsonbIteratorToken tok PG_USED_FOR_ASSERTS_ONLY;
++		JsonbValue jbv;
++
++		mut->common.iter = JsonbIteratorInit(jc);
++		tok = JsonbIteratorNext(&mut->common.iter, &jbv, true);
++		Assert(tok == WJB_BEGIN_OBJECT);
++	}
++
++	pushJsonbValue(mut->common.ps, WJB_BEGIN_OBJECT, NULL);
++
++	return &mut->mutator;
++}
++
++JsonObjectMutator *
++JsonObjectMutatorInitGeneric(JsonbContainer *jc, JsonMutator *parent)
++{
++	return JsonObjectMutatorInitGenericExt(jc, NULL, parent);
++}
++
++static JsonArrayMutator *
++JsonArrayMutatorInitGenericExt(JsonbContainer *jc, JsonbParseState **ps, JsonMutator *parent)
++{
++	JsonbArrayMutator *mut = palloc0(sizeof(*mut));
++
++	mut->mutator.mutator.parent = parent;
++	mut->mutator.mutator.type = jbvArray;
++	mut->mutator.mutator.cur_key = NULL;
++	mut->mutator.mutator.cur_exists = false;
++	mut->mutator.mutator.replace = jsonbMutatorReplaceCurrent;
++	mut->mutator.mutator.openObject = jsonbObjectMutatorOpen;
++	mut->mutator.mutator.openArray = jsonbArrayMutatorOpen;
++
++	mut->mutator.next = jsonbArrayMutatorNext;
++	mut->mutator.find = jsonbArrayMutatorFind;
++	mut->mutator.last = jsonbArrayMutatorFindLast;
++	mut->mutator.insert = jsonbArrayMutatorInsert;
++	mut->mutator.close = jsonbArrayMutatorClose;
++	mut->mutator.cur_index = -1;
++
++	if (!ps)
++		ps = &mut->common.pstate;
++
++	mut->common.ps = ps;
++	mut->common.iter = NULL;
++
++	if (jc)
++	{
++		JsonbIteratorToken tok PG_USED_FOR_ASSERTS_ONLY;
++		JsonbValue	jbv;
++
++		mut->common.iter = JsonbIteratorInit(jc);
++		tok = JsonbIteratorNext(&mut->common.iter, &jbv, true);
++		Assert(tok == WJB_BEGIN_ARRAY);
++	}
++
++	pushJsonbValue(ps, WJB_BEGIN_ARRAY, NULL);
++
++	return &mut->mutator;
++}
++
++JsonArrayMutator *
++JsonArrayMutatorInitGeneric(JsonbContainer *jc, JsonMutator *parent)
++{
++	return JsonArrayMutatorInitGenericExt(jc, NULL, parent);
++}
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index c0b3db04be..1cc099ec33 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -2581,7 +2581,9 @@ jsonbContainerOps =
+ 	NULL,
+ 	JsonSetPathGeneric,
+ 	JsonSetObjectKeyGeneric,
+-	JsonSetArrayElementGeneric
++	JsonSetArrayElementGeneric,
++	JsonObjectMutatorInitGeneric,
++	JsonArrayMutatorInitGeneric
+ };
+ 
+ #ifndef JSONB_DETOAST_ITERATOR
+@@ -3175,7 +3177,9 @@ jsonbzContainerOps =
+ 	NULL,
+ 	JsonSetPathGeneric,
+ 	JsonSetObjectKeyGeneric,
+-	JsonSetArrayElementGeneric
++	JsonSetArrayElementGeneric,
++	JsonObjectMutatorInitGeneric,
++	JsonArrayMutatorInitGeneric
+ };
+ 
+ Json *
+diff --git a/src/backend/utils/adt/jsonpath_exec.c b/src/backend/utils/adt/jsonpath_exec.c
+index d149a1b852..d8cbf64051 100644
+--- a/src/backend/utils/adt/jsonpath_exec.c
++++ b/src/backend/utils/adt/jsonpath_exec.c
+@@ -329,8 +329,6 @@ static void JsonValueListInitIterator(const JsonValueList *jvl,
+ 									  JsonValueListIterator *it);
+ static JsonbValue *JsonValueListNext(const JsonValueList *jvl,
+ 									 JsonValueListIterator *it);
+-static int	JsonbType(JsonbValue *jb);
+-static int	JsonbType(JsonbValue *jb);
+ static JsonbValue *getScalar(JsonbValue *scalar, enum jbvType type);
+ static JsonbValue *wrapItemsInArray(const JsonValueList *items);
+ static int	compareDatetime(Datum val1, Oid typid1, Datum val2, Oid typid2,
+@@ -736,7 +734,7 @@ executeJsonPath(JsonPath *path, void *vars, JsonPathVarCallback getVar,
+ 	return res;
+ }
+ 
+-static JsonbValue *
++JsonbValue *
+ pushJsonbKeyValue(JsonbParseState **ps, JsonbValue *key, JsonbValue *value)
+ {
+ 	Assert(value);
+@@ -745,7 +743,7 @@ pushJsonbKeyValue(JsonbParseState **ps, JsonbValue *key, JsonbValue *value)
+ 	{
+ 		Assert(*ps);
+ 		pushJsonbValue(ps, WJB_KEY, key);
+-		pushJsonbValue(ps, WJB_VALUE, value);
++		pushJsonbValueExt(ps, WJB_VALUE, value, false);
+ 	}
+ 	else
+ 	{
+@@ -757,281 +755,57 @@ pushJsonbKeyValue(JsonbParseState **ps, JsonbValue *key, JsonbValue *value)
+ 				return copyJsonbValue(value);	/* XXX */
+ 		}
+ 
+-		pushJsonbValue(ps, WJB_ELEM, value);
++		pushJsonbValueExt(ps, WJB_ELEM, value, false);
+ 	}
+ 
+ 	return NULL;
+ }
+ 
+-typedef struct JsonbMutator
+-{
+-	JsonbParseState **ps;
+-	JsonbValue	cur_val;
+-	JsonbValue *cur_key;
+-	bool		cur_exists;
+-	JsonbValueType type;
+-} JsonbMutator;
+-
+-#define JsonbMutatorCurrenExists(it) ((it)->cur_exists)
+-#define JsonbMutatorGetCurrent(it)	(&(it)->cur_val)
+-#define JsonbMutatorIsObject(it)		(JsonbType(&(it)->cur_val) == jbvObject)
+-#define JsonbMutatorIsArray(it)		(JsonbType(&(it)->cur_val) == jbvArray)
+-
+-typedef struct JsonbObjectMutator
+-{
+-	JsonbMutator mutator;
+-	JsonbIterator *iter;
+-	JsonbValue	cur_key;
+-} JsonbObjectMutator;
+-
+-typedef struct JsonbArrayMutator
+-{
+-	JsonbMutator mutator;
+-	JsonbIterator *iter;
+-} JsonbArrayMutator;
+-
+-static void
+-JsonbObjectMutatorInsertKey(JsonbObjectMutator *mut, JsonbValue *key, JsonbValue *val)
+-{
+-	pushJsonbKeyValue(mut->mutator.ps, key, val);
+-}
+-
+-static void
+-JsonbMutatorRemoveCurrent(JsonbMutator *mut)
+-{
+-	mut->cur_exists = false;
+-}
+-
+-static void
+-JsonbArrayMutatorInsertElement(JsonbArrayMutator *mut, JsonbValue *val)
+-{
+-	pushJsonbKeyValue(mut->mutator.ps, NULL, val);
+-}
+-
+-static JsonbObjectMutator *
+-JsonbObjectMutatorInit(JsonbContainer *jc, JsonbParseState **ps)
+-{
+-	JsonbObjectMutator *mut = palloc0(sizeof(*mut));
+-
+-	mut->mutator.type = jbvObject;
+-	mut->mutator.ps = ps;
+-	mut->mutator.cur_key = &mut->cur_key;
+-	mut->mutator.cur_exists = false;
+-	mut->iter = NULL;
+-
+-	if (jc)
+-	{
+-		JsonbIteratorToken tok PG_USED_FOR_ASSERTS_ONLY;
+-		JsonbValue jbv;
+-
+-		mut->iter = JsonbIteratorInit(jc);
+-		tok = JsonbIteratorNext(&mut->iter, &jbv, true);
+-		Assert(tok == WJB_BEGIN_OBJECT);
+-	}
+-
+-	return mut;
+-}
+-
+-static JsonbArrayMutator *
+-JsonbArrayMutatorInit(JsonbContainer *jc, JsonbParseState **ps)
+-{
+-	JsonbArrayMutator *mut = palloc0(sizeof(*mut));
+-
+-	mut->mutator.type = jbvArray;
+-	mut->mutator.ps = ps;
+-	mut->mutator.cur_key = NULL;
+-	mut->mutator.cur_exists = false;
+-	mut->iter = NULL;
+-
+-	if (jc)
+-	{
+-		JsonbIteratorToken tok PG_USED_FOR_ASSERTS_ONLY;
+-		JsonbValue	jbv;
+-
+-		mut->iter = JsonbIteratorInit(jc);
+-		tok = JsonbIteratorNext(&mut->iter, &jbv, true);
+-		Assert(tok == WJB_BEGIN_ARRAY);
+-	}
+-
+-	return mut;
+-}
+-
+-static JsonbMutator *
+-JsonbMutatorInit(JsonbValue *jbv, JsonbParseState **ps)
+-{
+-	JsonbMutator *mutator = palloc0(sizeof(*mutator));
+-
+-	mutator->ps = ps;
+-	mutator->type = JsonbType(jbv);
+-	mutator->cur_val = *jbv;
+-	mutator->cur_key = NULL;
+-	mutator->cur_exists = true;
+-
+-	return mutator;
+-}
+-
+-static JsonbObjectMutator *
+-JsonbObjectMutatorOpen(JsonbMutator *mut)
+-{
+-	JsonbContainer *jc = mut->cur_exists ? mut->cur_val.val.binary.data : NULL;
+-
+-	Assert(!mut->cur_exists || mut->cur_val.type == jbvBinary);
+-
+-	if (mut->cur_key)
+-		pushJsonbValue(mut->ps, WJB_KEY, mut->cur_key);
+-
+-	mut->cur_exists = false;
+-
+-	pushJsonbValue(mut->ps, WJB_BEGIN_OBJECT, NULL);
+-
+-	return JsonbObjectMutatorInit(jc, mut->ps);
+-}
+-
+-static JsonbArrayMutator *
+-JsonbArrayMutatorOpen(JsonbMutator *mut)
+-{
+-	JsonbContainer *jc = mut->cur_exists ? mut->cur_val.val.binary.data : NULL;
+-
+-	if (mut->cur_exists && mut->cur_val.type != jbvBinary)
+-	{
+-		Assert(mut->cur_val.type != jbvArray);
+-		elog(ERROR, "invalid jsonb array value type: %d", mut->cur_val.type);
+-	}
+-
+-	if (mut->cur_key)
+-		pushJsonbValue(mut->ps, WJB_KEY, mut->cur_key);
+-
+-	mut->cur_exists = false;
+-
+-	pushJsonbValue(mut->ps, WJB_BEGIN_ARRAY, NULL);
+-
+-	return JsonbArrayMutatorInit(jc, mut->ps);
+-}
+-
+-static bool
+-JsonbObjectMutatorNext(JsonbObjectMutator *mut, JsonbValue *key)
+-{
+-	JsonbIteratorToken tok;
+-
+-	if (mut->mutator.cur_exists)
+-		pushJsonbKeyValue(mut->mutator.ps, &mut->cur_key, &mut->mutator.cur_val);
+-
+-	tok = JsonbIteratorNext(&mut->iter, &mut->cur_key, true);
+-
+-	if (tok != WJB_KEY)
+-	{
+-		Assert(tok == WJB_END_OBJECT);
+-		tok = JsonbIteratorNext(&mut->iter, &mut->cur_key, true);
+-		Assert(tok == WJB_DONE);
+-
+-		mut->iter = NULL;
+-		mut->mutator.cur_exists = false;
+-
+-		return false;
+-	}
+-
+-	tok = JsonbIteratorNext(&mut->iter, &mut->mutator.cur_val, true);
+-	Assert(tok == WJB_VALUE);
+-
+-	mut->mutator.cur_exists = true;
+-	*key = mut->cur_key;
+-
+-	return true;
+-}
+-
+-static bool
+-JsonbArrayMutatorNext(JsonbArrayMutator *mut)
+-{
+-	JsonbIteratorToken tok;
+-
+-	if (mut->mutator.cur_exists)
+-		pushJsonbKeyValue(mut->mutator.ps, NULL, &mut->mutator.cur_val);
+-
+-	tok = JsonbIteratorNext(&mut->iter, &mut->mutator.cur_val, true);
+-
+-	if (tok != WJB_ELEM)
+-	{
+-		Assert(tok == WJB_END_ARRAY);
+-		tok = JsonbIteratorNext(&mut->iter, &mut->mutator.cur_val, true);
+-		Assert(tok == WJB_DONE);
+-
+-		mut->iter = NULL;
+-		mut->mutator.cur_exists = false;
+-
+-		return false;
+-	}
+-
+-	mut->mutator.cur_exists = true;
+-
+-	return true;
+-}
+-
+-static bool
+-JsonbObjectMutatorFindKey(JsonbObjectMutator *mut, JsonbValue *key)
+-{
+-	JsonbValue	jbv_key;
+-
+-	while (JsonbObjectMutatorNext(mut, &jbv_key))
+-	{
+-		int			cmp = lengthCompareJsonbString(jbv_key.val.string.val,
+-												   jbv_key.val.string.len,
+-												   key->val.string.val,
+-												   key->val.string.len);
+-		if (!cmp)
+-			return true;
+-	}
+-
+-	mut->cur_key = *key;
+-	mut->mutator.cur_exists = false;
+-
+-	return false;
+-}
+-
+-static void
+-JsonbObjectMutatorFindLast(JsonbArrayMutator *mut)
+-{
+-	while (JsonbArrayMutatorNext(mut))
+-		continue;
+-}
+-
+-static JsonbValue *
+-JsonbObjectMutatorClose(JsonbObjectMutator *mut)
+-{
+-	if (mut->mutator.cur_exists)
+-	{
+-		pushJsonbKeyValue(mut->mutator.ps, &mut->cur_key, &mut->mutator.cur_val);
+-		mut->mutator.cur_exists = false;
+-	}
+-
+-	if (mut->iter)
+-		while (JsonbObjectMutatorNext(mut, &mut->cur_key))
+-			pushJsonbKeyValue(mut->mutator.ps, &mut->cur_key, &mut->mutator.cur_val);
+-
+-	return pushJsonbValue(mut->mutator.ps, WJB_END_OBJECT, NULL);
+-}
+-
+-static JsonbValue *
+-JsonbArrayMutatorClose(JsonbArrayMutator *mut)
+-{
+-	if (mut->mutator.cur_exists)
+-	{
+-		pushJsonbKeyValue(mut->mutator.ps, NULL, &mut->mutator.cur_val);
+-		mut->mutator.cur_exists = false;
+-	}
+-
+-	if (mut->iter)
+-		while (JsonbArrayMutatorNext(mut))
+-			pushJsonbKeyValue(mut->mutator.ps, NULL, &mut->mutator.cur_val);
+-
+-	return pushJsonbValue(mut->mutator.ps, WJB_END_ARRAY, NULL);
+-}
+-
+-static JsonbValue *
+-JsonbMutatorReplaceCurrent(JsonbMutator *mutator, JsonbValue *val)
+-{
+-	mutator->cur_exists = false;
+-	return pushJsonbKeyValue(mutator->ps, mutator->cur_key, val);
+-}
++#if 1
++typedef JsonMutator JsonbMutator;
++
++#define JsonbMutatorCurrentExists		JsonMutatorCurrentExists
++#define JsonbMutatorGetCurrent			JsonMutatorGetCurrent
++#define JsonbMutatorIsObject			JsonMutatorIsObject
++#define JsonbMutatorIsArray				JsonMutatorIsArray
++#define JsonbMutatorReplaceCurrent		JsonMutatorReplaceCurrent
++#define JsonbObjectMutatorOpen			JsonObjectMutatorOpen
++#define JsonbArrayMutatorOpen			JsonArrayMutatorOpen
++#define JsonbMutatorRemoveCurrent		JsonMutatorRemoveCurrent
++
++#define JsonbObjectMutatorInit			JsonObjectMutatorInit
++#define JsonbArrayMutatorInit			JsonArrayMutatorInit
++
++#define JsonbObjectMutatorNext			JsonObjectMutatorNext
++#define JsonbObjectMutatorFindKey		JsonObjectMutatorFindKey
++#define JsonbObjectMutatorInsert		JsonObjectMutatorInsert
++#define JsonbObjectMutatorClose			JsonObjectMutatorClose
++
++#define JsonbArrayMutatorNext			JsonArrayMutatorNext
++#define JsonbArrayMutatorFindElement	JsonArrayMutatorFindElement
++#define JsonbArrayMutatorFindLast		JsonArrayMutatorFindLast
++#define JsonbArrayMutatorInsert			JsonArrayMutatorInsert
++#define JsonbArrayMutatorClose			JsonArrayMutatorClose
++#else
++#define JsonbMutatorCurrenExists(it)			((it)->cur_exists)
++#define JsonbMutatorGetCurrent(it)				(&(it)->cur_val)
++#define JsonbMutatorIsObject(it)				(JsonbType(&(it)->cur_val) == jbvObject)
++#define JsonbMutatorIsArray(it)					(JsonbType(&(it)->cur_val) == jbvArray)
++#define JsonbMutatorReplaceCurrent(mut, val)	((mut)->replace(mut, val))
++#define JsonbObjectMutatorOpen(mut)				((mut)->openObject(mut))
++#define JsonbArrayMutatorOpen(mut)				((mut)->openArray(mut))
++#define JsonbMutatorRemoveCurrent(mut)			((void) JsonbMutatorReplaceCurrent(mut, NULL))
++
++#define JsonbObjectMutatorNext(mut, key)		((mut)->next(mut, key))
++#define JsonbObjectMutatorFindKey(mut, key)		((mut)->find(mut, key))
++#define JsonbObjectMutatorInsert(mut, key, val)	((mut)->insert(mut, key, val))
++#define JsonbObjectMutatorClose(mut)			((mut)->close(mut))
++
++#define JsonbArrayMutatorNext(mut)				((mut)->next(mut))
++#define JsonbArrayMutatorFindLast(mut)			((mut)->last(mut))
++#define JsonbArrayMutatorInsert(mut, val)		((mut)->insert(mut, val))
++#define JsonbArrayMutatorClose(mut)				((mut)->close(mut))
++#endif
+ 
+ static JsonbValue *
+ replaceOldValue(JsonPathExecContext *cxt, JsonbMutator *mutator)
+@@ -1067,13 +841,13 @@ static JsonbValue *
+ executeMutateAction(JsonPathExecContext *cxt, JsonbMutator *mutator,
+ 					bool autowrapped)
+ {
+-	if (JsonbMutatorCurrenExists(mutator))
++	if (JsonbMutatorCurrentExists(mutator))
+ 	{
+ 		cxt->update.missing = false;
+ 
+ 		if (cxt->update.op == JSTO_APPEND)
+ 		{
+-			JsonbArrayMutator *mut;
++			JsonArrayMutator *mut;
+ 
+ 			if (!JsonbMutatorIsArray(mutator))
+ 				ereport(ERROR,
+@@ -1085,7 +859,7 @@ executeMutateAction(JsonPathExecContext *cxt, JsonbMutator *mutator,
+ 
+ 			mut = JsonbArrayMutatorOpen(mutator);
+ 
+-			JsonbObjectMutatorFindLast(mut);
++			JsonbArrayMutatorFindLast(mut);
+ 			replaceOldValue(cxt, &mut->mutator);
+ 
+ 			return JsonbArrayMutatorClose(mut);
+@@ -1093,8 +867,8 @@ executeMutateAction(JsonPathExecContext *cxt, JsonbMutator *mutator,
+ 
+ 		if (cxt->update.op == JSTO_INSERT && mutator->type == jbvArray && !autowrapped)
+ 		{
+-			JsonbArrayMutatorInsertElement((JsonbArrayMutator *) mutator,
+-										   cxt->update.value);
++			JsonbArrayMutatorInsert((JsonArrayMutator *) mutator,
++									cxt->update.value);
+ 			return NULL;
+ 		}
+ 
+@@ -1108,11 +882,6 @@ executeMutateAction(JsonPathExecContext *cxt, JsonbMutator *mutator,
+ 
+ 		if (cxt->update.onExisting == JSTB_REMOVE)
+ 		{
+-			if (!*mutator->ps)
+-				ereport(ERROR,
+-						(errcode(ERRCODE_INVALID_PARAMETER_VALUE), /* XXX */
+-						 errmsg("cannor remove root value in %s", "JSON_TRANSFORM()")));
+-
+ 			JsonbMutatorRemoveCurrent(mutator);
+ 			return NULL;
+ 		}
+@@ -1133,9 +902,9 @@ executeMutateAction(JsonPathExecContext *cxt, JsonbMutator *mutator,
+ 							"JSON_TRANSFORM()")));
+ 
+ 			JsonbMutatorRemoveCurrent(mutator);
+-			JsonbObjectMutatorInsertKey((JsonbObjectMutator *) mutator,
+-										cxt->update.value,
+-										JsonbMutatorGetCurrent(mutator));
++			JsonbObjectMutatorInsert((JsonObjectMutator *) mutator,
++									 cxt->update.value,
++									 JsonbMutatorGetCurrent(mutator));
+ 			return NULL;
+ 		}
+ 
+@@ -1155,7 +924,7 @@ executeMutateAction(JsonPathExecContext *cxt, JsonbMutator *mutator,
+ 		{
+ 			if (cxt->update.op == JSTO_APPEND)
+ 			{
+-				JsonbArrayMutator *mut;
++				JsonArrayMutator *mut;
+ 
+ 				if (!cxt->update.value &&
+ 					cxt->update.onNull == JSTB_IGNORE)
+@@ -1202,15 +971,31 @@ mutateArray(JsonPathExecContext *cxt, JsonPathItem *jsp,
+ 			JsonbMutator *jb, bool unwrapElements,
+ 			JsonPathArrayRange *ranges, int nranges, int32 max_index)
+ {
+-	JsonbArrayMutator *mut = JsonbArrayMutatorOpen(jb);
++	JsonArrayMutator *mut = JsonbArrayMutatorOpen(jb);
+ 	int32		index = 0;
+ 
+-	while (JsonbArrayMutatorNext(mut))
++	if (nranges == 1 && ranges[0].lo == ranges[0].hi)
+ 	{
+-		if (!ranges || checkIndexInRanges(index, ranges, nranges))
++		if (JsonbArrayMutatorFindElement(mut, ranges[0].lo))
++		{
+ 			mutateItem(cxt, jsp, &mut->mutator, unwrapElements, false);
++			return JsonbArrayMutatorClose(mut);
++		}
++		else
++		{
++			JsonbArrayMutatorFindLast(mut);
++			index = mut->cur_index;
++		}
++	}
++	else
++	{
++		while (JsonbArrayMutatorNext(mut))
++		{
++			if (!ranges || checkIndexInRanges(index, ranges, nranges))
++				mutateItem(cxt, jsp, &mut->mutator, unwrapElements, false);
+ 
+-		index++;
++			index++;
++		}
+ 	}
+ 
+ 	if (!jsp && cxt->update.onMissing == JSTB_CREATE &&
+@@ -1225,7 +1010,7 @@ mutateArray(JsonPathExecContext *cxt, JsonPathItem *jsp,
+ 			if (checkIndexInRanges(index, ranges, nranges))
+ 				executeMutateAction(cxt, &mut->mutator, false);
+ 			else
+-				JsonbArrayMutatorInsertElement(mut, &jbv_null);
++				JsonbArrayMutatorInsert(mut, &jbv_null);
+ 		}
+ 	}
+ 
+@@ -1300,7 +1085,7 @@ mutateItem(JsonPathExecContext *cxt, JsonPathItem *jsp,
+ 			if (JsonbMutatorIsObject(mutator))
+ 			{
+ 				JsonPathItem *jsp_next = jspNextItem(jsp, &next);
+-				JsonbObjectMutator *mut = JsonbObjectMutatorOpen(mutator);
++				JsonObjectMutator *mut = JsonbObjectMutatorOpen(mutator);
+ 				JsonbValue	jbv_key;
+ 
+ 				if (jsp->type == jpiKey)
+@@ -1464,7 +1249,6 @@ executeJsonPathUpdate(JsonPath *path, void *vars, JsonPathVarCallback getVar,
+ 	JsonPathItem jsp_buf;
+ 	JsonPathItem *jsp = &jsp_buf;
+ 	JsonbValue	jbv_root;
+-	JsonbParseState *ps = NULL;
+ 
+ 	jspInit(jsp, path);
+ 
+@@ -1501,7 +1285,7 @@ executeJsonPathUpdate(JsonPath *path, void *vars, JsonPathVarCallback getVar,
+ 	cxt.update.onNull = onNull;
+ 	cxt.update.missing = true;
+ 
+-	resjbv = mutateItem(&cxt, jsp, JsonbMutatorInit(&jbv_root, &ps),
++	resjbv = mutateItem(&cxt, jsp, JsonMutatorInit(&jbv_root),
+ 						jspAutoUnwrap(&cxt), false);
+ 
+ 	if (cxt.update.missing && onMissing == JSTB_ERROR)
+@@ -3436,7 +3220,7 @@ JsonValueListNext(const JsonValueList *jvl, JsonValueListIterator *it)
+ /*
+  * Returns jbv* type of JsonbValue. Note, it never returns jbvBinary as is.
+  */
+-static int
++int
+ JsonbType(JsonbValue *jb)
+ {
+ 	int			type = jb->type;
+@@ -3970,7 +3754,7 @@ JsonPathTransform(Datum jb, JsonPath *jp,
+ 	if (!res)
+ 		return (Datum) 0;
+ 
+-	return JsonValueToJsonbDatum(res);
++	return JsonbValueToOrigJsonbDatum(res, jb_oldval);
+ }
+ 
+ /************************ JSON_TABLE functions ***************************/
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index d0cb3468da..5c9baee0f1 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -54,6 +54,43 @@ struct JsonIteratorData
+ 	JsonIteratorNextFunc	next;
+ };
+ 
++typedef struct JsonMutator JsonMutator;
++typedef struct JsonObjectMutator JsonObjectMutator;
++typedef struct JsonArrayMutator JsonArrayMutator;
++
++struct JsonMutator
++{
++	JsonMutator *parent;
++	JsonbValue	cur_val;
++	JsonbValue *cur_key;
++	bool		cur_exists;
++	JsonbValueType type;
++	JsonbValue *(*replace)(JsonMutator *mut, JsonbValue *val);
++	JsonObjectMutator *(*openObject)(JsonMutator *mut);
++	JsonArrayMutator *(*openArray)(JsonMutator *mut);
++};
++
++struct JsonObjectMutator
++{
++	JsonMutator mutator;
++	bool		(*next)(JsonObjectMutator *mut, JsonbValue *key);
++	bool		(*find)(JsonObjectMutator *mut, JsonbValue *key);
++	void		(*insert)(JsonObjectMutator *mut,
++						  JsonbValue *key, JsonbValue *val);
++	JsonbValue *(*close)(JsonObjectMutator *mut);
++};
++
++struct JsonArrayMutator
++{
++	JsonMutator mutator;
++	int			cur_index;
++	bool		(*next)(JsonArrayMutator *mut);
++	bool		(*find)(JsonArrayMutator *mut, int index);
++	void		(*last)(JsonArrayMutator *mut);
++	void		(*insert)(JsonArrayMutator *mut, JsonbValue *val);
++	JsonbValue *(*close)(JsonArrayMutator *mut);
++};
++
+ struct JsonContainerOps
+ {
+ 	int				data_size;
+@@ -86,6 +123,9 @@ struct JsonContainerOps
+ 									   Datum *path_elems, bool *path_nulls, int path_len,
+ 									   JsonbParseState **st, int level,
+ 									   JsonbValue *newval, int op_type);
++
++	JsonObjectMutator *(*initObjectMutator)(JsonContainer *jc, JsonMutator *parent);
++	JsonArrayMutator  *(*initArrayMutator)(JsonContainer *jc, JsonMutator *parent);
+ };
+ 
+ typedef struct CompressedObject
+@@ -205,6 +245,12 @@ typedef JsonContainer JsonbContainer;
+ #define JsonCopy(jscontainer) \
+ 		JsonOp0(copy, jscontainer)
+ 
++#define JsonObjectMutatorInit(jc, parent) \
++		(((jc) ? (jc)->ops->initObjectMutator : JsonObjectMutatorInitGeneric)(jc, parent))
++
++#define JsonArrayMutatorInit(jc, parent) \
++		(((jc) ? (jc)->ops->initArrayMutator : JsonArrayMutatorInitGeneric)(jc, parent))
++
+ #define	JsonContainerFree(jc) do { \
+ 		if ((jc)->ops->free) \
+ 			(jc)->ops->free(jc); \
+@@ -213,6 +259,27 @@ typedef JsonContainer JsonbContainer;
+ #define JsonSetPath(jc, path_elems, path_nulls, path_len, newval, flags) \
+ 		JsonOp5(setPath, jc, path_elems, path_nulls, path_len, newval, flags)
+ 
++
++#define JsonMutatorCurrentExists(mut)		((mut)->cur_exists)
++#define JsonMutatorGetCurrent(mut)			(&(mut)->cur_val)
++#define JsonMutatorIsObject(mut)			(JsonbType(&(mut)->cur_val) == jbvObject)
++#define JsonMutatorIsArray(mut)				(JsonbType(&(mut)->cur_val) == jbvArray)
++#define JsonMutatorReplaceCurrent(mut, val)	((mut)->replace(mut, val))
++#define JsonObjectMutatorOpen(mut)			((mut)->openObject(mut))
++#define JsonArrayMutatorOpen(mut)			((mut)->openArray(mut))
++#define JsonMutatorRemoveCurrent(mut)		((void) JsonMutatorReplaceCurrent(mut, NULL))
++
++#define JsonObjectMutatorNext(mut, key)			((mut)->next(mut, key))
++#define JsonObjectMutatorFindKey(mut, key)		((mut)->find(mut, key))
++#define JsonObjectMutatorInsert(mut, key, val)	((mut)->insert(mut, key, val))
++#define JsonObjectMutatorClose(mut)				((mut)->close(mut))
++
++#define JsonArrayMutatorNext(mut)				((mut)->next(mut))
++#define JsonArrayMutatorFindElement(mut, idx)	((mut)->find(mut, idx))
++#define JsonArrayMutatorFindLast(mut)			((mut)->last(mut))
++#define JsonArrayMutatorInsert(mut, val)		((mut)->insert(mut, val))
++#define JsonArrayMutatorClose(mut)				((mut)->close(mut))
++
+ static inline JsonIteratorToken
+ JsonIteratorNext(JsonIterator **it, JsonValue *val, bool skipNested)
+ {
+@@ -336,6 +403,16 @@ JsonSetObjectKeyGeneric(JsonContainer *jc,
+ 						JsonbParseState **st, int level,
+ 						JsonbValue *newval, int op_type);
+ 
++extern int JsonbType(JsonbValue *jb);
++
++extern JsonMutator *JsonMutatorInit(JsonValue *jbv);
++
++extern JsonObjectMutator *
++JsonObjectMutatorInitGeneric(JsonContainer *jc, JsonMutator *parent);
++
++extern JsonArrayMutator *
++JsonArrayMutatorInitGeneric(JsonContainer *jc, JsonMutator *parent);
++
+ extern Jsonb *JsonbMakeEmptyArray(void);
+ extern Jsonb *JsonbMakeEmptyObject(void);
+ extern char *JsonbUnquote(Jsonb *jb);
+diff --git a/src/include/utils/jsonb.h b/src/include/utils/jsonb.h
+index 38cfa0883b..bb1941e0fa 100644
+--- a/src/include/utils/jsonb.h
++++ b/src/include/utils/jsonb.h
+@@ -223,6 +223,8 @@ extern JsonbValue *pushJsonbValueScalar(JsonbParseState **pstate,
+ extern JsonbValue *pushScalarJsonbValue(JsonbParseState **pstate,
+ 										const JsonbValue *jbval, bool isKey,
+ 										bool unpackBinary);
++extern JsonbValue *pushJsonbKeyValue(JsonbParseState **ps,
++									 JsonbValue *key, JsonbValue *val);
+ extern JsonbParseState *JsonbParseStateClone(JsonbParseState *state);
+ extern void JsonbParseStateSetUniqueKeys(JsonbParseState *state, bool unique_keys);
+ extern void JsonbParseStateSetSkipNulls(JsonbParseState *state, bool skip_nulls);
+diff --git a/src/test/regress/expected/jsonb_jsonpath.out b/src/test/regress/expected/jsonb_jsonpath.out
+index 2df8e219c4..a95a28b797 100644
+--- a/src/test/regress/expected/jsonb_jsonpath.out
++++ b/src/test/regress/expected/jsonb_jsonpath.out
+@@ -2599,23 +2599,11 @@ SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}
+ (1 row)
+ 
+ SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$', NULL);
+- jsonb_path_set 
+-----------------
+- 
+-(1 row)
+-
++ERROR:  cannor remove root jsonb value
+ SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$[*]', NULL);
+- jsonb_path_set 
+-----------------
+- 
+-(1 row)
+-
++ERROR:  cannor remove root jsonb value
+ SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$[0]', NULL);
+- jsonb_path_set 
+-----------------
+- 
+-(1 row)
+-
++ERROR:  cannor remove root jsonb value
+ SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$[1]', NULL);
+                        jsonb_path_set                       
+ ------------------------------------------------------------
+diff --git a/src/test/regress/expected/jsonb_sqljson.out b/src/test/regress/expected/jsonb_sqljson.out
+index 1827355bfb..e2033e463f 100644
+--- a/src/test/regress/expected/jsonb_sqljson.out
++++ b/src/test/regress/expected/jsonb_sqljson.out
+@@ -2198,6 +2198,30 @@ SELECT JSON_TRANSFORM(jsonb('[{"x":2},{"y":3}]'), SET '$[*].y ? (@ >= 3)' = 5 ER
+  [{"x": 2}, {"y": 5}]
+ (1 row)
+ 
++-- [1,{},[5],[5]]
++SELECT JSON_TRANSFORM(jsonb('[1,{},[],[1]]'), SET '$[*][0]' = 5 ERROR ON EXISTING);
++ERROR:  existing value in JSON_TRANSFORM()
++-- [1,{},[],[5]]
++SELECT JSON_TRANSFORM(jsonb('[1,{},[],[1]]'), SET '$[*][0]?(@>0)' = 5 ERROR ON EXISTING);
++ERROR:  existing value in JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('[0]'), SET '$[0][0]' = 5);
++ ?column? 
++----------
++ [5]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[0]'), SET '$[0][0]' = 5 ERROR ON EXISTING);
++ERROR:  existing value in JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('0'),  INSERT '$[0]' = 1);
++ERROR:  existing value in JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('0'),  INSERT '$[0]' = 1 REPLACE ON EXISTING);
++ ?column? 
++----------
++ 1
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{}'), INSERT '$[0]' = 1);
++ERROR:  existing value in JSON_TRANSFORM()
+ SELECT JSON_TRANSFORM(jsonb('[]'), INSERT '$[0]' = 1);
+  ?column? 
+ ----------
+@@ -2283,7 +2307,7 @@ SELECT JSON_TRANSFORM(jsonb('[0]'),  INSERT '$[0][0]' = 5 REPLACE ON EXISTING);
+ (1 row)
+ 
+ SELECT JSON_TRANSFORM(jsonb('1'), REMOVE '$');
+-ERROR:  cannor remove root value in JSON_TRANSFORM()
++ERROR:  cannor remove root jsonb value
+ SELECT JSON_TRANSFORM(jsonb('{}'), REMOVE '$.a');
+  ?column? 
+ ----------
+-- 
+2.43.0
+

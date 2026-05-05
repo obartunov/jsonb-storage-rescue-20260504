@@ -1,0 +1,34 @@
+From 01ee7ea63d8ed3d51ca29bd34746d9caa5d94c92 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Sat, 26 Feb 2022 04:31:55 +0300
+Subject: [PATCH 074/127] FIXME Use JsonContainerIsToasted() in
+ JsonContainerFlatten()
+
+---
+ src/backend/utils/adt/jsonb_util.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index b21b4715c4..dceec7ae5e 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -204,6 +204,16 @@ JsonContainerFlatten(JsonContainer *jc, JsonValueEncoder encoder,
+ 		return out;
+ 	}
+ 
++#if 0 /* FIXME */
++	if (ops == &jsonbContainerOps && jc->ops == &jsonbzContainerOps)
++	{
++		JsonbToastedContainerPointer jbcptr;
++
++		if (JsonContainerIsToasted(jc, &jbcptr))
++			return jsonbMakeToastPointer(&jbcptr.ptr);
++	}
++#endif
++
+ 	if (binary)
+ 		Assert(binary->type == jbvBinary);
+ 	else
+-- 
+2.43.0
+

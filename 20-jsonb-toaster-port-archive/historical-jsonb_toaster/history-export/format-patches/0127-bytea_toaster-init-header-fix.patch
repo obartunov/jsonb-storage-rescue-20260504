@@ -1,0 +1,25 @@
+From 583a29271866a359b9923bdfd73b5ea5a0952f43 Mon Sep 17 00:00:00 2001
+From: Nikita Malakhov <n.malakhov@postgrespro.ru>
+Date: Fri, 13 Jan 2023 10:10:54 +0300
+Subject: [PATCH 127/127] bytea_toaster init header fix
+
+---
+ contrib/bytea_toaster/bytea_toaster.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/contrib/bytea_toaster/bytea_toaster.c b/contrib/bytea_toaster/bytea_toaster.c
+index 09b7555f19..d13cbcf949 100644
+--- a/contrib/bytea_toaster/bytea_toaster.c
++++ b/contrib/bytea_toaster/bytea_toaster.c
+@@ -57,7 +57,7 @@ do { \
+ } while (0)
+ 
+ static void
+-bytea_toaster_init(Relation rel, Datum reloptions, LOCKMODE lockmode,
++bytea_toaster_init(Relation rel, Oid toastoid,  Oid toastindexoid, Datum reloptions, LOCKMODE lockmode,
+ 				   bool check, Oid OIDOldToast)
+ {
+ 	(void) create_toast_table(rel, InvalidOid, InvalidOid, reloptions,
+-- 
+2.43.0
+

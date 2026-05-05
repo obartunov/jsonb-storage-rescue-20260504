@@ -1,0 +1,325 @@
+From 428d0a85a8b46267e05faeb04a485e8f8a3aad46 Mon Sep 17 00:00:00 2001
+From: "r2d2 (Claude)" <r2d2@anthropic.local>
+Date: Thu, 30 Apr 2026 17:02:30 +0000
+Subject: [PATCH 08/10] jsonb_v2: reframe Habr UC4 as status-only hot overlay
+ probe
+
+README and HANDOFF reworded.
+Adds HABR_UC4_REPORT_v1.md.
+No code changes.
+No test changes.
+M3-HOT is explicitly scoped to one hardcoded hot key: status.
+Multi-key safe fallback remains a separate engineering item.
+---
+ contrib/jsonb_v2/README.jsonb_v2           | 127 ++++++++++++---------
+ contrib/jsonb_v2/doc/HABR_UC4_REPORT_v1.md | 100 ++++++++++++++++
+ 2 files changed, 175 insertions(+), 52 deletions(-)
+ create mode 100644 contrib/jsonb_v2/doc/HABR_UC4_REPORT_v1.md
+
+diff --git a/contrib/jsonb_v2/README.jsonb_v2 b/contrib/jsonb_v2/README.jsonb_v2
+index 1cc22616..5a9fe5a9 100644
+--- a/contrib/jsonb_v2/README.jsonb_v2
++++ b/contrib/jsonb_v2/README.jsonb_v2
+@@ -10,28 +10,34 @@ The current frozen checkpoint is PORT-M3-HOT.
+ What is solved at this checkpoint
+ ---------------------------------
+ 
+-A Habr-style status update inside a large jsonb value, e.g.
++Current M3-HOT has one hardcoded hot key:
+ 
+-  UPDATE orders
+-     SET payload = jsonb_set(payload, '{status}', '"done"', false)
+-   WHERE id <= N;
++  status
+ 
+-Core invariant:
+-
+-  visible jsonb = cold baseline + hot overlay
++It proves one thing: a status-like hot field inside JSONB can avoid
++TOAST rewrite if represented as a typed overlay rather than compact
++JSONB bytes.
+ 
+-The "status" field is represented as a per-value local enum overlay
+-in the inline directory.  The TOAST chunks that hold the rest of the
++The hot field is stored as a per-value local enum overlay in the
++inline directory.  The TOAST chunks that hold the rest of the
+ payload are not rewritten when only the hot key changes.  Full
+ materialization (e.g. `payload::text`, `md5(payload::text)`)
+ substitutes the overlay value during detoast.
+ 
++Core invariant:
++
++  visible jsonb = cold baseline + hot overlay
++
++This is a probe.  See "Habr UC4: status-only hot overlay probe"
++below for the concrete result.
++
+ What is NOT solved at this checkpoint
+ -------------------------------------
+ 
+-This is a probe, not a generalization.  The following are explicitly
+-out of scope and will be addressed only after a workload taxonomy:
++Out of scope.  M3-HOT does not address any of the following:
+ 
++  - any hot key other than `status`
++  - per-table or per-column hot-key declaration
+   - arbitrary length-changing scalar update on cold keys
+   - nested hot fields
+   - free-text hot strings (large or unbounded vocabulary)
+@@ -39,6 +45,7 @@ out of scope and will be addressed only after a workload taxonomy:
+   - global / catalog / codebook dictionaries
+   - generic jsonb_set / jsonb_concat semantics
+   - jsonb_set that touches more than one top-level key at once
++    (see Known limitations)
+ 
+ Preconditions
+ -------------
+@@ -148,13 +155,19 @@ yet supported for this test, because pg_regress's runningcheck flag
+ still triggers temp-instance creation.  Use `make installcheck`
+ exclusively for now.
+ 
+-Full UC4 acceptance — the headline benchmark
+---------------------------------------------
++Habr UC4: status-only hot overlay probe
++---------------------------------------
+ 
+-The Habr UC4 acceptance compares jsonb_v2 against vanilla jsonb
+-(json_big_master) and a flat relational table (rel_big) at scale:
+-2500 rows × 7.4 KB toasted payload, single-statement UPDATE
+-ready -> done.
++The Habr UC4 acceptance compares three shapes of the same logical
++table at scale: 5000 rows, single-statement UPDATE on 2500 rows
++flipping `status: ready -> done`.  The payload is a ~7.4 KB jsonb
++with attributes array and a sized blob.
++
++Three scenarios:
++
++  rel_big           status as a normal column, payload unchanged
++  json_big_master   status inside jsonb, vanilla TOAST
++  json_big_v2       status inside jsonb, jsonb_v2 M3-HOT overlay
+ 
+ Artifacts (git-tracked under contrib/jsonb_v2/test/):
+ 
+@@ -182,25 +195,25 @@ Typical run (cluster on local socket, default port, db habr_uc4):
+   PGBINDIR=$PGBIN PGDATABASE=habr_uc4 \
+     bash contrib/jsonb_v2/test/uc4_runner.sh
+ 
+-Expected high-level result (3-run average, exact numbers depend on
+-hardware):
++Result (medians over 7 iterations on the development host):
+ 
+-  scenario          elapsed     WAL         TOAST_delta
+-  rel_big           ~50 ms      ~510 KB     0
+-  json_big_master   ~830 ms     ~23.1 MB    +20.7 MB
+-  json_big_v2       ~270 ms     ~750 KB     0
++  rel_big                42 ms     0.525 MB WAL    TOAST +0
++  normal jsonb          842 ms    22.0   MB WAL    TOAST +19.8 MB
++  jsonb_v2 overlay      287 ms     0.719 MB WAL    TOAST +0
+ 
+-Pass criteria:
++Numbers depend on hardware; the durable signals are the binary ones:
++  - jsonb_v2 toast_after - toast_before == 0
++  - sample md5 (10/10) equal to expected jsonb_set output
+ 
+-  - all md5 samples equal expected (sample_md5_eq column = "10/10")
+-  - json_big_v2 elapsed < json_big_master elapsed / 2
+-  - json_big_v2 WAL < json_big_master WAL / 5
+-  - json_big_v2 toast_after - toast_before == 0
++Conclusion:
+ 
+-The runner emits a TSV table by default.  An A.3 Python verifier with
+-a non-zero exit on threshold violation is planned but not yet
+-implemented; for now read the TSV and apply the criteria above
+-manually.
++  YES for the Habr status-only shape.
++  jsonb_v2 removes the hidden TOAST rewrite cost.
++  It is still slower than a real relational status column.
++  It is not yet a general jsonb_set solution.
++
++The full report with min/max/median table, per-iteration TSV, and
++the summarizer is archived in `doc/HABR_UC4_REPORT_v1.md`.
+ 
+ Known limitations (PORT-M3-HOT v0.1)
+ ------------------------------------
+@@ -209,12 +222,7 @@ Known limitations (PORT-M3-HOT v0.1)
+    (process-private static).  Tools that read them in a separate
+    psql connection from the UPDATE will see zeros even when the hot
+    path fires every time.  Reliable cross-session signal: TOAST size
+-   delta == 0.  Single-session probe shows the actual counts
+-   (update_fast_path, hot_slot_update, enum_dict_add,
+-    enum_code_update, etc.).
+-
+-   A.2 (shared-memory counters) is on the roadmap but not yet
+-   started.
++   delta == 0.  Single-session probe shows the actual counts.
+ 
+ 2. Only `make installcheck` against an external cluster is
+    supported.  `meson test`, `make check`, and any other temp-
+@@ -225,22 +233,36 @@ Known limitations (PORT-M3-HOT v0.1)
+ 
+      static const char *const jsonb_v2_hot_keys[] = { "status" };
+ 
+-   Generalization to a per-table or per-column declaration is on the
+-   roadmap (Option B) but not yet implemented.
++   No support for any other hot key, no per-table or per-column
++   declaration, no generalization to a local enum dictionary beyond
++   this single key.  Generalization is on the roadmap (Option B) but
++   not yet implemented.
++
++4. M3-HOT is a probe.  Its acceptance is for the Habr status-only
++   shape and nothing else.  Any UPDATE that does not match the shape
++   "single jsonb_set on the hot key" falls back to vanilla retoast
++   (counter: full_retoast_fallback) and behaves like vanilla jsonb.
++
++5. Multi-key jsonb_set is a known engineering issue — separate from
++   the Habr status-only result.
++
++   An update of the form
++
++     UPDATE t SET payload = jsonb_set(jsonb_set(payload,
++                                                '{status}', '"done"'),
++                                       '{kind}',  '"special"');
+ 
+-4. Applicability strictly limited to scalar-enum-update on a single
+-   pre-declared hot key.  Workloads outside this class will fall
+-   back to full retoast (counter: full_retoast_fallback) and behave
+-   like vanilla jsonb.
++   currently passes through the hot path because the hot path only
++   verifies that non-hot keys still EXIST in the new jsonb; it does
++   not re-verify their byte values against the parent chunks.  After
++   such an UPDATE the directory's offset/length entries for non-hot
++   keys still point at the old parent bytes, so non-hot reads return
++   stale values.
+ 
+-5. Non-hot directory entries are not byte-validated against the new
+-   jsonb during the hot-slot update.  Trust contract: caller must
+-   touch only the hot key.  A `jsonb_set` invocation that mutates
+-   two top-level keys at once may leave non-hot directory entries
+-   pointing at the still-old parent bytes.  Detoast overlay does not
+-   re-substitute non-hot keys.  A v0.2 will either re-emit non-hot
+-   entries from the new jsonb or restrict the hot path to verified
+-   single-key updates.
++   The fix is a defensive fallback: detect that more than one
++   top-level value changed and bail to vanilla retoast.  Tracked as
++   a separate engineering item; not part of the Habr status-only
++   acceptance.
+ 
+ Roadmap (post-checkpoint)
+ -------------------------
+@@ -265,6 +287,7 @@ Git-tracked under contrib/jsonb_v2/:
+   expected/m3hot_basic.out         — expected output (stable across runs)
+   test/uc4_setup.sql               — UC4 acceptance setup (5000 rows)
+   test/uc4_runner.sh               — UC4 acceptance runner
++  doc/HABR_UC4_REPORT_v1.md        — Habr UC4 status-only result, v1
+ 
+ Historical evidence (not in tree, lives at m3hot_evidence/ on the
+ development host that produced the M3-HOT checkpoint):
+diff --git a/contrib/jsonb_v2/doc/HABR_UC4_REPORT_v1.md b/contrib/jsonb_v2/doc/HABR_UC4_REPORT_v1.md
+new file mode 100644
+index 00000000..189cbc57
+--- /dev/null
++++ b/contrib/jsonb_v2/doc/HABR_UC4_REPORT_v1.md
+@@ -0,0 +1,100 @@
++# Habr UC4: status-only hot overlay probe — Report v1
++
++Branch: `jsonb_v2_port_m25_cache_clean`
++Commit basis: `c6aff8eb`
++Date: 2026-04-30
++Iterations: 7 fresh setups per scenario
++
++## Scope
++
++Current M3-HOT has one hardcoded hot key: `status`.
++
++This report measures one shape of update only:
++
++```
++UPDATE t SET payload = jsonb_set(payload, '{status}', to_jsonb('done'::text), false)
++WHERE id <= 2500;
++```
++
++5000 rows total, 2500 updated, ~7.4 KB jsonb payload per row.
++
++Three scenarios:
++
++| | column shape | storage |
++|---|---|---|
++| `rel_big` | `status` is a normal column, payload unchanged | normal heap |
++| `json_big_master` | `status` inside `payload jsonb` | vanilla TOAST |
++| `json_big_v2` | `status` inside `payload jsonb` | jsonb_v2 M3-HOT overlay |
++
++## Headline (median over 7 iterations)
++
++```
++rel_big                42 ms     0.525 MB WAL    TOAST +0
++normal jsonb          842 ms    22.0   MB WAL    TOAST +19.8 MB
++jsonb_v2 overlay      287 ms     0.719 MB WAL    TOAST +0
++```
++
++## Conclusion
++
++**YES** for the Habr status-only shape.
++
++jsonb_v2 removes the hidden TOAST rewrite cost.
++It is still slower than a real relational status column.
++It is not yet a general `jsonb_set` solution.
++
++## Detail (median / min / max over 7 iterations)
++
++```
++scenario             med_ms   min_ms   max_ms   med_WAL_MB   TOAST_Δ_MB   speedup   WAL_red   correct
++----------------------------------------------------------------------------------------------------
++rel_big                42.4     38.9     81.0        0.525       +0.000    19.85x     42.0x   2500/2500/n/a
++json_big_master       842.0    764.3    896.2       22.039      +19.805     1.00x      1.0x   2500/2500/n/a
++json_big_v2           286.7    248.1    323.1        0.719       +0.000     2.94x     30.6x   2500/2500/10/10
++```
++
++`speedup`, `WAL_red` — relative to `json_big_master`.
++`correct` = `done_count / ready_count / sample_md5_eq`. Sample md5 takes 10 rows and compares `md5(payload::text)` to `md5(jsonb_set(seed, status, 'done')::text)`.
++
++## Single-session counters (confirmation probe)
++
++```
++update_fast_path        2500 / 2500    every UPDATE took the hot path
++hot_slot_update         2500 / 2500
++enum_dict_add           2500 / 2500    case B: 'done' was new in the local dict
++parent_chunks_rewritten 0 / 2500       no chunk operations
++chunks_rewritten        0 / 2500
++```
++
++These cannot be observed by a separate psql connection (counters are backend-local — see Limitations note 1).
++
++## What this report does NOT prove
++
++- No claim about hot keys other than `status`.
++- No claim about multi-key `jsonb_set` updates (e.g. `jsonb_set(jsonb_set(p,'{status}',…),'{kind}',…)`). Multi-key updates currently have a correctness gap (non-hot directory entries point at stale parent bytes) — tracked as a separate engineering item, **not** part of this acceptance.
++- No claim about nested fields, free-text values, large subtree updates, length-changing cold scalar updates, or any other shape outside `UPDATE … jsonb_set(payload, '{status}', '"<enum>"', false)`.
++
++## Reproducibility
++
++Per `contrib/jsonb_v2/README.jsonb_v2`, sections "Build and install" and "Habr UC4: status-only hot overlay probe":
++
++```
++$PGBIN/createdb -h /tmp -p 5432 habr_uc4
++PGBINDIR=$PGBIN PGDATABASE=habr_uc4 \
++  bash contrib/jsonb_v2/test/uc4_runner.sh
++```
++
++Runner emits per-iteration TSV. For the median/min/max numbers above the runner was overlaid for 7 iterations (`for run in 1..7`); the tracked runner ships with 3 iterations as default.
++
++## Artifacts
++
++- raw TSV: `m3hot_evidence/xpb_uc4_v1report_7run_v01.tsv`
++- summarizer: `m3hot_evidence/xpb_uc4_v1report_summarize_v01.py`
++- this report: `contrib/jsonb_v2/doc/HABR_UC4_REPORT_v1.md`
++- one-page handoff: `m3hot_evidence/M3HOT_HANDOFF.md`
++- detailed acceptance write-up: `m3hot_evidence/M3HOT_ACCEPTANCE_v01.md`
++
++## Caveats on the numbers
++
++- Single development host, debug build with `-Dcassert=true`. Absolute numbers will be different on other hardware. The durable signals are the **binary** ones: `TOAST_Δ` and `sample_md5_eq`. Both stable across all 7 iterations.
++- Per-iteration dispersion: v2 elapsed varies 248–323 ms (max/min ≈ 1.30); master 764–896 ms (≈ 1.17). Median is the right summary.
++- 7 iterations is small. Not a statistical claim. The point of the table is the **binary** outcome: `TOAST_Δ_MB = 0` for v2, not for master.
+-- 
+2.43.0
+

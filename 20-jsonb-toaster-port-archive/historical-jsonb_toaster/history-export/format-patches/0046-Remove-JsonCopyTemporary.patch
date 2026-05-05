@@ -1,0 +1,53 @@
+From 5cd7b7edcb2f0ba5939257e899462ba135d54ae2 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Wed, 26 Jan 2022 03:10:10 +0300
+Subject: [PATCH 046/127] Remove JsonCopyTemporary()
+
+---
+ src/backend/utils/adt/json_generic.c | 12 ------------
+ src/include/utils/json_generic.h     |  6 ------
+ 2 files changed, 18 deletions(-)
+
+diff --git a/src/backend/utils/adt/json_generic.c b/src/backend/utils/adt/json_generic.c
+index 1f0c189cf3..08052c8958 100644
+--- a/src/backend/utils/adt/json_generic.c
++++ b/src/backend/utils/adt/json_generic.c
+@@ -138,18 +138,6 @@ JsonFree(Json *json)
+ 		pfree(json);
+ }
+ 
+-Json *
+-JsonCopyTemporary(Json *tmp)
+-{
+-	Json *json = (Json *) palloc(sizeof(Json));
+-
+-	memcpy(json, tmp, sizeof(Json));
+-	tmp->obj.freeValue = false;
+-	json->obj.isTemporary = false;
+-
+-	return json;
+-}
+-
+ Json *
+ JsonValueToJson(JsonValue *val)
+ {
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index 2539291e60..dbe1f2c7fc 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -218,12 +218,6 @@ JsonIteratorFree(JsonIterator *it)
+ 		it = JsonIteratorFreeAndGetParent(it);
+ }
+ 
+-static inline Json *
+-JsonGetNonTemporary(Json *json)
+-{
+-	return JsonIsTemporary(json) ? JsonCopyTemporary(json) : json;
+-}
+-
+ extern Json *JsonValueToJson(JsonValue *val);
+ extern JsonValue *JsonToJsonValue(Json *json, JsonValue *jv);
+ extern JsonValue *JsonValueUnpackBinary(const JsonValue *jbv);
+-- 
+2.43.0
+

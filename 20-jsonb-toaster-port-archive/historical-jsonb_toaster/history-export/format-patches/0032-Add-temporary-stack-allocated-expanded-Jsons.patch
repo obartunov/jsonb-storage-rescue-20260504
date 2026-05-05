@@ -1,0 +1,515 @@
+From d71f2625bae9e58b69923c4d8e835b16643cdb22 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Thu, 15 Sep 2016 00:44:48 +0400
+Subject: [PATCH 032/127] Add temporary stack-allocated expanded Jsons
+
+---
+ src/backend/tsearch/to_tsany.c        | 16 ++++----
+ src/backend/tsearch/wparser.c         |  9 ++--
+ src/backend/utils/adt/json_generic.c  | 59 +++++++++++++++++++++++----
+ src/backend/utils/adt/jsonb.c         | 14 +++----
+ src/backend/utils/adt/jsonb_op.c      | 32 +++++++--------
+ src/backend/utils/adt/jsonpath_exec.c |  4 +-
+ src/include/c.h                       | 15 +++++++
+ src/include/utils/json_generic.h      | 28 ++++++++++---
+ 8 files changed, 126 insertions(+), 51 deletions(-)
+
+diff --git a/src/backend/tsearch/to_tsany.c b/src/backend/tsearch/to_tsany.c
+index 4b95bd2ccd..ee9d7c50da 100644
+--- a/src/backend/tsearch/to_tsany.c
++++ b/src/backend/tsearch/to_tsany.c
+@@ -304,7 +304,7 @@ jsonb_string_to_tsvector_byid(PG_FUNCTION_ARGS)
+ 	TSVector	result;
+ 
+ 	result = jsonb_to_tsvector_worker(cfgId, jb, jtiString);
+-	PG_FREE_IF_COPY(jb, 1);
++	PG_FREE_IF_COPY_JSONB(jb, 1);
+ 
+ 	PG_RETURN_TSVECTOR(result);
+ }
+@@ -318,7 +318,7 @@ jsonb_string_to_tsvector(PG_FUNCTION_ARGS)
+ 
+ 	cfgId = getTSCurrentConfig(true);
+ 	result = jsonb_to_tsvector_worker(cfgId, jb, jtiString);
+-	PG_FREE_IF_COPY(jb, 0);
++	PG_FREE_IF_COPY_JSONB(jb, 0);
+ 
+ 	PG_RETURN_TSVECTOR(result);
+ }
+@@ -333,8 +333,8 @@ jsonb_to_tsvector_byid(PG_FUNCTION_ARGS)
+ 	uint32		flags = parse_jsonb_index_flags(jbFlags);
+ 
+ 	result = jsonb_to_tsvector_worker(cfgId, jb, flags);
+-	PG_FREE_IF_COPY(jb, 1);
+-	PG_FREE_IF_COPY(jbFlags, 2);
++	PG_FREE_IF_COPY_JSONB(jb, 1);
++	PG_FREE_IF_COPY_JSONB(jbFlags, 2);
+ 
+ 	PG_RETURN_TSVECTOR(result);
+ }
+@@ -350,8 +350,8 @@ jsonb_to_tsvector(PG_FUNCTION_ARGS)
+ 
+ 	cfgId = getTSCurrentConfig(true);
+ 	result = jsonb_to_tsvector_worker(cfgId, jb, flags);
+-	PG_FREE_IF_COPY(jb, 0);
+-	PG_FREE_IF_COPY(jbFlags, 1);
++	PG_FREE_IF_COPY_JSONB(jb, 0);
++	PG_FREE_IF_COPY_JSONB(jbFlags, 1);
+ 
+ 	PG_RETURN_TSVECTOR(result);
+ }
+@@ -413,7 +413,7 @@ json_to_tsvector_byid(PG_FUNCTION_ARGS)
+ 
+ 	result = json_to_tsvector_worker(cfgId, json, flags);
+ 	PG_FREE_IF_COPY(json, 1);
+-	PG_FREE_IF_COPY(jbFlags, 2);
++	PG_FREE_IF_COPY_JSONB(jbFlags, 2);
+ 
+ 	PG_RETURN_TSVECTOR(result);
+ }
+@@ -430,7 +430,7 @@ json_to_tsvector(PG_FUNCTION_ARGS)
+ 	cfgId = getTSCurrentConfig(true);
+ 	result = json_to_tsvector_worker(cfgId, json, flags);
+ 	PG_FREE_IF_COPY(json, 0);
+-	PG_FREE_IF_COPY(jbFlags, 1);
++	PG_FREE_IF_COPY_JSONB(jbFlags, 1);
+ 
+ 	PG_RETURN_TSVECTOR(result);
+ }
+diff --git a/src/backend/tsearch/wparser.c b/src/backend/tsearch/wparser.c
+index 14bb60534f..68ec396673 100644
+--- a/src/backend/tsearch/wparser.c
++++ b/src/backend/tsearch/wparser.c
+@@ -381,6 +381,7 @@ ts_headline_jsonb_byid_opt(PG_FUNCTION_ARGS)
+ 	JsonTransformStringValuesAction action = (JsonTransformStringValuesAction) headline_json_value;
+ 	HeadlineParsedText prs;
+ 	HeadlineJsonState *state = palloc0(sizeof(HeadlineJsonState));
++	Datum		res;
+ 
+ 	memset(&prs, 0, sizeof(HeadlineParsedText));
+ 	prs.lenwords = 32;
+@@ -402,7 +403,10 @@ ts_headline_jsonb_byid_opt(PG_FUNCTION_ARGS)
+ 
+ 	out = transform_jsonb_string_values(jb, state, action);
+ 
+-	PG_FREE_IF_COPY(jb, 1);
++	/* flatten result to jsonb before jb freeing */
++	res = JsonFlattenToJsonbDatum(out);
++
++	PG_FREE_IF_COPY_JSONB(jb, 1);
+ 	PG_FREE_IF_COPY(query, 2);
+ 	if (opt)
+ 		PG_FREE_IF_COPY(opt, 3);
+@@ -415,7 +419,7 @@ ts_headline_jsonb_byid_opt(PG_FUNCTION_ARGS)
+ 		pfree(prs.stopsel);
+ 	}
+ 
+-	PG_RETURN_JSONB_P(out);
++	PG_RETURN_DATUM(res);
+ }
+ 
+ Datum
+@@ -478,7 +482,6 @@ ts_headline_json_byid_opt(PG_FUNCTION_ARGS)
+ 				 errmsg("text search parser does not support headline creation")));
+ 
+ 	out = transform_json_string_values(json, state, action);
+-
+ 	PG_FREE_IF_COPY(json, 1);
+ 	PG_FREE_IF_COPY(query, 2);
+ 	if (opt)
+diff --git a/src/backend/utils/adt/json_generic.c b/src/backend/utils/adt/json_generic.c
+index e40292a352..099ad2a59f 100644
+--- a/src/backend/utils/adt/json_generic.c
++++ b/src/backend/utils/adt/json_generic.c
+@@ -16,7 +16,9 @@
+ 
+ static JsonContainerOps jsonvContainerOps;
+ 
+-static Json *JsonExpand(Datum value, JsonContainerOps *ops);
++static Json *JsonExpand(Json *tmp, Datum value, bool freeValue,
++						JsonContainerOps *ops);
++
+ 
+ #if 0
+ static JsonValue *
+@@ -594,11 +596,13 @@ JsonInit(Json *json)
+ }
+ 
+ static Json *
+-JsonExpand(Datum value, JsonContainerOps *ops)
++JsonExpand(Json *tmp, Datum value, bool freeValue, JsonContainerOps *ops)
+ {
+-	Json		   *json = (Json *) palloc(sizeof(Json));
++	Json		   *json = tmp ? tmp : (Json *) palloc(sizeof(Json));
+ 
+ 	json->obj.value = value;
++	json->obj.freeValue = freeValue;
++	json->obj.isTemporary = tmp != NULL;
+ 	json->root.data = NULL;
+ 	json->root.len = 0;
+ 	json->root.ops = ops;
+@@ -609,31 +613,68 @@ JsonExpand(Datum value, JsonContainerOps *ops)
+ 	return json;
+ }
+ 
+-Json *
+-DatumGetJson(Datum value, JsonContainerOps *ops)
++static Json *
++JsonExpandDatum(Datum value, JsonContainerOps *ops, Json *tmp)
+ {
+ 	struct varlena *toasted = (struct varlena *) DatumGetPointer(value);
+ 	struct varlena *detoasted = pg_detoast_datum(toasted);
+-	Json	   *json = JsonExpand(PointerGetDatum(detoasted), ops);
++	Json	   *json = JsonExpand(tmp, PointerGetDatum(detoasted),
++								  toasted != detoasted, ops);
++
++	return json;
++}
++
++Json *
++DatumGetJson(Datum value, JsonContainerOps *ops, Json *tmp)
++{
++	Json	   *json = JsonExpandDatum(value, ops, tmp);
+ 
+ 	JsonInit(json);
+ 
+ 	return json;
+ }
+ 
++void
++JsonFree(Json *json)
++{
++	if (json->obj.freeValue)
++		pfree(DatumGetPointer(json->obj.value));
++
++	if (!JsonIsTemporary(json))
++		pfree(json);
++}
++
++Json *
++JsonCopyTemporary(Json *tmp)
++{
++	Json *json = (Json *) palloc(sizeof(Json));
++
++	memcpy(json, tmp, sizeof(Json));
++	tmp->obj.freeValue = false;
++	json->obj.isTemporary = false;
++
++	return json;
++}
++
+ Json *
+ JsonValueToJson(JsonValue *val)
+ {
+ 	if (val->type == jbvBinary)
+ 	{
+-		Json *json = JsonExpand(PointerGetDatum(NULL), NULL);
+-		json->root = *val->val.binary.data;
++		JsonContainer *jc = val->val.binary.data;
++		Json	   *json = JsonExpand(NULL, PointerGetDatum(NULL), false,
++									  jc->ops);
++
++		json->root = *jc;
+ 		return json;
+ 	}
+ 	else
+ 	{
+-		Json *json = JsonExpand(PointerGetDatum(NULL), &jsonvContainerOps);
++		Json	   *json = JsonExpand(NULL, PointerGetDatum(NULL), false,
++									  &jsonvContainerOps);
++
+ 		jsonvInitContainer(&json->root, val);
++
+ 		return json;
+ 	}
+ }
+diff --git a/src/backend/utils/adt/jsonb.c b/src/backend/utils/adt/jsonb.c
+index 4baf768c43..9908b8175c 100644
+--- a/src/backend/utils/adt/jsonb.c
++++ b/src/backend/utils/adt/jsonb.c
+@@ -2030,7 +2030,7 @@ jsonb_bool(PG_FUNCTION_ARGS)
+ 	if (!JsonbExtractScalar(&in->root, &v) || v.type != jbvBool)
+ 		cannotCastJsonbValue(v.type, "boolean");
+ 
+-	PG_FREE_IF_COPY(in, 0);
++	PG_FREE_IF_COPY_JSONB(in, 0);
+ 
+ 	PG_RETURN_BOOL(v.val.boolean);
+ }
+@@ -2051,7 +2051,7 @@ jsonb_numeric(PG_FUNCTION_ARGS)
+ 	 */
+ 	retValue = DatumGetNumericCopy(NumericGetDatum(v.val.numeric));
+ 
+-	PG_FREE_IF_COPY(in, 0);
++	PG_FREE_IF_COPY_JSONB(in, 0);
+ 
+ 	PG_RETURN_NUMERIC(retValue);
+ }
+@@ -2069,7 +2069,7 @@ jsonb_int2(PG_FUNCTION_ARGS)
+ 	retValue = DirectFunctionCall1(numeric_int2,
+ 								   NumericGetDatum(v.val.numeric));
+ 
+-	PG_FREE_IF_COPY(in, 0);
++	PG_FREE_IF_COPY_JSONB(in, 0);
+ 
+ 	PG_RETURN_DATUM(retValue);
+ }
+@@ -2087,7 +2087,7 @@ jsonb_int4(PG_FUNCTION_ARGS)
+ 	retValue = DirectFunctionCall1(numeric_int4,
+ 								   NumericGetDatum(v.val.numeric));
+ 
+-	PG_FREE_IF_COPY(in, 0);
++	PG_FREE_IF_COPY_JSONB(in, 0);
+ 
+ 	PG_RETURN_DATUM(retValue);
+ }
+@@ -2105,7 +2105,7 @@ jsonb_int8(PG_FUNCTION_ARGS)
+ 	retValue = DirectFunctionCall1(numeric_int8,
+ 								   NumericGetDatum(v.val.numeric));
+ 
+-	PG_FREE_IF_COPY(in, 0);
++	PG_FREE_IF_COPY_JSONB(in, 0);
+ 
+ 	PG_RETURN_DATUM(retValue);
+ }
+@@ -2123,7 +2123,7 @@ jsonb_float4(PG_FUNCTION_ARGS)
+ 	retValue = DirectFunctionCall1(numeric_float4,
+ 								   NumericGetDatum(v.val.numeric));
+ 
+-	PG_FREE_IF_COPY(in, 0);
++	PG_FREE_IF_COPY_JSONB(in, 0);
+ 
+ 	PG_RETURN_DATUM(retValue);
+ }
+@@ -2141,7 +2141,7 @@ jsonb_float8(PG_FUNCTION_ARGS)
+ 	retValue = DirectFunctionCall1(numeric_float8,
+ 								   NumericGetDatum(v.val.numeric));
+ 
+-	PG_FREE_IF_COPY(in, 0);
++	PG_FREE_IF_COPY_JSONB(in, 0);
+ 
+ 	PG_RETURN_DATUM(retValue);
+ }
+diff --git a/src/backend/utils/adt/jsonb_op.c b/src/backend/utils/adt/jsonb_op.c
+index db4fdd0d40..c013d4f36a 100644
+--- a/src/backend/utils/adt/jsonb_op.c
++++ b/src/backend/utils/adt/jsonb_op.c
+@@ -154,8 +154,8 @@ jsonb_ne(PG_FUNCTION_ARGS)
+ 
+ 	res = (compareJsonbContainers(&jba->root, &jbb->root) != 0);
+ 
+-	PG_FREE_IF_COPY(jba, 0);
+-	PG_FREE_IF_COPY(jbb, 1);
++	PG_FREE_IF_COPY_JSONB(jba, 0);
++	PG_FREE_IF_COPY_JSONB(jbb, 1);
+ 	PG_RETURN_BOOL(res);
+ }
+ 
+@@ -171,8 +171,8 @@ jsonb_lt(PG_FUNCTION_ARGS)
+ 
+ 	res = (compareJsonbContainers(&jba->root, &jbb->root) < 0);
+ 
+-	PG_FREE_IF_COPY(jba, 0);
+-	PG_FREE_IF_COPY(jbb, 1);
++	PG_FREE_IF_COPY_JSONB(jba, 0);
++	PG_FREE_IF_COPY_JSONB(jbb, 1);
+ 	PG_RETURN_BOOL(res);
+ }
+ 
+@@ -185,8 +185,8 @@ jsonb_gt(PG_FUNCTION_ARGS)
+ 
+ 	res = (compareJsonbContainers(&jba->root, &jbb->root) > 0);
+ 
+-	PG_FREE_IF_COPY(jba, 0);
+-	PG_FREE_IF_COPY(jbb, 1);
++	PG_FREE_IF_COPY_JSONB(jba, 0);
++	PG_FREE_IF_COPY_JSONB(jbb, 1);
+ 	PG_RETURN_BOOL(res);
+ }
+ 
+@@ -199,8 +199,8 @@ jsonb_le(PG_FUNCTION_ARGS)
+ 
+ 	res = (compareJsonbContainers(&jba->root, &jbb->root) <= 0);
+ 
+-	PG_FREE_IF_COPY(jba, 0);
+-	PG_FREE_IF_COPY(jbb, 1);
++	PG_FREE_IF_COPY_JSONB(jba, 0);
++	PG_FREE_IF_COPY_JSONB(jbb, 1);
+ 	PG_RETURN_BOOL(res);
+ }
+ 
+@@ -213,8 +213,8 @@ jsonb_ge(PG_FUNCTION_ARGS)
+ 
+ 	res = (compareJsonbContainers(&jba->root, &jbb->root) >= 0);
+ 
+-	PG_FREE_IF_COPY(jba, 0);
+-	PG_FREE_IF_COPY(jbb, 1);
++	PG_FREE_IF_COPY_JSONB(jba, 0);
++	PG_FREE_IF_COPY_JSONB(jbb, 1);
+ 	PG_RETURN_BOOL(res);
+ }
+ 
+@@ -227,8 +227,8 @@ jsonb_eq(PG_FUNCTION_ARGS)
+ 
+ 	res = (compareJsonbContainers(&jba->root, &jbb->root) == 0);
+ 
+-	PG_FREE_IF_COPY(jba, 0);
+-	PG_FREE_IF_COPY(jbb, 1);
++	PG_FREE_IF_COPY_JSONB(jba, 0);
++	PG_FREE_IF_COPY_JSONB(jbb, 1);
+ 	PG_RETURN_BOOL(res);
+ }
+ 
+@@ -241,8 +241,8 @@ jsonb_cmp(PG_FUNCTION_ARGS)
+ 
+ 	res = compareJsonbContainers(&jba->root, &jbb->root);
+ 
+-	PG_FREE_IF_COPY(jba, 0);
+-	PG_FREE_IF_COPY(jbb, 1);
++	PG_FREE_IF_COPY_JSONB(jba, 0);
++	PG_FREE_IF_COPY_JSONB(jbb, 1);
+ 	PG_RETURN_INT32(res);
+ }
+ 
+@@ -287,7 +287,7 @@ jsonb_hash(PG_FUNCTION_ARGS)
+ 		}
+ 	}
+ 
+-	PG_FREE_IF_COPY(jb, 0);
++	PG_FREE_IF_COPY_JSONB(jb, 0);
+ 	PG_RETURN_INT32(hash);
+ }
+ 
+@@ -330,6 +330,6 @@ jsonb_hash_extended(PG_FUNCTION_ARGS)
+ 		}
+ 	}
+ 
+-	PG_FREE_IF_COPY(jb, 0);
++	PG_FREE_IF_COPY_JSONB(jb, 0);
+ 	PG_RETURN_UINT64(hash);
+ }
+diff --git a/src/backend/utils/adt/jsonpath_exec.c b/src/backend/utils/adt/jsonpath_exec.c
+index 8c3f11533c..3dda2b6dda 100644
+--- a/src/backend/utils/adt/jsonpath_exec.c
++++ b/src/backend/utils/adt/jsonpath_exec.c
+@@ -358,7 +358,7 @@ jsonb_path_exists_internal(FunctionCallInfo fcinfo, bool tz)
+ 	res = executeJsonPath(jp, vars, getJsonPathVariableFromJsonb,
+ 						  jb, !silent, NULL, tz);
+ 
+-	PG_FREE_IF_COPY(jb, 0);
++	PG_FREE_IF_COPY_JSONB(jb, 0);
+ 	PG_FREE_IF_COPY(jp, 1);
+ 
+ 	if (jperIsError(res))
+@@ -414,7 +414,7 @@ jsonb_path_match_internal(FunctionCallInfo fcinfo, bool tz)
+ 	(void) executeJsonPath(jp, vars, getJsonPathVariableFromJsonb,
+ 						   jb, !silent, &found, tz);
+ 
+-	PG_FREE_IF_COPY(jb, 0);
++	PG_FREE_IF_COPY_JSONB(jb, 0);
+ 	PG_FREE_IF_COPY(jp, 1);
+ 
+ 	if (JsonValueListLength(&found) == 1)
+diff --git a/src/include/c.h b/src/include/c.h
+index d35405f191..94aa42fa77 100644
+--- a/src/include/c.h
++++ b/src/include/c.h
+@@ -1399,6 +1399,21 @@ typedef intptr_t sigjmp_buf[5];
+ #define NON_EXEC_STATIC static
+ #endif
+ 
++#ifndef alloca
++# ifdef __GNUC__
++#  define alloca __builtin_alloca
++# elif defined(__BUILTIN_VA_ARG_INCR)
++#  include <alloca.h>
++# elif defined(_AIX)
++#  define alloca __alloca
++# elif defined(_MSC_VER)
++#  include <malloc.h>
++#  define alloca _alloca
++# elif defined(__STDC__) || defined(__C99__FUNC__)
++#  include <stdlib.h>
++# endif
++#endif
++
+ /* /port compatibility functions */
+ #include "port.h"
+ 
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index 4ec0a3384c..d452aea453 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -78,6 +78,7 @@ typedef struct Json
+ 	bool		is_json;		/* json or jsonb */
+ } Json;
+ 
++#define JsonIsTemporary(json)		((json)->obj.isTemporary)
+ 
+ #ifndef JSONXOID
+ # define JSONXOID JSONBOID
+@@ -100,9 +101,10 @@ typedef struct Json
+ #define JsonGetDatum(json)			JsonxPGetDatum(json)
+ 
+ #undef DatumGetJsonbP
+-#define DatumGetJsonbP(datum)		DatumGetJson(datum, &jsonbContainerOps)
+-#define DatumGetJsontP(datum)		DatumGetJson(datum, &jsontContainerOps)
+-#define DatumGetJsonxP(datum)		DatumGetJson(datum, JsonxContainerOps)
++#define DatumGetJsonbP(datum)		DatumGetJson(datum, &jsonbContainerOps, NULL)
++#define DatumGetJsontP(datum)		DatumGetJson(datum, &jsontContainerOps, NULL)
++#define DatumGetJsonxP(datum)		DatumGetJson(datum, JsonxContainerOps, NULL)
++#define DatumGetJsonxTmp(datum,tmp)	DatumGetJson(datum, JsonxContainerOps, tmp)
+ 
+ #undef DatumGetJsonbPCopy
+ #define DatumGetJsonbPCopy(datum)	DatumGetJsonbP(PointerGetDatum(PG_DETOAST_DATUM_COPY(datum)))
+@@ -111,15 +113,20 @@ typedef struct Json
+ 
+ #undef PG_RETURN_JSONB_P
+ #define PG_RETURN_JSONB_P(x)		PG_RETURN_DATUM(JsonGetDatum(x))
++#define PG_RETURN_JSONT_P(x)		PG_RETURN_DATUM(JsontPGetDatum(x))
+ 
+-#undef	PG_GETARG_JSONB_P
+-#define PG_GETARG_JSONB_P(n)		DatumGetJsonxP(PG_GETARG_DATUM(n))
++#define PG_GETARG_JSONX_TMP(n, tmp)	DatumGetJsonxTmp(PG_GETARG_DATUM(n), tmp)
+ 
++#undef	PG_GETARG_JSONB_P
++#define PG_GETARG_JSONB_P(n)		PG_GETARG_JSONX_TMP(n, alloca(sizeof(Json))) /* FIXME conditional alloca() */
+ #define PG_GETARG_JSONT_P(n)		DatumGetJsontP(PG_GETARG_DATUM(n))
+ 
++#define PG_FREE_IF_COPY_JSONB(json, n) JsonFree(json)
++
+ #undef	PG_GETARG_JSONB_P_COPY
+ #define PG_GETARG_JSONB_P_COPY(x)	DatumGetJsonxPCopy(PG_GETARG_DATUM(x))
+ 
++
+ #define JsonRoot(json)				(&(json)->root)
+ #define JsonGetSize(json)			(JsonRoot(json)->len)
+ #undef JsonbRoot
+@@ -210,7 +217,10 @@ JsonIteratorNext(JsonIterator **it, JsonValue *val, bool skipNested)
+ #define compareJsonbContainers			JsonCompareContainers
+ #define equalsJsonbScalarValue			JsonValueScalarEquals
+ 
+-extern Json *DatumGetJson(Datum value, JsonContainerOps *ops);
++extern Json *DatumGetJson(Datum val, JsonContainerOps *ops, Json *tmp);
++
++extern void JsonFree(Json *json);
++extern Json *JsonCopyTemporary(Json *tmp);
+ 
+ extern JsonValue *JsonFindValueInContainer(JsonContainer *json, uint32 flags,
+ 										   JsonValue *key);
+@@ -243,6 +253,12 @@ JsonIteratorFree(JsonIterator *it)
+ 		it = JsonIteratorFreeAndGetParent(it);
+ }
+ 
++static inline Json *
++JsonGetNonTemporary(Json *json)
++{
++	return JsonIsTemporary(json) ? JsonCopyTemporary(json) : json;
++}
++
+ extern Json *JsonValueToJson(JsonValue *val);
+ extern JsonValue *JsonToJsonValue(Json *json, JsonValue *jv);
+ extern JsonValue *JsonValueUnpackBinary(const JsonValue *jbv);
+-- 
+2.43.0
+

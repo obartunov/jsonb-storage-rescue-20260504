@@ -1,0 +1,158 @@
+From b42c1ec56dc8af92c40a1f8c8c36adf6a6cac977 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Wed, 11 Jan 2023 03:09:08 +0300
+Subject: [PATCH 122/127] TMP: Fix warnings
+
+---
+ contrib/jsonb_toaster/jsonb_toast_internals.c |  2 ++
+ contrib/jsonb_toaster/jsonb_toaster.c         | 35 ++++++++++---------
+ 2 files changed, 20 insertions(+), 17 deletions(-)
+
+diff --git a/contrib/jsonb_toaster/jsonb_toast_internals.c b/contrib/jsonb_toaster/jsonb_toast_internals.c
+index 70f2e6cfb2..8c33edc101 100644
+--- a/contrib/jsonb_toaster/jsonb_toast_internals.c
++++ b/contrib/jsonb_toaster/jsonb_toast_internals.c
+@@ -900,6 +900,7 @@ jsonx_toast_delete_datum(Datum value, bool is_speculative)
+ 	table_close(toastrel, NoLock);
+ }
+ 
++#if 0
+ static void
+ jsonx_process_toast_chunk(Relation toastrel, Oid valueid, struct varlena *result,
+ 					int chunk_data_size, int attrsize, int chunksize,
+@@ -953,6 +954,7 @@ jsonx_process_toast_chunk(Relation toastrel, Oid valueid, struct varlena *result
+ 		   chunkdata + chcpystrt,
+ 		   (chcpyend - chcpystrt) + 1);
+ }
++#endif
+ 
+ static void
+ jsonx_create_fetch_datum_iterator_scan(JsonxFetchDatumIterator iter, int32 first_chunkno)
+diff --git a/contrib/jsonb_toaster/jsonb_toaster.c b/contrib/jsonb_toaster/jsonb_toaster.c
+index 64340efa2a..ce4634cdf5 100644
+--- a/contrib/jsonb_toaster/jsonb_toaster.c
++++ b/contrib/jsonb_toaster/jsonb_toaster.c
+@@ -2914,6 +2914,9 @@ jsonb_toaster_save_object(Relation rel, Oid toasterid, JsonContainer *root,
+ 		JsonContainer *jc;
+ 		JsonbContainerHeader *jbc;
+ 
++		Datum value_to_toast;
++		bool compress_chunks;
++
+ 		for (i = 0; i < nkeys; i++)
+ 		{
+ 			if (pairs[i].value.type == jbvBinary &&
+@@ -3045,9 +3048,6 @@ jsonb_toaster_save_object(Relation rel, Oid toasterid, JsonContainer *root,
+ 		if (!jsonb_toast_fields)
+ 			goto exit;
+ 
+-		Datum value_to_toast;
+-		bool compress_chunks;
+-
+ 		if (jsonb_compress_chunks && orig_val)
+ 		{
+ 			compress_chunks = true;
+@@ -3108,8 +3108,8 @@ jsonb_toaster_save_object(Relation rel, Oid toasterid, JsonContainer *root,
+ 
+ 		//Assert(VARSIZE_ANY(toasted_val) == TOAST_POINTER_SIZE);
+ 
+-		fields[max_key_idx].orig_value = (Datum) 0;
+-		fields[max_key_idx].value = (Datum) 0;
++		fields[max_key_idx].orig_value = NULL;
++		fields[max_key_idx].value = NULL;
+ 		fields[max_key_idx].size = offsetof(JsonbToastedContainerPointer, data) + VARSIZE_ANY(toasted_val); //TOAST_POINTER_SIZE;
+ 		fields[max_key_idx].status = 't';
+ 		pairs[max_key_idx].value.val.binary.data = jsonxzInitContainerFromDatum(jc, toasted_val);
+@@ -3652,7 +3652,7 @@ jsonb_toaster_default_toast(Relation rel, Oid toasterid, char cmethod,
+ 									  NULL, options, NULL, NULL, false);
+ }
+ 
+-static struct varlena *
++static Datum
+ jsonb_toaster_toast(Relation rel, Oid toasterid,
+ 					Datum new_val, Datum old_val,
+ 					int max_inline_size, int options)
+@@ -3678,10 +3678,10 @@ jsonb_toaster_toast(Relation rel, Oid toasterid,
+ 
+ 	jsonbFreeIterators();
+ 
+-	return (struct varlena *) DatumGetPointer(res);
++	return res;
+ }
+ 
+-static struct varlena *
++static Datum
+ jsonb_toaster_update_toast(Relation rel, Oid toasterid,
+ 						   Datum new_val, Datum old_val,
+ 						   int options)
+@@ -3699,10 +3699,10 @@ jsonb_toaster_update_toast(Relation rel, Oid toasterid,
+ 
+ 	jsonbFreeIterators();
+ 
+-	return (struct varlena *) DatumGetPointer(res);
++	return res;
+ }
+ 
+-static struct varlena *
++static Datum
+ jsonb_toaster_copy_toast(Relation rel, Oid toasterid,
+ 						 Datum new_val, int options)
+ {
+@@ -3717,7 +3717,7 @@ jsonb_toaster_copy_toast(Relation rel, Oid toasterid,
+ 
+ 	jsonbFreeIterators();
+ 
+-	return (struct varlena *) DatumGetPointer(res);
++	return res;
+ }
+ 
+ static void
+@@ -3733,11 +3733,11 @@ jsonb_toaster_delete_toast(Datum val, bool is_speculative)
+ 	jsonbFreeIterators();
+ }
+ 
+-static struct varlena *
++static Datum
+ jsonb_toaster_detoast(Datum toastptr, int sliceoffset, int slicelength)
+ {
+ 	struct varlena *result;
+-	Json		jsbuf;
++	//Json		jsbuf;
+ 	Json	   *js;
+ 	JsonValue	bin;
+ 	void	   *detoasted;
+@@ -3758,7 +3758,7 @@ jsonb_toaster_detoast(Datum toastptr, int sliceoffset, int slicelength)
+ 	jsonbFreeIterators();
+ 
+ 	if (sliceoffset == 0 && (slicelength < 0 || slicelength >= len))
+-		return detoasted;
++		return PointerGetDatum(detoasted);
+ 
+ 	if (sliceoffset < 0)
+ 		sliceoffset = 0;
+@@ -3774,7 +3774,7 @@ jsonb_toaster_detoast(Datum toastptr, int sliceoffset, int slicelength)
+ 
+ 	pfree(detoasted);
+ 
+-	return result;
++	return PointerGetDatum(result);
+ }
+ 
+ static void *
+@@ -3789,10 +3789,11 @@ jsonb_toaster_vtable(Datum toast_ptr)
+ }
+ 
+ static void
+-jsonb_toaster_init(Relation rel, Datum reloptions, LOCKMODE lockmode,
++jsonb_toaster_init(Relation rel, Oid toastoid, Oid toastindexoid,
++				   Datum reloptions, LOCKMODE lockmode,
+ 				   bool check, Oid OIDOldToast)
+ {
+-	(void) create_toast_table(rel, InvalidOid, InvalidOid, reloptions,
++	(void) create_toast_table(rel, toastoid, toastindexoid, reloptions,
+ 							  lockmode, check, OIDOldToast);
+ }
+ 
+-- 
+2.43.0
+

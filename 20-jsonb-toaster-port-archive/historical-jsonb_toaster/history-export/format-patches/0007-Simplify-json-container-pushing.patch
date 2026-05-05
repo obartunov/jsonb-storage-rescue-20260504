@@ -1,0 +1,74 @@
+From fe470327d6c6957364179efea70e8701b8fd4e32 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Thu, 28 Jul 2016 17:00:04 +0300
+Subject: [PATCH 007/127] Simplify json container pushing
+
+---
+ src/backend/utils/adt/jsonfuncs.c | 44 +++++--------------------------
+ 1 file changed, 6 insertions(+), 38 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonfuncs.c b/src/backend/utils/adt/jsonfuncs.c
+index 9819e1a45c..fc81754017 100644
+--- a/src/backend/utils/adt/jsonfuncs.c
++++ b/src/backend/utils/adt/jsonfuncs.c
+@@ -4991,24 +4991,9 @@ setPathObject(JsonbIterator **it, Datum *path_elems, bool *path_nulls,
+ 			}
+ 
+ 			(void) pushJsonbValue(st, r, &k);
+-			r = JsonbIteratorNext(it, &v, false);
+-			(void) pushJsonbValue(st, r, r < WJB_BEGIN_ARRAY ? &v : NULL);
+-			if (r == WJB_BEGIN_ARRAY || r == WJB_BEGIN_OBJECT)
+-			{
+-				int			walking_level = 1;
+-
+-				while (walking_level != 0)
+-				{
+-					r = JsonbIteratorNext(it, &v, false);
+-
+-					if (r == WJB_BEGIN_ARRAY || r == WJB_BEGIN_OBJECT)
+-						++walking_level;
+-					if (r == WJB_END_ARRAY || r == WJB_END_OBJECT)
+-						--walking_level;
+-
+-					(void) pushJsonbValue(st, r, r < WJB_BEGIN_ARRAY ? &v : NULL);
+-				}
+-			}
++			r = JsonbIteratorNext(it, &v, true);
++			Assert(r == WJB_VALUE);
++			(void) pushJsonbValue(st, r, &v);
+ 		}
+ 	}
+ 
+@@ -5149,26 +5134,9 @@ setPathArray(JsonbIterator **it, Datum *path_elems, bool *path_nulls,
+ 		}
+ 		else
+ 		{
+-			r = JsonbIteratorNext(it, &v, false);
+-
+-			(void) pushJsonbValue(st, r, r < WJB_BEGIN_ARRAY ? &v : NULL);
+-
+-			if (r == WJB_BEGIN_ARRAY || r == WJB_BEGIN_OBJECT)
+-			{
+-				int			walking_level = 1;
+-
+-				while (walking_level != 0)
+-				{
+-					r = JsonbIteratorNext(it, &v, false);
+-
+-					if (r == WJB_BEGIN_ARRAY || r == WJB_BEGIN_OBJECT)
+-						++walking_level;
+-					if (r == WJB_END_ARRAY || r == WJB_END_OBJECT)
+-						--walking_level;
+-
+-					(void) pushJsonbValue(st, r, r < WJB_BEGIN_ARRAY ? &v : NULL);
+-				}
+-			}
++			r = JsonbIteratorNext(it, &v, true);
++			Assert(r == WJB_ELEM);
++			(void) pushJsonbValue(st, r, &v);
+ 		}
+ 	}
+ 
+-- 
+2.43.0
+

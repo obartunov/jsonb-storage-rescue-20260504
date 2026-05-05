@@ -1,0 +1,840 @@
+From d5a568a5ad026f17a1b45ffda0a142f407eb95bc Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Sun, 19 Jun 2022 15:37:43 +0300
+Subject: [PATCH 118/127] Rename JSON_TRANSFORM to JSON_MODIFY
+
+---
+ src/backend/executor/execExprInterp.c       |   2 +-
+ src/backend/parser/gram.y                   |  10 +-
+ src/backend/parser/parse_expr.c             |  12 +-
+ src/backend/utils/adt/jsonpath_exec.c       |  12 +-
+ src/backend/utils/adt/ruleutils.c           |   2 +-
+ src/include/nodes/parsenodes.h              |   4 +-
+ src/include/nodes/primnodes.h               |   2 +-
+ src/include/parser/kwlist.h                 |   2 +-
+ src/test/regress/expected/jsonb_sqljson.out | 162 ++++++++++----------
+ src/test/regress/sql/jsonb_sqljson.sql      | 154 +++++++++----------
+ 10 files changed, 181 insertions(+), 181 deletions(-)
+
+diff --git a/src/backend/executor/execExprInterp.c b/src/backend/executor/execExprInterp.c
+index a74a36d3de..369531eaf3 100644
+--- a/src/backend/executor/execExprInterp.c
++++ b/src/backend/executor/execExprInterp.c
+@@ -5231,7 +5231,7 @@ ExecEvalJsonTransform(ExprState *state, ExprEvalStep *op, ExprContext *econtext)
+ 			op->d.jsontransform.ops[i].expr.isnull)
+ 			ereport(ERROR,
+ 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+-					 errmsg("JSON_TRANSFORM called with NULL input")));
++					 errmsg("JSON_MODIFY called with NULL input")));
+ 
+ 		path = DatumGetJsonPathP(op->d.jsontransform.ops[i].pathspec.value);
+ 		res = JsonPathTransform(res, path,
+diff --git a/src/backend/parser/gram.y b/src/backend/parser/gram.y
+index 9052c24f70..d7359b59d6 100644
+--- a/src/backend/parser/gram.y
++++ b/src/backend/parser/gram.y
+@@ -823,8 +823,8 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 	INNER_P INOUT INPUT_P INSENSITIVE INSERT INSTEAD INT_P INTEGER
+ 	INTERSECT INTERVAL INTO INVOKER IS ISNULL ISOLATION
+ 
+-	JOIN JSON JSON_ARRAY JSON_ARRAYAGG JSON_EXISTS JSON_OBJECT JSON_OBJECTAGG
+-	JSON_QUERY JSON_SCALAR JSON_SERIALIZE JSON_TABLE JSON_TRANSFORM JSON_VALUE
++	JOIN JSON JSON_ARRAY JSON_ARRAYAGG JSON_EXISTS JSON_MODIFY JSON_OBJECT
++	JSON_OBJECTAGG JSON_QUERY JSON_SCALAR JSON_SERIALIZE JSON_TABLE JSON_VALUE
+ 
+ 	KEY KEYS KEEP
+ 
+@@ -17294,7 +17294,7 @@ json_array_aggregate_order_by_clause_opt:
+ 		;
+ 
+ json_transform_expr:
+-			JSON_TRANSFORM '('
++			JSON_MODIFY '('
+ 				json_context_item ','
+ 				json_transform_op_list
+ 				json_output_clause_opt
+@@ -18273,13 +18273,13 @@ col_name_keyword:
+ 			| JSON_ARRAY
+ 			| JSON_ARRAYAGG
+ 			| JSON_EXISTS
++			| JSON_MODIFY
+ 			| JSON_OBJECT
+ 			| JSON_OBJECTAGG
+ 			| JSON_QUERY
+ 			| JSON_SCALAR
+ 			| JSON_SERIALIZE
+ 			| JSON_TABLE
+-			| JSON_TRANSFORM
+ 			| JSON_VALUE
+ 			| LEAST
+ 			| NATIONAL
+@@ -18644,13 +18644,13 @@ bare_label_keyword:
+ 			| JSON_ARRAY
+ 			| JSON_ARRAYAGG
+ 			| JSON_EXISTS
++			| JSON_MODIFY
+ 			| JSON_OBJECT
+ 			| JSON_OBJECTAGG
+ 			| JSON_QUERY
+ 			| JSON_SCALAR
+ 			| JSON_SERIALIZE
+ 			| JSON_TABLE
+-			| JSON_TRANSFORM
+ 			| JSON_VALUE
+ 			| KEEP
+ 			| KEY
+diff --git a/src/backend/parser/parse_expr.c b/src/backend/parser/parse_expr.c
+index 81612917c8..763cc3688a 100644
+--- a/src/backend/parser/parse_expr.c
++++ b/src/backend/parser/parse_expr.c
+@@ -4200,7 +4200,7 @@ coerceJsonExpr(ParseState *pstate, Node *expr, const JsonReturning *returning)
+ }
+ 
+ /*
+- * Transform a JSON output clause of JSON_VALUE, JSON_QUERY and JSON_TRANSFORM.
++ * Transform a JSON output clause of JSON_VALUE, JSON_QUERY and JSON_MODIFY.
+  */
+ static JsonReturning *
+ transformJsonExprOutput(ParseState *pstate, Node *formatted_expr,
+@@ -4697,19 +4697,19 @@ transformJsonTransformOp(ParseState *pstate, JsonTransformOp *jto,
+ 	if (!((1 << op->on_null) & on_null_mask))
+ 		ereport(ERROR,
+ 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+-				 errmsg("invalid ON NULL behavior in JSON_TRANSFORM()"),
++				 errmsg("invalid ON NULL behavior in JSON_MODIFY()"),
+ 				 parser_errposition(pstate, exprLocation((Node *) jto))));
+ 
+ 	if (!((1 << op->on_missing) & on_missing_mask))
+ 		ereport(ERROR,
+ 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+-				 errmsg("invalid ON MISSING behavior in JSON_TRANSFORM()"),
++				 errmsg("invalid ON MISSING behavior in JSON_MODIFY()"),
+ 				 parser_errposition(pstate, exprLocation((Node *) jto))));
+ 
+ 	if (!((1 << op->on_existing) & on_existing_mask))
+ 		ereport(ERROR,
+ 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+-				 errmsg("invalid ON EXISTING behavior in JSON_TRANSFORM()"),
++				 errmsg("invalid ON EXISTING behavior in JSON_MODIFY()"),
+ 				 parser_errposition(pstate, exprLocation((Node *) jto))));
+ 
+ 	op->pathspec =
+@@ -4738,7 +4738,7 @@ transformJsonTransformOp(ParseState *pstate, JsonTransformOp *jto,
+ }
+ 
+ /*
+- * Transform a JSON_TRANSFORM() expression.
++ * Transform a JSON_MODIFY() expression.
+  */
+ static Node *
+ transformJsonTransform(ParseState *pstate, JsonTransform *jst)
+@@ -4760,7 +4760,7 @@ transformJsonTransform(ParseState *pstate, JsonTransform *jst)
+ 	if (expr_typid != JSONBOID)
+ 		ereport(ERROR,
+ 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+-				 errmsg("%s() is not yet implemented for the json type", "JSON_TRANSFORM"),
++				 errmsg("%s() is not yet implemented for the json type", "JSON_MODIFY"),
+ 				 errhint("Try casting the argument to jsonb"),
+ 				 parser_errposition(pstate, jst->location)));
+ 
+diff --git a/src/backend/utils/adt/jsonpath_exec.c b/src/backend/utils/adt/jsonpath_exec.c
+index d8cbf64051..ed17dcf26a 100644
+--- a/src/backend/utils/adt/jsonpath_exec.c
++++ b/src/backend/utils/adt/jsonpath_exec.c
+@@ -852,7 +852,7 @@ executeMutateAction(JsonPathExecContext *cxt, JsonbMutator *mutator,
+ 			if (!JsonbMutatorIsArray(mutator))
+ 				ereport(ERROR,
+ 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE), /* XXX */
+-					 errmsg("argument of %s APPEND is not an array", "JSON_TRANSFORM()")));
++					 errmsg("argument of %s APPEND is not an array", "JSON_MODIFY()")));
+ 
+ 			if (!cxt->update.value && cxt->update.onNull == JSTB_IGNORE)
+ 				return NULL;
+@@ -875,7 +875,7 @@ executeMutateAction(JsonPathExecContext *cxt, JsonbMutator *mutator,
+ 		if (cxt->update.onExisting == JSTB_ERROR)
+ 			ereport(ERROR,
+ 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE), /* XXX */
+-					 errmsg("existing value in %s", "JSON_TRANSFORM()")));
++					 errmsg("existing value in %s", "JSON_MODIFY()")));
+ 
+ 		if (cxt->update.onExisting == JSTB_IGNORE)
+ 			return NULL;
+@@ -892,14 +892,14 @@ executeMutateAction(JsonPathExecContext *cxt, JsonbMutator *mutator,
+ 				ereport(ERROR,
+ 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE), /* XXX */
+ 					 errmsg("invalid path in RENAME operation of %s",
+-							"JSON_TRANSFORM()")));
++							"JSON_MODIFY()")));
+ 
+ 			if (!cxt->update.value ||
+ 				cxt->update.value->type != jbvString)
+ 				ereport(ERROR,
+ 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE), /* XXX */
+ 					 errmsg("invalid key name value in RENAME operation of %s",
+-							"JSON_TRANSFORM()")));
++							"JSON_MODIFY()")));
+ 
+ 			JsonbMutatorRemoveCurrent(mutator);
+ 			JsonbObjectMutatorInsert((JsonObjectMutator *) mutator,
+@@ -917,7 +917,7 @@ executeMutateAction(JsonPathExecContext *cxt, JsonbMutator *mutator,
+ 		if (cxt->update.onMissing == JSTB_ERROR)
+ 			ereport(ERROR,
+ 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE), /* XXX */
+-					 errmsg("missing value in %s", "JSON_TRANSFORM()")));
++					 errmsg("missing value in %s", "JSON_MODIFY()")));
+ 
+ 		/* TODO create path ??? */
+ 		if (cxt->update.onMissing == JSTB_CREATE)
+@@ -1291,7 +1291,7 @@ executeJsonPathUpdate(JsonPath *path, void *vars, JsonPathVarCallback getVar,
+ 	if (cxt.update.missing && onMissing == JSTB_ERROR)
+ 		ereport(ERROR,
+ 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE), /* XXX */
+-				 errmsg("missing value in %s", "JSON_TRANSFORM()")));
++				 errmsg("missing value in %s", "JSON_MODIFY()")));
+ 
+ 	return resjbv ? resjbv : copyJsonbValue(&jbv_root);
+ }
+diff --git a/src/backend/utils/adt/ruleutils.c b/src/backend/utils/adt/ruleutils.c
+index 2e587714d6..a13af54cdb 100644
+--- a/src/backend/utils/adt/ruleutils.c
++++ b/src/backend/utils/adt/ruleutils.c
+@@ -9878,7 +9878,7 @@ get_rule_expr(Node *node, deparse_context *context,
+ 				JsonTransformExpr *jtexpr = (JsonTransformExpr *) node;
+ 				ListCell *lc;
+ 
+-				appendStringInfoString(buf, "JSON_TRANSFORM(");
++				appendStringInfoString(buf, "JSON_MODIFY(");
+ 				get_rule_expr(jtexpr->formatted_expr, context, showimplicit);
+ 
+ 				foreach(lc, jtexpr->ops)
+diff --git a/src/include/nodes/parsenodes.h b/src/include/nodes/parsenodes.h
+index 164af3578d..f6bd9e1385 100644
+--- a/src/include/nodes/parsenodes.h
++++ b/src/include/nodes/parsenodes.h
+@@ -1895,7 +1895,7 @@ typedef struct JsonArrayAgg
+ 
+ /*
+  * JsonTransform -
+- *		untransformed representation of JSON_TRANSFORM()
++ *		untransformed representation of JSON_MODIFY()
+  */
+ typedef struct JsonTransform
+ {
+@@ -1909,7 +1909,7 @@ typedef struct JsonTransform
+ 
+ /*
+  * JsonTransformOp -
+- *		untransformed representation of JSON_TRANSFORM() operations
++ *		untransformed representation of JSON_MODIFY() operations
+  */
+ typedef struct JsonTransformOp
+ {
+diff --git a/src/include/nodes/primnodes.h b/src/include/nodes/primnodes.h
+index c1528deda3..b15aed5ddd 100644
+--- a/src/include/nodes/primnodes.h
++++ b/src/include/nodes/primnodes.h
+@@ -1655,7 +1655,7 @@ typedef enum JsonTransformBehavior
+ } JsonTransformBehavior;
+ 
+ /*
+- * Transformed JSON_TRANSFORM() expression.
++ * Transformed JSON_MODIFY() expression.
+  */
+ typedef struct JsonTransformExpr
+ {
+diff --git a/src/include/parser/kwlist.h b/src/include/parser/kwlist.h
+index f89e929767..3225ca871b 100644
+--- a/src/include/parser/kwlist.h
++++ b/src/include/parser/kwlist.h
+@@ -239,13 +239,13 @@ PG_KEYWORD("json", JSON, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("json_array", JSON_ARRAY, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("json_arrayagg", JSON_ARRAYAGG, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("json_exists", JSON_EXISTS, COL_NAME_KEYWORD, BARE_LABEL)
++PG_KEYWORD("json_modify", JSON_MODIFY, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("json_object", JSON_OBJECT, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("json_objectagg", JSON_OBJECTAGG, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("json_query", JSON_QUERY, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("json_scalar", JSON_SCALAR, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("json_serialize", JSON_SERIALIZE, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("json_table", JSON_TABLE, COL_NAME_KEYWORD, BARE_LABEL)
+-PG_KEYWORD("json_transform", JSON_TRANSFORM, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("json_value", JSON_VALUE, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("keep", KEEP, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("key", KEY, UNRESERVED_KEYWORD, BARE_LABEL)
+diff --git a/src/test/regress/expected/jsonb_sqljson.out b/src/test/regress/expected/jsonb_sqljson.out
+index e2033e463f..d86ba68484 100644
+--- a/src/test/regress/expected/jsonb_sqljson.out
++++ b/src/test/regress/expected/jsonb_sqljson.out
+@@ -2133,320 +2133,320 @@ SELECT sum(JSON_VALUE(js, '$' RETURNING numeric ERROR ON ERROR)) FROM test_paral
+ (1 row)
+ 
+ DROP TABLE test_parallel_jsonb_value;
+--- Test JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0]' = NULL);
++-- Test JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[0]' = NULL);
+  ?column?  
+ -----------
+  [null, 2]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0]' = NULL REMOVE ON NULL);
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[0]' = NULL REMOVE ON NULL);
+  ?column? 
+ ----------
+  [2]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[1]' = NULL);
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[1]' = NULL);
+  ?column?  
+ -----------
+  [1, null]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[1]' = NULL REMOVE ON NULL);
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[1]' = NULL REMOVE ON NULL);
+  ?column? 
+ ----------
+  [1]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0 TO 4]' = NULL);
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[0 TO 4]' = NULL);
+             ?column?            
+ --------------------------------
+  [null, null, null, null, null]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0 TO 4]' = NULL REMOVE ON NULL);
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[0 TO 4]' = NULL REMOVE ON NULL);
+  ?column? 
+ ----------
+  []
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[4]' = NULL);
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[4]' = NULL);
+          ?column?         
+ --------------------------
+  [1, 2, null, null, null]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[4]' = NULL REMOVE ON NULL);
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[4]' = NULL REMOVE ON NULL);
+  ?column? 
+ ----------
+  [1, 2]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[{"a":{"x":2}},{"a":{"y":3}}]'), SET '$[*].*.y' = 5 ERROR ON MISSING);
+-ERROR:  missing value in JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('[{"a":{"x":2}},{"a":{"y":3}}]'), SET '$[*].*.y ? (@ >= 3)' = 5 ERROR ON MISSING);
++SELECT JSON_MODIFY(jsonb('[{"a":{"x":2}},{"a":{"y":3}}]'), SET '$[*].*.y' = 5 ERROR ON MISSING);
++ERROR:  missing value in JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('[{"a":{"x":2}},{"a":{"y":3}}]'), SET '$[*].*.y ? (@ >= 3)' = 5 ERROR ON MISSING);
+               ?column?              
+ ------------------------------------
+  [{"a": {"x": 2}}, {"a": {"y": 5}}]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[{"x":2},{"y":3}]'), SET '$[*].y' = 5 ERROR ON MISSING);
+-ERROR:  missing value in JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('[{"x":2},{"y":3}]'), SET '$[*].y ? (@ >= 3)' = 5 ERROR ON MISSING);
++SELECT JSON_MODIFY(jsonb('[{"x":2},{"y":3}]'), SET '$[*].y' = 5 ERROR ON MISSING);
++ERROR:  missing value in JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('[{"x":2},{"y":3}]'), SET '$[*].y ? (@ >= 3)' = 5 ERROR ON MISSING);
+        ?column?       
+ ----------------------
+  [{"x": 2}, {"y": 5}]
+ (1 row)
+ 
+ -- [1,{},[5],[5]]
+-SELECT JSON_TRANSFORM(jsonb('[1,{},[],[1]]'), SET '$[*][0]' = 5 ERROR ON EXISTING);
+-ERROR:  existing value in JSON_TRANSFORM()
++SELECT JSON_MODIFY(jsonb('[1,{},[],[1]]'), SET '$[*][0]' = 5 ERROR ON EXISTING);
++ERROR:  existing value in JSON_MODIFY()
+ -- [1,{},[],[5]]
+-SELECT JSON_TRANSFORM(jsonb('[1,{},[],[1]]'), SET '$[*][0]?(@>0)' = 5 ERROR ON EXISTING);
+-ERROR:  existing value in JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('[0]'), SET '$[0][0]' = 5);
++SELECT JSON_MODIFY(jsonb('[1,{},[],[1]]'), SET '$[*][0]?(@>0)' = 5 ERROR ON EXISTING);
++ERROR:  existing value in JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('[0]'), SET '$[0][0]' = 5);
+  ?column? 
+ ----------
+  [5]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[0]'), SET '$[0][0]' = 5 ERROR ON EXISTING);
+-ERROR:  existing value in JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('0'),  INSERT '$[0]' = 1);
+-ERROR:  existing value in JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('0'),  INSERT '$[0]' = 1 REPLACE ON EXISTING);
++SELECT JSON_MODIFY(jsonb('[0]'), SET '$[0][0]' = 5 ERROR ON EXISTING);
++ERROR:  existing value in JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('0'),  INSERT '$[0]' = 1);
++ERROR:  existing value in JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('0'),  INSERT '$[0]' = 1 REPLACE ON EXISTING);
+  ?column? 
+ ----------
+  1
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{}'), INSERT '$[0]' = 1);
+-ERROR:  existing value in JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('[]'), INSERT '$[0]' = 1);
++SELECT JSON_MODIFY(jsonb('{}'), INSERT '$[0]' = 1);
++ERROR:  existing value in JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('[]'), INSERT '$[0]' = 1);
+  ?column? 
+ ----------
+  [1]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[]'), INSERT '$[3]' = 1);
++SELECT JSON_MODIFY(jsonb('[]'), INSERT '$[3]' = 1);
+        ?column?        
+ -----------------------
+  [null, null, null, 1]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[0]' = 0);
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), INSERT '$[0]' = 0);
+    ?column?   
+ --------------
+  [0, 1, 2, 3]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[1]' = 0);
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), INSERT '$[1]' = 0);
+    ?column?   
+ --------------
+  [1, 0, 2, 3]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[2]' = 0);
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), INSERT '$[2]' = 0);
+    ?column?   
+ --------------
+  [1, 2, 0, 3]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[3]' = 0);
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), INSERT '$[3]' = 0);
+    ?column?   
+ --------------
+  [1, 2, 3, 0]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[6]' = 0);
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), INSERT '$[6]' = 0);
+             ?column?            
+ --------------------------------
+  [1, 2, 3, null, null, null, 0]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[last]' = 0);
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), INSERT '$[last]' = 0);
+    ?column?   
+ --------------
+  [1, 2, 0, 3]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[last + 1]' = 0);
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), INSERT '$[last + 1]' = 0);
+    ?column?   
+ --------------
+  [1, 2, 3, 0]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), INSERT '$.a' = '5');
+-ERROR:  existing value in JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), INSERT '$.a' = '5' REPLACE ON EXISTING);
++SELECT JSON_MODIFY(jsonb('{"a": 0}'), INSERT '$.a' = '5');
++ERROR:  existing value in JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('{"a": 0}'), INSERT '$.a' = '5' REPLACE ON EXISTING);
+   ?column?  
+ ------------
+  {"a": "5"}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), INSERT '$.a[0]' = '5');
+-ERROR:  existing value in JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('{"a": [0,1,2]}'), INSERT '$.a[1]' = 5);
++SELECT JSON_MODIFY(jsonb('{"a": 0}'), INSERT '$.a[0]' = '5');
++ERROR:  existing value in JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('{"a": [0,1,2]}'), INSERT '$.a[1]' = 5);
+       ?column?       
+ ---------------------
+  {"a": [0, 5, 1, 2]}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{"a": [0,1,2]}'), INSERT '$.a[*] ? (@ > 0)' = 5);
++SELECT JSON_MODIFY(jsonb('{"a": [0,1,2]}'), INSERT '$.a[*] ? (@ > 0)' = 5);
+         ?column?        
+ ------------------------
+  {"a": [0, 5, 1, 5, 2]}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[0]'),  INSERT '$[0][0]' = 5);
+-ERROR:  existing value in JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('[0]'),  INSERT '$[0][0]' = 5 REPLACE ON EXISTING);
++SELECT JSON_MODIFY(jsonb('[0]'),  INSERT '$[0][0]' = 5);
++ERROR:  existing value in JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('[0]'),  INSERT '$[0][0]' = 5 REPLACE ON EXISTING);
+  ?column? 
+ ----------
+  [5]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('1'), REMOVE '$');
++SELECT JSON_MODIFY(jsonb('1'), REMOVE '$');
+ ERROR:  cannor remove root jsonb value
+-SELECT JSON_TRANSFORM(jsonb('{}'), REMOVE '$.a');
++SELECT JSON_MODIFY(jsonb('{}'), REMOVE '$.a');
+  ?column? 
+ ----------
+  {}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{"a": 1}'), REMOVE '$.a');
++SELECT JSON_MODIFY(jsonb('{"a": 1}'), REMOVE '$.a');
+  ?column? 
+ ----------
+  {}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{"a": 1, "b": 2}'), REMOVE '$.a');
++SELECT JSON_MODIFY(jsonb('{"a": 1, "b": 2}'), REMOVE '$.a');
+  ?column? 
+ ----------
+  {"b": 2}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{"a": 1, "b": 2}'), REMOVE '$.*');
++SELECT JSON_MODIFY(jsonb('{"a": 1, "b": 2}'), REMOVE '$.*');
+  ?column? 
+ ----------
+  {}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[0]');
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), REMOVE '$[0]');
+  ?column? 
+ ----------
+  [2, 3]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[1]');
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), REMOVE '$[1]');
+  ?column? 
+ ----------
+  [1, 3]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[*]');
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), REMOVE '$[*]');
+  ?column? 
+ ----------
+  []
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[0 TO 1]');
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), REMOVE '$[0 TO 1]');
+  ?column? 
+ ----------
+  [3]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{"a": [3,1,4,2]}'), REMOVE '$.a ? (@ > 2)');
++SELECT JSON_MODIFY(jsonb('{"a": [3,1,4,2]}'), REMOVE '$.a ? (@ > 2)');
+    ?column?    
+ ---------------
+  {"a": [1, 2]}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('1'), RENAME '$.a' WITH 'b');
++SELECT JSON_MODIFY(jsonb('1'), RENAME '$.a' WITH 'b');
+  ?column? 
+ ----------
+  1
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[]'), RENAME '$.a' WITH 'b');
++SELECT JSON_MODIFY(jsonb('[]'), RENAME '$.a' WITH 'b');
+  ?column? 
+ ----------
+  []
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('1'), RENAME '$[0]' WITH 'b');
+-ERROR:  invalid path in RENAME operation of JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('{}'), RENAME '$.a' WITH 'b');
++SELECT JSON_MODIFY(jsonb('1'), RENAME '$[0]' WITH 'b');
++ERROR:  invalid path in RENAME operation of JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('{}'), RENAME '$.a' WITH 'b');
+  ?column? 
+ ----------
+  {}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{"c": 1}'), RENAME '$.a' WITH 'b');
++SELECT JSON_MODIFY(jsonb('{"c": 1}'), RENAME '$.a' WITH 'b');
+  ?column? 
+ ----------
+  {"c": 1}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2}'), RENAME '$.a' WITH 'b');
++SELECT JSON_MODIFY(jsonb('{"c": 1, "a": 2}'), RENAME '$.a' WITH 'b');
+      ?column?     
+ ------------------
+  {"b": 2, "c": 1}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.a' WITH 'b'); -- XXX
++SELECT JSON_MODIFY(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.a' WITH 'b'); -- XXX
+      ?column?     
+ ------------------
+  {"b": 3, "c": 1}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.x' WITH 'b');
++SELECT JSON_MODIFY(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.x' WITH 'b');
+          ?column?         
+ --------------------------
+  {"a": 2, "b": 3, "c": 1}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.x' WITH 'b' ERROR ON MISSING);
+-ERROR:  missing value in JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2}'), RENAME '$.* ? (@ > 1)' WITH 'x');
++SELECT JSON_MODIFY(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.x' WITH 'b' ERROR ON MISSING);
++ERROR:  missing value in JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('{"c": 1, "a": 2}'), RENAME '$.* ? (@ > 1)' WITH 'x');
+      ?column?     
+ ------------------
+  {"c": 1, "x": 2}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.* ? (@ > 1)' WITH 'x');
++SELECT JSON_MODIFY(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.* ? (@ > 1)' WITH 'x');
+      ?column?     
+ ------------------
+  {"c": 1, "x": 3}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[0]' WITH '5');
+-ERROR:  invalid path in RENAME operation of JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[*]' WITH '5');
+-ERROR:  invalid path in RENAME operation of JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[1]' WITH '5');
++SELECT JSON_MODIFY(jsonb('{"a": 0}'), RENAME '$.a[0]' WITH '5');
++ERROR:  invalid path in RENAME operation of JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('{"a": 0}'), RENAME '$.a[*]' WITH '5');
++ERROR:  invalid path in RENAME operation of JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('{"a": 0}'), RENAME '$.a[1]' WITH '5');
+  ?column? 
+ ----------
+  {"a": 0}
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[1]' WITH '5' ERROR ON MISSING);
+-ERROR:  missing value in JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('[]'), APPEND '$' = 5);
++SELECT JSON_MODIFY(jsonb('{"a": 0}'), RENAME '$.a[1]' WITH '5' ERROR ON MISSING);
++ERROR:  missing value in JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('[]'), APPEND '$' = 5);
+  ?column? 
+ ----------
+  [5]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), APPEND '$' = 5);
++SELECT JSON_MODIFY(jsonb('[1,2]'), APPEND '$' = 5);
+  ?column?  
+ -----------
+  [1, 2, 5]
+ (1 row)
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), APPEND '$[4]' = 5);
+-ERROR:  missing value in JSON_TRANSFORM()
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), APPEND '$[4]' = 5 CREATE ON MISSING);
++SELECT JSON_MODIFY(jsonb('[1,2]'), APPEND '$[4]' = 5);
++ERROR:  missing value in JSON_MODIFY()
++SELECT JSON_MODIFY(jsonb('[1,2]'), APPEND '$[4]' = 5 CREATE ON MISSING);
+         ?column?         
+ -------------------------
+  [1, 2, null, null, [5]]
+diff --git a/src/test/regress/sql/jsonb_sqljson.sql b/src/test/regress/sql/jsonb_sqljson.sql
+index 0ef6ccf068..d67cc9e2f8 100644
+--- a/src/test/regress/sql/jsonb_sqljson.sql
++++ b/src/test/regress/sql/jsonb_sqljson.sql
+@@ -976,86 +976,86 @@ SELECT sum(JSON_VALUE(js, '$' RETURNING numeric ERROR ON ERROR)) FROM test_paral
+ 
+ DROP TABLE test_parallel_jsonb_value;
+ 
+--- Test JSON_TRANSFORM()
++-- Test JSON_MODIFY()
+ 
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0]' = NULL);
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0]' = NULL REMOVE ON NULL);
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[1]' = NULL);
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[1]' = NULL REMOVE ON NULL);
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0 TO 4]' = NULL);
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0 TO 4]' = NULL REMOVE ON NULL);
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[4]' = NULL);
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[4]' = NULL REMOVE ON NULL);
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[0]' = NULL);
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[0]' = NULL REMOVE ON NULL);
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[1]' = NULL);
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[1]' = NULL REMOVE ON NULL);
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[0 TO 4]' = NULL);
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[0 TO 4]' = NULL REMOVE ON NULL);
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[4]' = NULL);
++SELECT JSON_MODIFY(jsonb('[1,2]'), SET '$[4]' = NULL REMOVE ON NULL);
+ 
+-SELECT JSON_TRANSFORM(jsonb('[{"a":{"x":2}},{"a":{"y":3}}]'), SET '$[*].*.y' = 5 ERROR ON MISSING);
+-SELECT JSON_TRANSFORM(jsonb('[{"a":{"x":2}},{"a":{"y":3}}]'), SET '$[*].*.y ? (@ >= 3)' = 5 ERROR ON MISSING);
++SELECT JSON_MODIFY(jsonb('[{"a":{"x":2}},{"a":{"y":3}}]'), SET '$[*].*.y' = 5 ERROR ON MISSING);
++SELECT JSON_MODIFY(jsonb('[{"a":{"x":2}},{"a":{"y":3}}]'), SET '$[*].*.y ? (@ >= 3)' = 5 ERROR ON MISSING);
+ 
+-SELECT JSON_TRANSFORM(jsonb('[{"x":2},{"y":3}]'), SET '$[*].y' = 5 ERROR ON MISSING);
+-SELECT JSON_TRANSFORM(jsonb('[{"x":2},{"y":3}]'), SET '$[*].y ? (@ >= 3)' = 5 ERROR ON MISSING);
++SELECT JSON_MODIFY(jsonb('[{"x":2},{"y":3}]'), SET '$[*].y' = 5 ERROR ON MISSING);
++SELECT JSON_MODIFY(jsonb('[{"x":2},{"y":3}]'), SET '$[*].y ? (@ >= 3)' = 5 ERROR ON MISSING);
+ 
+ -- [1,{},[5],[5]]
+-SELECT JSON_TRANSFORM(jsonb('[1,{},[],[1]]'), SET '$[*][0]' = 5 ERROR ON EXISTING);
++SELECT JSON_MODIFY(jsonb('[1,{},[],[1]]'), SET '$[*][0]' = 5 ERROR ON EXISTING);
+ -- [1,{},[],[5]]
+-SELECT JSON_TRANSFORM(jsonb('[1,{},[],[1]]'), SET '$[*][0]?(@>0)' = 5 ERROR ON EXISTING);
+-
+-SELECT JSON_TRANSFORM(jsonb('[0]'), SET '$[0][0]' = 5);
+-SELECT JSON_TRANSFORM(jsonb('[0]'), SET '$[0][0]' = 5 ERROR ON EXISTING);
+-
+-
+-SELECT JSON_TRANSFORM(jsonb('0'),  INSERT '$[0]' = 1);
+-SELECT JSON_TRANSFORM(jsonb('0'),  INSERT '$[0]' = 1 REPLACE ON EXISTING);
+-SELECT JSON_TRANSFORM(jsonb('{}'), INSERT '$[0]' = 1);
+-SELECT JSON_TRANSFORM(jsonb('[]'), INSERT '$[0]' = 1);
+-SELECT JSON_TRANSFORM(jsonb('[]'), INSERT '$[3]' = 1);
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[0]' = 0);
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[1]' = 0);
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[2]' = 0);
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[3]' = 0);
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[6]' = 0);
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[last]' = 0);
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[last + 1]' = 0);
+-
+-SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), INSERT '$.a' = '5');
+-SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), INSERT '$.a' = '5' REPLACE ON EXISTING);
+-SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), INSERT '$.a[0]' = '5');
+-
+-SELECT JSON_TRANSFORM(jsonb('{"a": [0,1,2]}'), INSERT '$.a[1]' = 5);
+-SELECT JSON_TRANSFORM(jsonb('{"a": [0,1,2]}'), INSERT '$.a[*] ? (@ > 0)' = 5);
+-
+-SELECT JSON_TRANSFORM(jsonb('[0]'),  INSERT '$[0][0]' = 5);
+-SELECT JSON_TRANSFORM(jsonb('[0]'),  INSERT '$[0][0]' = 5 REPLACE ON EXISTING);
+-
+-SELECT JSON_TRANSFORM(jsonb('1'), REMOVE '$');
+-SELECT JSON_TRANSFORM(jsonb('{}'), REMOVE '$.a');
+-SELECT JSON_TRANSFORM(jsonb('{"a": 1}'), REMOVE '$.a');
+-SELECT JSON_TRANSFORM(jsonb('{"a": 1, "b": 2}'), REMOVE '$.a');
+-SELECT JSON_TRANSFORM(jsonb('{"a": 1, "b": 2}'), REMOVE '$.*');
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[0]');
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[1]');
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[*]');
+-SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[0 TO 1]');
+-SELECT JSON_TRANSFORM(jsonb('{"a": [3,1,4,2]}'), REMOVE '$.a ? (@ > 2)');
+-
+-
+-SELECT JSON_TRANSFORM(jsonb('1'), RENAME '$.a' WITH 'b');
+-SELECT JSON_TRANSFORM(jsonb('[]'), RENAME '$.a' WITH 'b');
+-SELECT JSON_TRANSFORM(jsonb('1'), RENAME '$[0]' WITH 'b');
+-SELECT JSON_TRANSFORM(jsonb('{}'), RENAME '$.a' WITH 'b');
+-SELECT JSON_TRANSFORM(jsonb('{"c": 1}'), RENAME '$.a' WITH 'b');
+-SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2}'), RENAME '$.a' WITH 'b');
+-SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.a' WITH 'b'); -- XXX
+-SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.x' WITH 'b');
+-SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.x' WITH 'b' ERROR ON MISSING);
+-SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2}'), RENAME '$.* ? (@ > 1)' WITH 'x');
+-SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.* ? (@ > 1)' WITH 'x');
+-
+-SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[0]' WITH '5');
+-SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[*]' WITH '5');
+-SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[1]' WITH '5');
+-SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[1]' WITH '5' ERROR ON MISSING);
+-
+-SELECT JSON_TRANSFORM(jsonb('[]'), APPEND '$' = 5);
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), APPEND '$' = 5);
+-
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), APPEND '$[4]' = 5);
+-SELECT JSON_TRANSFORM(jsonb('[1,2]'), APPEND '$[4]' = 5 CREATE ON MISSING);
++SELECT JSON_MODIFY(jsonb('[1,{},[],[1]]'), SET '$[*][0]?(@>0)' = 5 ERROR ON EXISTING);
++
++SELECT JSON_MODIFY(jsonb('[0]'), SET '$[0][0]' = 5);
++SELECT JSON_MODIFY(jsonb('[0]'), SET '$[0][0]' = 5 ERROR ON EXISTING);
++
++
++SELECT JSON_MODIFY(jsonb('0'),  INSERT '$[0]' = 1);
++SELECT JSON_MODIFY(jsonb('0'),  INSERT '$[0]' = 1 REPLACE ON EXISTING);
++SELECT JSON_MODIFY(jsonb('{}'), INSERT '$[0]' = 1);
++SELECT JSON_MODIFY(jsonb('[]'), INSERT '$[0]' = 1);
++SELECT JSON_MODIFY(jsonb('[]'), INSERT '$[3]' = 1);
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), INSERT '$[0]' = 0);
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), INSERT '$[1]' = 0);
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), INSERT '$[2]' = 0);
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), INSERT '$[3]' = 0);
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), INSERT '$[6]' = 0);
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), INSERT '$[last]' = 0);
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), INSERT '$[last + 1]' = 0);
++
++SELECT JSON_MODIFY(jsonb('{"a": 0}'), INSERT '$.a' = '5');
++SELECT JSON_MODIFY(jsonb('{"a": 0}'), INSERT '$.a' = '5' REPLACE ON EXISTING);
++SELECT JSON_MODIFY(jsonb('{"a": 0}'), INSERT '$.a[0]' = '5');
++
++SELECT JSON_MODIFY(jsonb('{"a": [0,1,2]}'), INSERT '$.a[1]' = 5);
++SELECT JSON_MODIFY(jsonb('{"a": [0,1,2]}'), INSERT '$.a[*] ? (@ > 0)' = 5);
++
++SELECT JSON_MODIFY(jsonb('[0]'),  INSERT '$[0][0]' = 5);
++SELECT JSON_MODIFY(jsonb('[0]'),  INSERT '$[0][0]' = 5 REPLACE ON EXISTING);
++
++SELECT JSON_MODIFY(jsonb('1'), REMOVE '$');
++SELECT JSON_MODIFY(jsonb('{}'), REMOVE '$.a');
++SELECT JSON_MODIFY(jsonb('{"a": 1}'), REMOVE '$.a');
++SELECT JSON_MODIFY(jsonb('{"a": 1, "b": 2}'), REMOVE '$.a');
++SELECT JSON_MODIFY(jsonb('{"a": 1, "b": 2}'), REMOVE '$.*');
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), REMOVE '$[0]');
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), REMOVE '$[1]');
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), REMOVE '$[*]');
++SELECT JSON_MODIFY(jsonb('[1,2,3]'), REMOVE '$[0 TO 1]');
++SELECT JSON_MODIFY(jsonb('{"a": [3,1,4,2]}'), REMOVE '$.a ? (@ > 2)');
++
++
++SELECT JSON_MODIFY(jsonb('1'), RENAME '$.a' WITH 'b');
++SELECT JSON_MODIFY(jsonb('[]'), RENAME '$.a' WITH 'b');
++SELECT JSON_MODIFY(jsonb('1'), RENAME '$[0]' WITH 'b');
++SELECT JSON_MODIFY(jsonb('{}'), RENAME '$.a' WITH 'b');
++SELECT JSON_MODIFY(jsonb('{"c": 1}'), RENAME '$.a' WITH 'b');
++SELECT JSON_MODIFY(jsonb('{"c": 1, "a": 2}'), RENAME '$.a' WITH 'b');
++SELECT JSON_MODIFY(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.a' WITH 'b'); -- XXX
++SELECT JSON_MODIFY(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.x' WITH 'b');
++SELECT JSON_MODIFY(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.x' WITH 'b' ERROR ON MISSING);
++SELECT JSON_MODIFY(jsonb('{"c": 1, "a": 2}'), RENAME '$.* ? (@ > 1)' WITH 'x');
++SELECT JSON_MODIFY(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.* ? (@ > 1)' WITH 'x');
++
++SELECT JSON_MODIFY(jsonb('{"a": 0}'), RENAME '$.a[0]' WITH '5');
++SELECT JSON_MODIFY(jsonb('{"a": 0}'), RENAME '$.a[*]' WITH '5');
++SELECT JSON_MODIFY(jsonb('{"a": 0}'), RENAME '$.a[1]' WITH '5');
++SELECT JSON_MODIFY(jsonb('{"a": 0}'), RENAME '$.a[1]' WITH '5' ERROR ON MISSING);
++
++SELECT JSON_MODIFY(jsonb('[]'), APPEND '$' = 5);
++SELECT JSON_MODIFY(jsonb('[1,2]'), APPEND '$' = 5);
++
++SELECT JSON_MODIFY(jsonb('[1,2]'), APPEND '$[4]' = 5);
++SELECT JSON_MODIFY(jsonb('[1,2]'), APPEND '$[4]' = 5 CREATE ON MISSING);
+-- 
+2.43.0
+

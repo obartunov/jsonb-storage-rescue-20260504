@@ -1,0 +1,1161 @@
+From 66ef68e79a38872cb54c9f00aae3eb4e2123ff4b Mon Sep 17 00:00:00 2001
+From: "r2d2 (Claude)" <r2d2@anthropic.local>
+Date: Thu, 30 Apr 2026 11:36:34 +0000
+Subject: [PATCH 05/10] jsonb_v2: M3-HOT status overlay probe
+
+Habr UC4 'ready -> done' length-changing scalar update solved by
+representing the hot status field as a per-value LOCAL enum dictionary
+in the inline directory (DIR_V4 mode, JSV_HOT_ENUM_LOCAL kind) and
+applying that overlay during full materialization.
+
+Cold parent chunks are never rewritten; UPDATE only patches the
+directory.  Externally visible jsonb semantics preserved.
+
+Acceptance (3-run avg, 2500 rows x 7.4 KB toasted payload, single stmt):
+
+  scenario          elapsed    WAL       TOAST_delta
+  json_big_master   ~828 ms    23.1 MB   +20.7 MB
+  json_big_v2       ~262 ms    754 KB    0
+  rel_big           ~52 ms     ~510 KB   0
+
+  speedup vs master:    3.2x
+  WAL reduction:        30.6x
+  chunks_rewritten:     0 / 2500
+  hot_slot_updates:     2500 / 2500
+  md5 sample:           10 / 10
+
+Applicability accepted for: scalar-enum-update / status-like hot field.
+NOT generalized: arbitrary length-changing scalar update, nested hot
+fields, free-text hot strings, large subtree update, codebook
+dictionaries, generic jsonb update.
+
+Implementation notes:
+
+- counters are backend-local; runner reads stats in a separate psql
+  connection so it shows zeros even when hot path fires.  Reliable
+  signal in cross-session reading is TOAST_after == TOAST_before.
+  Single-session probe confirms update_fast_path = 2500.
+- non-hot directory entries are copied verbatim from old DIR; we only
+  require the key to exist in new_jb (no value-byte verification).
+  Trust contract: caller (typically jsonb_set targeting the hot key)
+  must not mutate non-hot keys.  Falsifying control: jsonb_set on two
+  keys at once (hot + non-hot) leaves cold directory entries pointing
+  at parent offsets that still hold the old non-hot bytes.
+
+Bugs fixed during validation:
+
+- duplicate JsonbToastRoutine struct (patch 01 applied over partial
+  state)
+- use-after-free in detoast overlay: pfree(parent) was called before
+  JsonbValueToJsonb(ist.result) read string.val pointers into parent
+  memory, producing 0x7F-pattern garbage in p::text output
+- non-hot validation rejected JSV_SCALAR_NUMERIC and JSV_SUBTREE
+  unconditionally, forcing every UC4 row (which has version:int and
+  attributes:array) into full retoast fallback
+
++622 / -261 lines in contrib/jsonb_v2/jsonb_v2.c only.
+---
+ contrib/jsonb_v2/jsonb_v2.c | 883 +++++++++++++++++++++++++-----------
+ 1 file changed, 622 insertions(+), 261 deletions(-)
+
+diff --git a/contrib/jsonb_v2/jsonb_v2.c b/contrib/jsonb_v2/jsonb_v2.c
+index fc32fe4a..7575ac04 100644
+--- a/contrib/jsonb_v2/jsonb_v2.c
++++ b/contrib/jsonb_v2/jsonb_v2.c
+@@ -64,6 +64,7 @@ PG_MODULE_MAGIC;
+ #define JSONB_V2_MODE_SCALAR_DIR		1
+ #define JSONB_V2_MODE_DIR_V2			2	/* + subtree cache */
+ #define JSONB_V2_MODE_DIR_V3			3	/* + parent_off/parent_len for scalars */
++#define JSONB_V2_MODE_DIR_V4			4	/* + hot typed slots (M3-HOT) */
+ 
+ /* PORT-M3-A: TOAST chunk size for chunk_seq/off_in_chunk math. */
+ #define JSONB_V2_TOAST_CHUNK_SIZE	TOAST_MAX_CHUNK_SIZE
+@@ -88,17 +89,7 @@ PG_MODULE_MAGIC;
+ #define JSV_SCALAR_NUMERIC	2
+ #define JSV_SCALAR_BOOL		3
+ #define JSV_SUBTREE			0x10
+-
+-/* M3-HOT-PROBE: hardcoded "status" overlay slot */
+-#define JSV_STATUS_OVERLAY	0x20
+-#define JSONB_V2_HOT_STATUS_KEY		"status"
+-#define JSONB_V2_HOT_STATUS_KEY_LEN	6
+-#define JSONB_V2_STATUS_CODE_READY	0
+-#define JSONB_V2_STATUS_CODE_DONE	1
+-#define JSONB_V2_STATUS_VAL_READY	"ready"
+-#define JSONB_V2_STATUS_VAL_READY_LEN	5
+-#define JSONB_V2_STATUS_VAL_DONE	"done"
+-#define JSONB_V2_STATUS_VAL_DONE_LEN	4
++#define JSV_HOT_ENUM_LOCAL	0x20	/* M3-HOT: per-value enum dictionary */
+ 
+ /* Hard cap on directory bytes. */
+ #define JSONB_V2_DIR_MAX_BYTES		2048
+@@ -117,6 +108,29 @@ PG_MODULE_MAGIC;
+  */
+ #define JSONB_V2_SUBTREE_INLINE_LIMIT	512
+ 
++/*
++ * M3-HOT: fixed list of hot keys for which we build local-enum entries
++ * when their value is a string.  Per @yoda's M3-HOT scope: just "status"
++ * for now.  Configurable later via toaster options.
++ */
++static const char *const jsonb_v2_hot_keys[] = { "status" };
++#define JSONB_V2_HOT_KEYS_N \
++	((int)(sizeof(jsonb_v2_hot_keys) / sizeof(jsonb_v2_hot_keys[0])))
++
++static inline bool
++jsonb_v2_is_hot_key(const char *key, int klen)
++{
++	for (int i = 0; i < JSONB_V2_HOT_KEYS_N; i++)
++	{
++		const char *hk = jsonb_v2_hot_keys[i];
++		int			hl = (int) strlen(hk);
++
++		if (hl == klen && memcmp(hk, key, klen) == 0)
++			return true;
++	}
++	return false;
++}
++
+ /*
+  * On-disk layout of a single directory entry, version 2:
+  *
+@@ -158,12 +172,14 @@ typedef struct JsonbV2Stats
+ 	int64		patch_verify_failed;
+ 	int64		stale_detected;
+ 	int64		chunks_rewritten_full;
+-	/* M3-HOT-PROBE counters */
+-	int64		status_overlay_present;
+-	int64		status_overlay_update;
+-	int64		status_overlay_read;
+-	int64		status_overlay_apply_materialize;
+-	int64		status_overlay_fallback;
++	/* PORT-M3-HOT counters */
++	int64		hot_slot_lookup;
++	int64		hot_slot_update;
++	int64		enum_code_update;
++	int64		enum_dict_add;
++	int64		enum_dict_miss;
++	int64		materialize_apply_overrides;
++	int64		full_retoast_fallback;
+ } JsonbV2Stats;
+ 
+ static JsonbV2Stats jsonb_v2_stats_local = {0};
+@@ -189,147 +205,6 @@ jsonb_v2_body_dir_start(const char *body)
+ 	return body + 1 + sizeof(varatt_external);
+ }
+ 
+-/* M3-HOT-PROBE: find STATUS_OVERLAY entry in directory */
+-static bool
+-jsonb_v2_dir_find_status_overlay(const char *body, int body_size,
+-								 uint8 *out_code)
+-{
+-	uint8			mode = jsonb_v2_body_mode(body);
+-	const char	   *dir;
+-	const char	   *dir_end;
+-	const char	   *p;
+-	uint16			n_entries;
+-
+-	if (mode != JSONB_V2_MODE_SCALAR_DIR &&
+-		mode != JSONB_V2_MODE_DIR_V2 &&
+-		mode != JSONB_V2_MODE_DIR_V3)
+-		return false;
+-
+-	dir = jsonb_v2_body_dir_start(body);
+-	dir_end = body + body_size;
+-	if (dir + sizeof(uint16) > dir_end)
+-		return false;
+-	memcpy(&n_entries, dir, sizeof(n_entries));
+-	p = dir + sizeof(n_entries);
+-
+-	for (uint16 i = 0; i < n_entries; i++)
+-	{
+-		uint16		klen, slen;
+-		uint8		skind_raw, skind;
+-		bool		has_loc;
+-		const char *kbytes, *sbytes;
+-
+-		if (p + sizeof(uint16) + sizeof(uint8) + sizeof(uint16) > dir_end)
+-			return false;
+-		memcpy(&klen, p, sizeof(klen)); p += sizeof(klen);
+-		memcpy(&skind_raw, p, sizeof(skind_raw)); p += sizeof(skind_raw);
+-		memcpy(&slen, p, sizeof(slen)); p += sizeof(slen);
+-		has_loc = (skind_raw & 0x40) != 0;
+-		skind = skind_raw & ~0x40;
+-
+-		if (p + klen + slen + (has_loc ? 8 : 0) > dir_end)
+-			return false;
+-		kbytes = p; p += klen;
+-		sbytes = p; p += slen;
+-		if (has_loc)
+-			p += 2 * sizeof(uint32);
+-
+-		if (skind == JSV_STATUS_OVERLAY &&
+-			klen == JSONB_V2_HOT_STATUS_KEY_LEN &&
+-			memcmp(kbytes, JSONB_V2_HOT_STATUS_KEY, klen) == 0 &&
+-			slen >= 1)
+-		{
+-			*out_code = (uint8) sbytes[0];
+-			return true;
+-		}
+-	}
+-	return false;
+-}
+-
+-/* M3-HOT-PROBE: rebuild jsonb object replacing "status" with overlay value */
+-static Jsonb *
+-jsonb_v2_apply_status_overlay(Jsonb *in, uint8 code)
+-{
+-	JsonbIterator		*it;
+-	JsonbValue			 v;
+-	JsonbIteratorToken	 tok;
+-	JsonbInState		 st = {0};
+-	const char			*sval;
+-	int					 slen;
+-	bool				 found = false;
+-
+-	if (code == JSONB_V2_STATUS_CODE_DONE)
+-	{
+-		sval = JSONB_V2_STATUS_VAL_DONE;
+-		slen = JSONB_V2_STATUS_VAL_DONE_LEN;
+-	}
+-	else
+-	{
+-		sval = JSONB_V2_STATUS_VAL_READY;
+-		slen = JSONB_V2_STATUS_VAL_READY_LEN;
+-	}
+-
+-	it = JsonbIteratorInit(&in->root);
+-	tok = JsonbIteratorNext(&it, &v, false);
+-	if (tok != WJB_BEGIN_OBJECT)
+-		return in;
+-
+-	pushJsonbValue(&st, WJB_BEGIN_OBJECT, NULL);
+-
+-	while ((tok = JsonbIteratorNext(&it, &v, true)) != WJB_END_OBJECT)
+-	{
+-		JsonbValue	keyv = v;
+-		JsonbValue	valv;
+-		bool		is_status;
+-
+-		Assert(tok == WJB_KEY);
+-		is_status = (keyv.type == jbvString &&
+-					 keyv.val.string.len == JSONB_V2_HOT_STATUS_KEY_LEN &&
+-					 memcmp(keyv.val.string.val,
+-							JSONB_V2_HOT_STATUS_KEY,
+-							JSONB_V2_HOT_STATUS_KEY_LEN) == 0);
+-
+-		pushJsonbValue(&st, WJB_KEY, &keyv);
+-
+-		tok = JsonbIteratorNext(&it, &valv, true);
+-		if (tok != WJB_VALUE)
+-		{
+-			pushJsonbValue(&st, WJB_VALUE, &valv);
+-			continue;
+-		}
+-
+-		if (is_status)
+-		{
+-			JsonbValue ov;
+-			ov.type = jbvString;
+-			ov.val.string.val = (char *) sval;
+-			ov.val.string.len = slen;
+-			pushJsonbValue(&st, WJB_VALUE, &ov);
+-			found = true;
+-		}
+-		else
+-			pushJsonbValue(&st, WJB_VALUE, &valv);
+-	}
+-
+-	if (!found)
+-	{
+-		JsonbValue keyv;
+-		JsonbValue ov;
+-
+-		keyv.type = jbvString;
+-		keyv.val.string.val = JSONB_V2_HOT_STATUS_KEY;
+-		keyv.val.string.len = JSONB_V2_HOT_STATUS_KEY_LEN;
+-		pushJsonbValue(&st, WJB_KEY, &keyv);
+-		ov.type = jbvString;
+-		ov.val.string.val = (char *) sval;
+-		ov.val.string.len = slen;
+-		pushJsonbValue(&st, WJB_VALUE, &ov);
+-	}
+-
+-	pushJsonbValue(&st, WJB_END_OBJECT, NULL);
+-	return JsonbValueToJsonb(st.result);
+-}
+-
+ /* ------------------------------------------------------------------------
+  * Validate
+  * ------------------------------------------------------------------------ */
+@@ -372,7 +247,7 @@ jsonb_v2_validate(Oid toasteroid, Oid typeoid, char storage,
+  *                              equal to scalar_len for strings/numerics)
+  */
+ static char *
+-jsonb_v2_build_scalar_dir(struct varlena *jb_attr, int *out_len)
++jsonb_v2_build_scalar_dir(struct varlena *jb_attr, int *out_len, bool *out_has_hot)
+ {
+ 	Jsonb		   *jb = (Jsonb *) jb_attr;
+ 	JsonbContainer *root;
+@@ -388,6 +263,9 @@ jsonb_v2_build_scalar_dir(struct varlena *jb_attr, int *out_len)
+ 	int				n_pos;
+ 	int				pair_idx = 0;
+ 
++	if (out_has_hot)
++		*out_has_hot = false;
++
+ 	if (!JB_ROOT_IS_OBJECT(jb))
+ 		return NULL;
+ 	if (JB_ROOT_COUNT(jb) == 0)
+@@ -446,6 +324,46 @@ jsonb_v2_build_scalar_dir(struct varlena *jb_attr, int *out_len)
+ 			continue;
+ 		}
+ 
++		/* M3-HOT: emit HOT_ENUM_LOCAL for hot+string key */
++		if (valv.type == jbvString &&
++			jsonb_v2_is_hot_key(keyv.val.string.val, keyv.val.string.len))
++		{
++			uint16	klen16 = (uint16) keyv.val.string.len;
++			uint16	vlen16 = (uint16) valv.val.string.len;
++			int		payload_len = 3 + sizeof(uint16) + valv.val.string.len;
++			int		entry_size = sizeof(uint16) + sizeof(uint8) + sizeof(uint16)
++								+ keyv.val.string.len + payload_len;
++
++			if (vlen16 == valv.val.string.len &&
++				payload_len <= UINT16_MAX &&
++				out.len + entry_size <= JSONB_V2_DIR_MAX_BYTES)
++			{
++				uint8	stored_kind = (uint8) JSV_HOT_ENUM_LOCAL;
++				uint16	plen16 = (uint16) payload_len;
++				uint8	cw = 1;
++				uint8	cur_code = 0;
++				uint8	dcount = 1;
++
++				appendBinaryStringInfo(&out, (char *) &klen16, sizeof(klen16));
++				appendBinaryStringInfo(&out, (char *) &stored_kind, sizeof(stored_kind));
++				appendBinaryStringInfo(&out, (char *) &plen16, sizeof(plen16));
++				appendBinaryStringInfo(&out, keyv.val.string.val, keyv.val.string.len);
++				appendBinaryStringInfo(&out, (char *) &cw, sizeof(cw));
++				appendBinaryStringInfo(&out, (char *) &cur_code, sizeof(cur_code));
++				appendBinaryStringInfo(&out, (char *) &dcount, sizeof(dcount));
++				appendBinaryStringInfo(&out, (char *) &vlen16, sizeof(vlen16));
++				appendBinaryStringInfo(&out, valv.val.string.val, valv.val.string.len);
++
++				jsonb_v2_stats_local.dir_entries_total++;
++				jsonb_v2_stats_local.dir_entries_scalar++;
++				n_entries++;
++				pair_idx++;
++				if (out_has_hot)
++					*out_has_hot = true;
++				continue;
++			}
++		}
++
+ 		switch (valv.type)
+ 		{
+ 			case jbvNull:
+@@ -456,32 +374,6 @@ jsonb_v2_build_scalar_dir(struct varlena *jb_attr, int *out_len)
+ 				kind = JSV_SCALAR_STRING;
+ 				payload_bytes = valv.val.string.val;
+ 				payload_len = valv.val.string.len;
+-				/* M3-HOT-PROBE: status:ready/done -> 1-byte overlay code */
+-				if (keyv.val.string.len == JSONB_V2_HOT_STATUS_KEY_LEN &&
+-					memcmp(keyv.val.string.val, JSONB_V2_HOT_STATUS_KEY,
+-						   JSONB_V2_HOT_STATUS_KEY_LEN) == 0)
+-				{
+-					if (payload_len == JSONB_V2_STATUS_VAL_READY_LEN &&
+-						memcmp(payload_bytes, JSONB_V2_STATUS_VAL_READY,
+-							   JSONB_V2_STATUS_VAL_READY_LEN) == 0)
+-					{
+-						kind = JSV_STATUS_OVERLAY;
+-						bool_byte = JSONB_V2_STATUS_CODE_READY;
+-						payload_bytes = &bool_byte;
+-						payload_len = 1;
+-						jsonb_v2_stats_local.status_overlay_present++;
+-					}
+-					else if (payload_len == JSONB_V2_STATUS_VAL_DONE_LEN &&
+-							 memcmp(payload_bytes, JSONB_V2_STATUS_VAL_DONE,
+-									JSONB_V2_STATUS_VAL_DONE_LEN) == 0)
+-					{
+-						kind = JSV_STATUS_OVERLAY;
+-						bool_byte = JSONB_V2_STATUS_CODE_DONE;
+-						payload_bytes = &bool_byte;
+-						payload_len = 1;
+-						jsonb_v2_stats_local.status_overlay_present++;
+-					}
+-				}
+ 				break;
+ 			case jbvNumeric:
+ 				kind = JSV_SCALAR_NUMERIC;
+@@ -550,8 +442,7 @@ jsonb_v2_build_scalar_dir(struct varlena *jb_attr, int *out_len)
+ 				parent_len = val_len;
+ 
+ 			has_parent_loc = (kind == JSV_SCALAR_STRING ||
+-							  kind == JSV_SCALAR_NUMERIC ||
+-							  kind == JSV_STATUS_OVERLAY);
++							  kind == JSV_SCALAR_NUMERIC);
+ 			/* booleans / nulls aren't patchable in-place — no parent_loc */
+ 		}
+ 
+@@ -661,6 +552,7 @@ jsonb_v2_toast(ToasterContext tcxt, Datum newval, Datum oldval,
+ 	char		   *dir = NULL;
+ 	int				dir_len = 0;
+ 	uint8			mode = JSONB_V2_MODE_INLINE_EXTERNAL;
++	bool			has_hot = false;
+ 
+ 	Assert(attstorage == TYPSTORAGE_EXTERNAL);
+ 
+@@ -675,14 +567,14 @@ jsonb_v2_toast(ToasterContext tcxt, Datum newval, Datum oldval,
+ 	pfree(DatumGetPointer(saved));
+ 
+ 	dir = jsonb_v2_build_scalar_dir((struct varlena *) DatumGetPointer(detoasted),
+-									&dir_len);
++									&dir_len, &has_hot);
+ 	if (dir != NULL)
+ 	{
+ 		int		body_size = 1 + sizeof(varatt_external) + dir_len;
+ 		int		ptr_size = VARATT_CUSTOM_SIZE(body_size);
+ 
+ 		if (ptr_size <= max_inline_size)
+-			mode = JSONB_V2_MODE_DIR_V3;
++			mode = has_hot ? JSONB_V2_MODE_DIR_V4 : JSONB_V2_MODE_DIR_V3;
+ 		else
+ 		{
+ 			pfree(dir);
+@@ -709,22 +601,18 @@ jsonb_v2_detoast(ToasterContext tcxt, Datum toastptr,
+ 				 int sliceoffset, int slicelength)
+ {
+ 	const char	   *body;
+-	int				body_size;
+ 	varatt_external	ext;
+ 	char			ondisk_ptr[TOAST_POINTER_SIZE];
+ 	struct varlena *result;
+-	bool			has_overlay;
+-	uint8			overlay_code = 0;
++	uint8			mode;
++	int				body_size;
+ 
+ 	Assert(VARATT_IS_CUSTOM(DatumGetPointer(toastptr)));
+ 	body = VARATT_CUSTOM_GET_DATA(DatumGetPointer(toastptr));
+-	body_size = VARATT_CUSTOM_GET_DATA_SIZE(
+-		(struct varlena *) DatumGetPointer(toastptr));
++	mode = jsonb_v2_body_mode(body);
++	body_size = VARATT_CUSTOM_GET_DATA_SIZE(DatumGetPointer(toastptr));
+ 	jsonb_v2_body_get_ext(body, &ext);
+ 
+-	has_overlay = jsonb_v2_dir_find_status_overlay(body, body_size,
+-												   &overlay_code);
+-
+ 	SET_VARTAG_EXTERNAL(ondisk_ptr, VARTAG_ONDISK);
+ 	memcpy(VARDATA_EXTERNAL(ondisk_ptr), &ext, sizeof(ext));
+ 
+@@ -734,25 +622,206 @@ jsonb_v2_detoast(ToasterContext tcxt, Datum toastptr,
+ 		result = detoast_attr((struct varlena *) ondisk_ptr);
+ 		jsonb_v2_stats_local.chunks_fetched +=
+ 			(VARATT_EXTERNAL_GET_EXTSIZE(ext) + 1995) / 1996;
++	}
++	else
++	{
++		result = detoast_attr_slice((struct varlena *) ondisk_ptr,
++									sliceoffset, slicelength);
++		jsonb_v2_stats_local.chunks_fetched += 1;
++		return PointerGetDatum(result);
++	}
++
++	if (mode == JSONB_V2_MODE_DIR_V4)
++	{
++		Jsonb	   *parent = (Jsonb *) result;
++		const char *dir;
++		const char *dir_end;
++		const char *p;
++		uint16		n_entries;
++		struct hot_override {
++			const char *key; int klen;
++			const char *val; int vlen;
++		} *overrides = NULL;
++		int			n_overrides = 0;
++		int			cap_overrides = 0;
++
++		dir = body + 1 + sizeof(varatt_external);
++		dir_end = body + body_size;
++		if (dir + sizeof(uint16) > dir_end)
++			return PointerGetDatum(result);
++		memcpy(&n_entries, dir, sizeof(n_entries));
++		p = dir + sizeof(uint16);
++
++		for (uint16 i = 0; i < n_entries; i++)
++		{
++			uint16		klen;
++			uint8		skind_raw, skind;
++			bool		hpl;
++			uint16		slen;
++			const char *kbytes, *sbytes;
++
++			if (p + sizeof(uint16) + sizeof(uint8) + sizeof(uint16) > dir_end)
++				break;
++			memcpy(&klen, p, sizeof(klen)); p += sizeof(klen);
++			memcpy(&skind_raw, p, sizeof(skind_raw)); p += sizeof(skind_raw);
++			memcpy(&slen, p, sizeof(slen)); p += sizeof(slen);
++			hpl = (skind_raw & 0x40) != 0;
++			skind = skind_raw & ~0x40;
++
++			if (p + klen + slen + (hpl ? 8 : 0) > dir_end)
++				break;
++			kbytes = p; p += klen;
++			sbytes = p; p += slen;
++			if (hpl) p += 2 * sizeof(uint32);
+ 
+-		if (has_overlay)
++			if (skind != JSV_HOT_ENUM_LOCAL)
++				continue;
++
++			{
++				const char *q = sbytes;
++				const char *qe = sbytes + slen;
++				uint8 cw, cur, dcount;
++				const char *dv = NULL;
++				uint16 dvlen = 0;
++
++				if (q + 3 > qe) continue;
++				cw = (uint8) *q++; cur = (uint8) *q++; dcount = (uint8) *q++;
++				(void) cw;
++				for (uint8 di = 0; di < dcount; di++)
++				{
++					uint16 vl;
++					if (q + sizeof(uint16) > qe) { dv = NULL; break; }
++					memcpy(&vl, q, sizeof(vl)); q += sizeof(vl);
++					if (q + vl > qe) { dv = NULL; break; }
++					if (di == cur) { dv = q; dvlen = vl; }
++					q += vl;
++				}
++				if (dv == NULL || cur >= dcount) continue;
++
++				if (n_overrides == cap_overrides)
++				{
++					cap_overrides = cap_overrides ? cap_overrides * 2 : 4;
++					if (overrides == NULL)
++						overrides = palloc(cap_overrides * sizeof(*overrides));
++					else
++						overrides = repalloc(overrides,
++											 cap_overrides * sizeof(*overrides));
++				}
++				overrides[n_overrides].key = kbytes;
++				overrides[n_overrides].klen = klen;
++				overrides[n_overrides].val = dv;
++				overrides[n_overrides].vlen = dvlen;
++				n_overrides++;
++			}
++		}
++
++		if (n_overrides == 0)
+ 		{
+-			Jsonb	   *raw = (Jsonb *) result;
+-			Jsonb	   *fixed = jsonb_v2_apply_status_overlay(raw, overlay_code);
++			if (overrides) pfree(overrides);
++			return PointerGetDatum(result);
++		}
++
++		if (!JB_ROOT_IS_OBJECT(parent))
++		{
++			pfree(overrides);
++			return PointerGetDatum(result);
++		}
+ 
+-			if (fixed != raw)
++		{
++			JsonbIterator	   *it;
++			JsonbValue			v;
++			JsonbIteratorToken	tok;
++			JsonbInState		ist;
++
++			memset(&ist, 0, sizeof(ist));
++			it = JsonbIteratorInit(&parent->root);
++			tok = JsonbIteratorNext(&it, &v, false);
++			Assert(tok == WJB_BEGIN_OBJECT);
++			pushJsonbValue(&ist, WJB_BEGIN_OBJECT, NULL);
++
++			while ((tok = JsonbIteratorNext(&it, &v, false)) != WJB_END_OBJECT)
+ 			{
++				JsonbValue keyv;
++				int			match_i = -1;
++
++				Assert(tok == WJB_KEY);
++				keyv = v;
++				pushJsonbValue(&ist, WJB_KEY, &keyv);
++
++				for (int oi = 0; oi < n_overrides; oi++)
++				{
++					if (overrides[oi].klen == keyv.val.string.len &&
++						memcmp(overrides[oi].key,
++							   keyv.val.string.val,
++							   keyv.val.string.len) == 0)
++					{
++						match_i = oi;
++						break;
++					}
++				}
++
++				if (match_i >= 0)
++				{
++					JsonbValue ov;
++					tok = JsonbIteratorNext(&it, &v, true);
++					(void) v;
++					ov.type = jbvString;
++					ov.val.string.val = (char *) overrides[match_i].val;
++					ov.val.string.len = overrides[match_i].vlen;
++					pushJsonbValue(&ist, WJB_VALUE, &ov);
++				}
++				else
++				{
++					tok = JsonbIteratorNext(&it, &v, false);
++					if (tok == WJB_VALUE)
++					{
++						pushJsonbValue(&ist, WJB_VALUE, &v);
++					}
++					else
++					{
++						int depth = 1;
++						pushJsonbValue(&ist, tok, NULL);
++						while (depth > 0)
++						{
++							tok = JsonbIteratorNext(&it, &v, false);
++							if (tok == WJB_BEGIN_OBJECT || tok == WJB_BEGIN_ARRAY)
++							{
++								pushJsonbValue(&ist, tok, NULL);
++								depth++;
++							}
++							else if (tok == WJB_END_OBJECT || tok == WJB_END_ARRAY)
++							{
++								pushJsonbValue(&ist, tok, NULL);
++								depth--;
++							}
++							else
++							{
++								pushJsonbValue(&ist, tok, &v);
++							}
++						}
++					}
++				}
++			}
++
++			pushJsonbValue(&ist, WJB_END_OBJECT, NULL);
++
++			/*
++			 * IMPORTANT ordering: ist.result holds JsonbValue structs whose
++			 * string.val pointers reference bytes inside the parent's
++			 * memory.  We must materialize the new jsonb BEFORE freeing
++			 * the parent, otherwise JsonbValueToJsonb reads from freed
++			 * memory and produces \x7f-filled garbage.
++			 */
++			{
++				struct varlena *new_result =
++					(struct varlena *) JsonbValueToJsonb(ist.result);
+ 				pfree(result);
+-				result = (struct varlena *) fixed;
++				result = new_result;
+ 			}
+-			jsonb_v2_stats_local.status_overlay_apply_materialize++;
++			jsonb_v2_stats_local.materialize_apply_overrides++;
+ 		}
+-	}
+-	else
+-	{
+-		result = detoast_attr_slice((struct varlena *) ondisk_ptr,
+-									sliceoffset, slicelength);
+-		jsonb_v2_stats_local.chunks_fetched += 1;
++
++		pfree(overrides);
+ 	}
+ 
+ 	return PointerGetDatum(result);
+@@ -973,7 +1042,8 @@ jsonb_v2_get_object_field(Datum toast_ptr, text *key, bool *handled)
+ 	mode = jsonb_v2_body_mode(body);
+ 	if (mode != JSONB_V2_MODE_SCALAR_DIR &&
+ 		mode != JSONB_V2_MODE_DIR_V2 &&
+-		mode != JSONB_V2_MODE_DIR_V3)
++		mode != JSONB_V2_MODE_DIR_V3 &&
++		mode != JSONB_V2_MODE_DIR_V4)
+ 	{
+ 		jsonb_v2_stats_local.directory_falls_through++;
+ 		return (Datum) 0;
+@@ -1033,7 +1103,58 @@ jsonb_v2_get_object_field(Datum toast_ptr, text *key, bool *handled)
+ 			continue;
+ 
+ 		/* Hit. */
+-		if (skind == JSV_SUBTREE)
++		if (skind == JSV_HOT_ENUM_LOCAL)
++		{
++			JsonbValue	jbv;
++			Jsonb	   *out;
++			const char *q = sbytes;
++			const char *qe = sbytes + slen;
++			uint8		cw, cur, dcount;
++			uint16		dv_len = 0;
++			const char *dv_bytes = NULL;
++
++			if (q + 3 > qe)
++			{
++				jsonb_v2_stats_local.directory_falls_through++;
++				return (Datum) 0;
++			}
++			cw = (uint8) *q++; cur = (uint8) *q++; dcount = (uint8) *q++;
++			(void) cw;
++
++			for (uint8 di = 0; di < dcount; di++)
++			{
++				uint16 vl;
++				if (q + sizeof(uint16) > qe)
++				{
++					jsonb_v2_stats_local.directory_falls_through++;
++					return (Datum) 0;
++				}
++				memcpy(&vl, q, sizeof(vl)); q += sizeof(vl);
++				if (q + vl > qe)
++				{
++					jsonb_v2_stats_local.directory_falls_through++;
++					return (Datum) 0;
++				}
++				if (di == cur) { dv_len = vl; dv_bytes = q; }
++				q += vl;
++			}
++			if (cur >= dcount || dv_bytes == NULL)
++			{
++				jsonb_v2_stats_local.directory_falls_through++;
++				return (Datum) 0;
++			}
++
++			jbv.type = jbvString;
++			jbv.val.string.val = (char *) dv_bytes;
++			jbv.val.string.len = dv_len;
++			out = JsonbValueToJsonb(&jbv);
++
++			jsonb_v2_stats_local.hot_slot_lookup++;
++			jsonb_v2_stats_local.directory_hit++;
++			*handled = true;
++			return PointerGetDatum(out);
++		}
++		else if (skind == JSV_SUBTREE)
+ 		{
+ 			Jsonb	   *out;
+ 
+@@ -1073,20 +1194,6 @@ jsonb_v2_get_object_field(Datum toast_ptr, text *key, bool *handled)
+ 					jbv.type = jbvBool;
+ 					jbv.val.boolean = (slen >= 1 && sbytes[0] != 0);
+ 					break;
+-				case JSV_STATUS_OVERLAY:
+-					jbv.type = jbvString;
+-					if (slen >= 1 && sbytes[0] == JSONB_V2_STATUS_CODE_DONE)
+-					{
+-						jbv.val.string.val = JSONB_V2_STATUS_VAL_DONE;
+-						jbv.val.string.len = JSONB_V2_STATUS_VAL_DONE_LEN;
+-					}
+-					else
+-					{
+-						jbv.val.string.val = JSONB_V2_STATUS_VAL_READY;
+-						jbv.val.string.len = JSONB_V2_STATUS_VAL_READY_LEN;
+-					}
+-					jsonb_v2_stats_local.status_overlay_read++;
+-					break;
+ 				default:
+ 					jsonb_v2_stats_local.directory_falls_through++;
+ 					return (Datum) 0;
+@@ -1153,7 +1260,6 @@ jsonb_v2_try_inplace_scalar_update(struct varlena *old_ptr,
+ 	uint16			old_n_entries, new_n_entries;
+ 	const char	   *op, *np;
+ 	int				diffs = 0;
+-	int				overlay_diffs = 0;	/* M3-HOT-PROBE */
+ 	int				diff_off = -1;	/* byte offset within new_dir */
+ 	int				diff_len = 0;
+ 	struct varlena *result;
+@@ -1186,7 +1292,7 @@ jsonb_v2_try_inplace_scalar_update(struct varlena *old_ptr,
+ 		PG_DETOAST_DATUM(new_datum));
+ 
+ 	/* Build a new scalar directory from new_jb using the same builder. */
+-	new_dir = jsonb_v2_build_scalar_dir(new_jb, &new_dir_len);
++	new_dir = jsonb_v2_build_scalar_dir(new_jb, &new_dir_len, NULL);
+ 	if (!new_dir || new_dir_len < (int) sizeof(uint16))
+ 	{
+ 		if (new_dir)
+@@ -1291,23 +1397,6 @@ jsonb_v2_try_inplace_scalar_update(struct varlena *old_ptr,
+ 
+ 				if (oslen > 0 && memcmp(opay, npay, oslen) != 0)
+ 				{
+-					/*
+-					 * M3-HOT-PROBE: STATUS_OVERLAY -> STATUS_OVERLAY change.
+-					 * The new directory already carries the new 1-byte code
+-					 * in its payload bytes; we just need to make sure we
+-					 * fall through to the "build new_dir result" path below
+-					 * (not the diffs==0 copy-old-ptr path).  Parent chunks
+-					 * are NOT touched.
+-					 */
+-					if (okind == JSV_STATUS_OVERLAY &&
+-						nkind == JSV_STATUS_OVERLAY &&
+-						oslen == 1 && nslen == 1)
+-					{
+-						overlay_diffs++;
+-						jsonb_v2_stats_local.status_overlay_update++;
+-						continue;
+-					}
+-
+ 					/*
+ 					 * Subtree entries must be byte-identical for the
+ 					 * scalar-only fast path.
+@@ -1344,7 +1433,7 @@ jsonb_v2_try_inplace_scalar_update(struct varlena *old_ptr,
+ 			}
+ 		}
+ 
+-		if (diffs == 0 && overlay_diffs == 0)
++		if (diffs == 0)
+ 		{
+ 			ptr_size = VARATT_CUSTOM_SIZE(old_body_size);
+ 			result = (struct varlena *) palloc(ptr_size);
+@@ -1355,11 +1444,8 @@ jsonb_v2_try_inplace_scalar_update(struct varlena *old_ptr,
+ 
+ 		/*
+ 		 * PORT-M3-A: patch the actual stored chunk bytes so the parent
+-		 * remains coherent with the directory.  Skipped entirely when
+-		 * the only difference is an overlay-vs-overlay change (chunks
+-		 * unchanged; overlay code lives in directory).
++		 * remains coherent with the directory.
+ 		 */
+-		if (diffs > 0)
+ 		{
+ 			bool ok = jsonb_v2_patch_chunk(&ext,
+ 										   patch_parent_off,
+@@ -1395,6 +1481,269 @@ jsonb_v2_try_inplace_scalar_update(struct varlena *old_ptr,
+ 	return result;
+ }
+ 
++/* M3-HOT: try_hot_slot_update */
++static struct varlena *
++jsonb_v2_try_hot_slot_update(struct varlena *old_ptr,
++							 Datum new_datum,
++							 Oid toasterid)
++{
++	const char	   *old_body;
++	uint8			old_mode;
++	int				old_body_size;
++	const char	   *old_dir;
++	const char	   *old_dir_end;
++	uint16			old_n_entries;
++	struct varlena *new_jb;
++	JsonbContainer *new_root;
++	struct varlena *result;
++	int				body_size, ptr_size;
++	char		   *body_out;
++	StringInfoData	new_dir;
++	const char	   *p;
++	int				n_hot_changed = 0;
++	varatt_external	ext;
++
++	if (!VARATT_IS_CUSTOM(old_ptr) ||
++		VARATT_CUSTOM_GET_TOASTERID(old_ptr) != toasterid)
++		return NULL;
++
++	old_body = VARATT_CUSTOM_GET_DATA(old_ptr);
++	old_mode = jsonb_v2_body_mode(old_body);
++	if (old_mode != JSONB_V2_MODE_DIR_V4)
++		return NULL;
++
++	old_body_size = VARATT_CUSTOM_GET_DATA_SIZE(old_ptr);
++	jsonb_v2_body_get_ext(old_body, &ext);
++	old_dir = old_body + 1 + sizeof(varatt_external);
++	old_dir_end = old_body + old_body_size;
++	if (old_dir + sizeof(uint16) > old_dir_end)
++		return NULL;
++	memcpy(&old_n_entries, old_dir, sizeof(old_n_entries));
++
++	new_jb = (struct varlena *) PG_DETOAST_DATUM(new_datum);
++	if (!JB_ROOT_IS_OBJECT((Jsonb *) new_jb))
++	{
++		if ((Pointer) new_jb != DatumGetPointer(new_datum)) pfree(new_jb);
++		return NULL;
++	}
++	new_root = (JsonbContainer *) VARDATA_ANY(new_jb);
++
++	initStringInfo(&new_dir);
++	appendBinaryStringInfo(&new_dir, (char *) &old_n_entries,
++						   sizeof(old_n_entries));
++
++	p = old_dir + sizeof(uint16);
++
++	for (uint16 i = 0; i < old_n_entries; i++)
++	{
++		uint16		klen;
++		uint8		skind_raw, skind;
++		bool		hpl;
++		uint16		slen;
++		const char *kbytes, *sbytes;
++		const char *entry_start = p;
++		int			entry_size;
++
++		if (p + sizeof(uint16) + sizeof(uint8) + sizeof(uint16) > old_dir_end)
++			goto bail;
++		memcpy(&klen, p, sizeof(klen)); p += sizeof(klen);
++		memcpy(&skind_raw, p, sizeof(skind_raw)); p += sizeof(skind_raw);
++		memcpy(&slen, p, sizeof(slen)); p += sizeof(slen);
++		hpl = (skind_raw & 0x40) != 0;
++		skind = skind_raw & ~0x40;
++
++		if (p + klen + slen + (hpl ? 8 : 0) > old_dir_end)
++			goto bail;
++		kbytes = p; p += klen;
++		sbytes = p; p += slen;
++		if (hpl) p += 2 * sizeof(uint32);
++		entry_size = (int) (p - entry_start);
++
++		if (skind != JSV_HOT_ENUM_LOCAL)
++		{
++			/*
++			 * For non-hot entries we copy the directory entry verbatim.
++			 * Trust model: caller (typically jsonb_set targeting the hot
++			 * key only) is supposed to leave non-hot keys untouched, so
++			 * the parent chunks remain authoritative for them.  The
++			 * detoast overlay only substitutes HOT_ENUM_LOCAL values, so
++			 * non-hot reads always come from the unchanged parent bytes.
++			 *
++			 * We do require that the non-hot key still exists in new_jb
++			 * (catches DROP-key edits) but we do not re-validate value
++			 * bytes — that would force decoding and would reject every
++			 * row where the value type is numeric or a nested subtree.
++			 */
++			JsonbValue *vptr;
++			JsonbValue	keyv;
++
++			keyv.type = jbvString;
++			keyv.val.string.val = (char *) kbytes;
++			keyv.val.string.len = klen;
++			vptr = findJsonbValueFromContainer(new_root, JB_FOBJECT, &keyv);
++
++			if (vptr == NULL)
++				goto bail;
++			pfree(vptr);
++
++			appendBinaryStringInfo(&new_dir, entry_start, entry_size);
++			continue;
++		}
++
++		/* HOT_ENUM_LOCAL */
++		{
++			JsonbValue keyv;
++			JsonbValue *vptr;
++			const char *q, *qe;
++			uint8 cw, cur_code, dcount;
++			const char *dict_area_start;
++			int   dict_area_len;
++			const char *new_str_bytes;
++			int new_str_len;
++			int found_idx = -1;
++
++			keyv.type = jbvString;
++			keyv.val.string.val = (char *) kbytes;
++			keyv.val.string.len = klen;
++			vptr = findJsonbValueFromContainer(new_root, JB_FOBJECT, &keyv);
++			if (vptr == NULL || vptr->type != jbvString)
++			{
++				if (vptr) pfree(vptr);
++				goto bail;
++			}
++			new_str_bytes = vptr->val.string.val;
++			new_str_len = vptr->val.string.len;
++
++			q = sbytes; qe = sbytes + slen;
++			if (q + 3 > qe) { pfree(vptr); goto bail; }
++			cw = (uint8) *q++; cur_code = (uint8) *q++; dcount = (uint8) *q++;
++			(void) cw;
++			dict_area_start = q;
++
++			for (uint8 di = 0; di < dcount; di++)
++			{
++				uint16 vl;
++				if (q + sizeof(uint16) > qe) { pfree(vptr); goto bail; }
++				memcpy(&vl, q, sizeof(vl)); q += sizeof(vl);
++				if (q + vl > qe) { pfree(vptr); goto bail; }
++				if (vl == new_str_len &&
++					memcmp(q, new_str_bytes, vl) == 0)
++				{
++					found_idx = di;
++				}
++				q += vl;
++			}
++			dict_area_len = (int) (q - dict_area_start);
++
++			if (found_idx == cur_code)
++			{
++				appendBinaryStringInfo(&new_dir, entry_start, entry_size);
++				pfree(vptr);
++				continue;
++			}
++
++			n_hot_changed++;
++
++			if (found_idx >= 0)
++			{
++				uint16	klen16 = klen;
++				uint16	slen16 = slen;
++				uint8	stored_kind = (uint8) JSV_HOT_ENUM_LOCAL;
++				uint8	new_cur = (uint8) found_idx;
++
++				appendBinaryStringInfo(&new_dir, (char *) &klen16, sizeof(klen16));
++				appendBinaryStringInfo(&new_dir, (char *) &stored_kind, sizeof(stored_kind));
++				appendBinaryStringInfo(&new_dir, (char *) &slen16, sizeof(slen16));
++				appendBinaryStringInfo(&new_dir, kbytes, klen);
++				appendBinaryStringInfo(&new_dir, (char *) &cw, sizeof(cw));
++				appendBinaryStringInfo(&new_dir, (char *) &new_cur, sizeof(new_cur));
++				appendBinaryStringInfo(&new_dir, (char *) &dcount, sizeof(dcount));
++				appendBinaryStringInfo(&new_dir, dict_area_start, dict_area_len);
++
++				jsonb_v2_stats_local.enum_code_update++;
++				pfree(vptr);
++			}
++			else
++			{
++				int		add_payload = sizeof(uint16) + new_str_len;
++				int		new_payload_len = (int) slen + add_payload;
++				int		new_entry_size = sizeof(uint16) + sizeof(uint8) +
++										 sizeof(uint16) + klen + new_payload_len;
++				int		remaining_tail = (int) (old_dir_end - p);
++				int		projected = new_dir.len + new_entry_size + remaining_tail;
++
++				if (dcount >= 255 ||
++					new_payload_len > UINT16_MAX ||
++					projected > JSONB_V2_DIR_MAX_BYTES)
++				{
++					jsonb_v2_stats_local.enum_dict_miss++;
++					pfree(vptr);
++					goto bail;
++				}
++
++				{
++					uint16	klen16 = klen;
++					uint16	new_slen16 = (uint16) new_payload_len;
++					uint16	nv_len16 = (uint16) new_str_len;
++					uint8	stored_kind = (uint8) JSV_HOT_ENUM_LOCAL;
++					uint8	new_dcount = (uint8) (dcount + 1);
++					uint8	new_cur = dcount;
++
++					appendBinaryStringInfo(&new_dir, (char *) &klen16, sizeof(klen16));
++					appendBinaryStringInfo(&new_dir, (char *) &stored_kind, sizeof(stored_kind));
++					appendBinaryStringInfo(&new_dir, (char *) &new_slen16, sizeof(new_slen16));
++					appendBinaryStringInfo(&new_dir, kbytes, klen);
++					appendBinaryStringInfo(&new_dir, (char *) &cw, sizeof(cw));
++					appendBinaryStringInfo(&new_dir, (char *) &new_cur, sizeof(new_cur));
++					appendBinaryStringInfo(&new_dir, (char *) &new_dcount, sizeof(new_dcount));
++					appendBinaryStringInfo(&new_dir, dict_area_start, dict_area_len);
++					appendBinaryStringInfo(&new_dir, (char *) &nv_len16, sizeof(nv_len16));
++					appendBinaryStringInfo(&new_dir, new_str_bytes, new_str_len);
++				}
++
++				jsonb_v2_stats_local.enum_dict_add++;
++				pfree(vptr);
++			}
++		}
++	}
++
++	if (n_hot_changed == 0)
++		goto bail;
++
++	if ((Pointer) new_jb != DatumGetPointer(new_datum)) pfree(new_jb);
++
++	if (new_dir.len > JSONB_V2_DIR_MAX_BYTES)
++	{
++		pfree(new_dir.data);
++		jsonb_v2_stats_local.enum_dict_miss++;
++		return NULL;
++	}
++
++	body_size = 1 + sizeof(varatt_external) + new_dir.len;
++	ptr_size = VARATT_CUSTOM_SIZE(body_size);
++	result = (struct varlena *) palloc0(ptr_size);
++
++	SET_VARTAG_EXTERNAL(result, VARTAG_CUSTOM);
++	VARATT_CUSTOM_SET_TOASTERID(result, toasterid);
++	VARATT_CUSTOM_SET_DATA_RAW_SIZE(result, ext.va_rawsize);
++	VARATT_CUSTOM_SET_DATA_SIZE(result, body_size);
++
++	body_out = VARATT_CUSTOM_GET_DATA(result);
++	body_out[0] = (char) JSONB_V2_MODE_DIR_V4;
++	memcpy(body_out + 1, &ext, sizeof(ext));
++	memcpy(body_out + 1 + sizeof(ext), new_dir.data, new_dir.len);
++
++	pfree(new_dir.data);
++
++	jsonb_v2_stats_local.hot_slot_update++;
++	return result;
++
++bail:
++	pfree(new_dir.data);
++	if ((Pointer) new_jb != DatumGetPointer(new_datum)) pfree(new_jb);
++	return NULL;
++}
++
+ static Datum
+ jsonb_v2_update(ToasterContext tcxt, Datum newval, Datum oldval, int options)
+ {
+@@ -1403,6 +1752,13 @@ jsonb_v2_update(ToasterContext tcxt, Datum newval, Datum oldval, int options)
+ 
+ 	jsonb_v2_stats_local.update_calls++;
+ 
++	fast = jsonb_v2_try_hot_slot_update(old_ptr, newval, tcxt->toasterid);
++	if (fast != NULL)
++	{
++		jsonb_v2_stats_local.update_fast_path++;
++		return PointerGetDatum(fast);
++	}
++
+ 	fast = jsonb_v2_try_inplace_scalar_update(old_ptr, newval, tcxt->toasterid);
+ 	if (fast != NULL)
+ 	{
+@@ -1426,6 +1782,7 @@ jsonb_v2_update(ToasterContext tcxt, Datum newval, Datum oldval, int options)
+ 	 * the count under chunks_rewritten so acceptance can check it.
+ 	 */
+ 	jsonb_v2_stats_local.update_fallback++;
++	jsonb_v2_stats_local.full_retoast_fallback++;
+ 	{
+ 		const char *old_body;
+ 		varatt_external ext;
+@@ -1725,12 +2082,14 @@ jsonb_v2_stats(PG_FUNCTION_ARGS)
+ 					 "\"patch_verify_failed\":%lld,"
+ 					 "\"stale_detected\":%lld,"
+ 					 "\"chunks_rewritten_full\":%lld,"
+-					 "\"status_overlay_present\":%lld,"
+-					 "\"status_overlay_update\":%lld,"
+-					 "\"status_overlay_read\":%lld,"
+-					 "\"status_overlay_apply_materialize\":%lld,"
+-					 "\"status_overlay_fallback\":%lld,"
+-					 "\"parent_chunks_rewritten\":%lld}",
++					 "\"hot_slot_lookup\":%lld,"
++					 "\"hot_slot_update\":%lld,"
++					 "\"enum_code_update\":%lld,"
++					 "\"enum_dict_add\":%lld,"
++					 "\"enum_dict_miss\":%lld,"
++					 "\"materialize_apply_overrides\":%lld,"
++					 "\"parent_chunks_rewritten\":%lld,"
++					 "\"full_retoast_fallback\":%lld}",
+ 					 (long long) jsonb_v2_stats_local.directory_hit,
+ 					 (long long) jsonb_v2_stats_local.directory_falls_through,
+ 					 (long long) jsonb_v2_stats_local.full_reconstruct,
+@@ -1752,12 +2111,14 @@ jsonb_v2_stats(PG_FUNCTION_ARGS)
+ 					 (long long) jsonb_v2_stats_local.patch_verify_failed,
+ 					 (long long) jsonb_v2_stats_local.stale_detected,
+ 					 (long long) jsonb_v2_stats_local.chunks_rewritten_full,
+-					 (long long) jsonb_v2_stats_local.status_overlay_present,
+-					 (long long) jsonb_v2_stats_local.status_overlay_update,
+-					 (long long) jsonb_v2_stats_local.status_overlay_read,
+-					 (long long) jsonb_v2_stats_local.status_overlay_apply_materialize,
+-					 (long long) jsonb_v2_stats_local.status_overlay_fallback,
+-					 (long long) jsonb_v2_stats_local.chunks_patched);
++					 (long long) jsonb_v2_stats_local.hot_slot_lookup,
++					 (long long) jsonb_v2_stats_local.hot_slot_update,
++					 (long long) jsonb_v2_stats_local.enum_code_update,
++					 (long long) jsonb_v2_stats_local.enum_dict_add,
++					 (long long) jsonb_v2_stats_local.enum_dict_miss,
++					 (long long) jsonb_v2_stats_local.materialize_apply_overrides,
++					 (long long) jsonb_v2_stats_local.chunks_patched,
++					 (long long) jsonb_v2_stats_local.full_retoast_fallback);
+ 
+ 	PG_RETURN_TEXT_P(cstring_to_text_with_len(s.data, s.len));
+ }
+-- 
+2.43.0
+

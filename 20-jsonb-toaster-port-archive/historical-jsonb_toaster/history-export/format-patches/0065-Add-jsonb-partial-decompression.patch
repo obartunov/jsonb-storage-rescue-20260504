@@ -1,0 +1,1308 @@
+From 026c7c2a78adb3b0c5866e70bdca6492f6563627 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Mon, 8 Apr 2019 17:48:19 +0300
+Subject: [PATCH 065/127] Add jsonb partial decompression
+
+---
+ src/backend/utils/adt/json_generic.c |   5 +-
+ src/backend/utils/adt/jsonb_util.c   | 515 +++++++++++++++++++++++++--
+ src/common/pg_lzcompress.c           | 112 +++++-
+ src/include/common/pg_lzcompress.h   |   3 +
+ src/include/utils/json_generic.h     |  16 +-
+ src/test/regress/expected/jsonb.out  | 240 +++++++++++++
+ src/test/regress/sql/jsonb.sql       | 101 ++++++
+ 7 files changed, 945 insertions(+), 47 deletions(-)
+
+diff --git a/src/backend/utils/adt/json_generic.c b/src/backend/utils/adt/json_generic.c
+index 100b7bb12d..98c4f08a42 100644
+--- a/src/backend/utils/adt/json_generic.c
++++ b/src/backend/utils/adt/json_generic.c
+@@ -16,9 +16,6 @@
+ #include "utils/jsonb.h"
+ #include "utils/memutils.h"
+ 
+-static Json *JsonExpand(Json *tmp, Datum value, bool freeValue,
+-						JsonContainerOps *ops);
+-
+ JsonValue *
+ JsonExtractScalar(JsonContainer *jc, JsonValue *scalar)
+ {
+@@ -87,7 +84,7 @@ JsonInit(Json *json)
+ 	json->root.ops->init(&json->root, json->obj.value);
+ }
+ 
+-static Json *
++Json *
+ JsonExpand(Json *tmp, Datum value, bool freeValue, JsonContainerOps *ops)
+ {
+ 	Json		   *json = tmp ? tmp : (Json *) palloc(JsonAllocSize(ops->data_size));
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 8d7dfa8f40..933f1a0d40 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -13,10 +13,13 @@
+  */
+ #include "postgres.h"
+ 
++#include "access/detoast.h"
++#include "access/toast_internals.h"
+ #include "catalog/pg_collation.h"
+ #include "catalog/pg_type.h"
+ #include "common/hashfn.h"
+ #include "common/jsonapi.h"
++#include "common/pg_lzcompress.h"
+ #include "miscadmin.h"
+ #include "port/pg_bitutils.h"
+ #include "utils/builtins.h"
+@@ -49,6 +52,21 @@ struct JsonbParseState
+ 	bool		skip_nulls;		/* Skip null object fields */
+ };
+ 
++typedef struct CompressedDatum
++{
++	struct varlena *compressed;
++	void	   *data;
++	void	   *state;
++	int			total_len;
++	int			decompressed_len;
++} CompressedDatum;
++
++typedef struct CompressedJsonb
++{
++	CompressedDatum *datum;
++	int			offset;
++} CompressedJsonb;
++
+ typedef struct jsonbIterator
+ {
+ 	JsonIterator	ji;
+@@ -56,6 +74,8 @@ typedef struct jsonbIterator
+ 	/* Container being iterated */
+ 	const JsonbContainerHeader *container;
+ 
++	CompressedJsonb *compressed;	/* compressed jsonb container, if any */
++
+ 	uint32		nElems;			/* Number of elements in children array (will
+ 								 * be nPairs for objects) */
+ 	bool		isScalar;		/* Pseudo-array scalar value? */
+@@ -80,9 +100,9 @@ typedef struct jsonbIterator
+ 	JsonbIterState state;
+ } jsonbIterator;
+ 
+-static void fillJsonbValue(const JsonbContainerHeader *container, int index,
+-						   char *base_addr, uint32 offset,
+-						   JsonbValue *result);
++void fillJsonbValue(const JsonbContainerHeader *container, int index,
++					char *base_addr, uint32 offset,
++					JsonbValue *result);
+ static int	compareJsonbScalarValue(const JsonbValue *a, const JsonbValue *b);
+ static void convertJsonbValue(StringInfo buffer, JEntry *header, const JsonbValue *val, int level);
+ static void convertJsonbArray(StringInfo buffer, JEntry *header, const JsonbValue *val, int level);
+@@ -98,6 +118,7 @@ static JsonbParseState *pushState(JsonbParseState **pstate);
+ static void appendKey(JsonbParseState *pstate, const JsonbValue *scalarVal);
+ static void appendValue(JsonbParseState *pstate, const JsonbValue *scalarVal);
+ static void appendElement(JsonbParseState *pstate, const JsonbValue *scalarVal);
++int	lengthCompareJsonbStringValue(const void *a, const void *b);
+ static int	lengthCompareJsonbPair(const void *a, const void *b, void *arg);
+ static void uniqueifyJsonbObject(JsonbValue *object, bool unique_keys,
+ 								 bool skip_nulls);
+@@ -106,6 +127,14 @@ static JsonbValue *pushSingleScalarJsonbValue(JsonbParseState **pstate,
+ 											  bool unpackBinary);
+ static void jsonbInitContainer(JsonContainerData *jc, JsonbContainerHeader *jbc, int len);
+ 
++static void CompressedDatumDecompress(CompressedDatum *cd, Size offset);
++static JsonbValue *fillCompressedJsonbValue(CompressedJsonb *cjb,
++											const JsonbContainerHeader *container,
++											int index, char *base_addr,
++											uint32 offset, JsonValue *result);
++static JsonbContainer *jsonbzDecompress(JsonContainer *jc);
++
++
+ JsonValue *
+ JsonValueUnpackBinary(const JsonValue *jbv)
+ {
+@@ -435,9 +464,9 @@ JsonbArrayIteratorGetIth(JsonbArrayIterator *it, uint32 i)
+ }
+ 
+ static JsonbValue *
+-jsonbFindValueInArray(JsonContainer *jsc, const JsonbValue *key)
++jsonbFindValueInArrayContainer(const JsonbContainerHeader *container,
++							   const JsonbValue *key)
+ {
+-	const JsonbContainerHeader *container = JsonContainerDataPtr(jsc);
+ 	JsonbArrayIterator	it;
+ 	JsonbValue		   *result = palloc(sizeof(JsonbValue));
+ 
+@@ -456,6 +485,12 @@ jsonbFindValueInArray(JsonContainer *jsc, const JsonbValue *key)
+ 	return NULL;
+ }
+ 
++static JsonbValue *
++jsonbFindValueInArray(JsonContainer *jsc, const JsonbValue *key)
++{
++	return jsonbFindValueInArrayContainer(JsonContainerDataPtr(jsc), key);
++}
++
+ /*
+  * Find value in object (i.e. the "value" part of some key/value pair in an
+  * object), or find a matching element if we're looking through an array.  Do
+@@ -608,7 +643,7 @@ jsonbGetArrayElement(JsonContainer *jsc, uint32 i)
+  * A nested array or object will be returned as jbvBinary, ie. it won't be
+  * expanded.
+  */
+-static void
++void
+ fillJsonbValue(const JsonbContainerHeader *container, int index,
+ 			   char *base_addr, uint32 offset,
+ 			   JsonbValue *result)
+@@ -643,14 +678,17 @@ fillJsonbValue(const JsonbContainerHeader *container, int index,
+ 	}
+ 	else
+ 	{
++		JsonContainerData *cont = JsonContainerAlloc(&jsonbContainerOps);
++
+ 		Assert(JBE_ISCONTAINER(entry));
+-		result->type = jbvBinary;
+-		result->val.binary.data = JsonContainerAlloc(&jsonbContainerOps);
+-		jsonbInitContainer((JsonContainerData *) result->val.binary.data,
+-				/* Remove alignment padding from data pointer and length */
++
++		jsonbInitContainer(cont,
++			/* Remove alignment padding from data pointer and length */
+ 						   (JsonbContainerHeader *)(base_addr + INTALIGN(offset)),
+ 						   getJsonbLength(container, index) -
+-								(INTALIGN(offset) - offset));
++						   (INTALIGN(offset) - offset));
++
++		JsonValueInitBinary(result, cont);
+ 	}
+ }
+ 
+@@ -1091,9 +1129,9 @@ recurse:
+ 				return WJB_END_ARRAY;
+ 			}
+ 
+-			fillJsonbValue((*it)->container, (*it)->curIndex,
+-						   (*it)->dataProper, (*it)->curDataOffset,
+-						   val);
++			fillCompressedJsonbValue((*it)->compressed, (*it)->container,
++									 (*it)->curIndex, (*it)->dataProper,
++									 (*it)->curDataOffset, val);
+ 
+ 			JBE_ADVANCE_OFFSET((*it)->curDataOffset,
+ 							   (*it)->children[(*it)->curIndex]);
+@@ -1147,9 +1185,10 @@ recurse:
+ 			else
+ 			{
+ 				/* Return key of a key/value pair.  */
+-				fillJsonbValue((*it)->container, (*it)->curIndex,
+-							   (*it)->dataProper, (*it)->curDataOffset,
+-							   val);
++				fillCompressedJsonbValue((*it)->compressed, (*it)->container,
++										 (*it)->curIndex, (*it)->dataProper,
++										 (*it)->curDataOffset, val);
++
+ 				if (val->type != jbvString)
+ 					elog(ERROR, "unexpected jsonb type as object key");
+ 
+@@ -1162,9 +1201,10 @@ recurse:
+ 			/* Set state for next call */
+ 			(*it)->state = JBI_OBJECT_KEY;
+ 
+-			fillJsonbValue((*it)->container, (*it)->curIndex + (*it)->nElems,
+-						   (*it)->dataProper, (*it)->curValueOffset,
+-						   val);
++			fillCompressedJsonbValue((*it)->compressed, (*it)->container,
++									 (*it)->curIndex + (*it)->nElems,
++									 (*it)->dataProper, (*it)->curValueOffset,
++									 val);
+ 
+ 			JBE_ADVANCE_OFFSET((*it)->curDataOffset,
+ 							   (*it)->children[(*it)->curIndex]);
+@@ -1205,9 +1245,10 @@ iteratorFromContainer(JsonContainer *container, jsonbIterator *parent)
+  * See jsonbIteratorNext() for notes on memory management.
+  */
+ static JsonIterator *
+-jsonbIteratorInit(JsonContainer *cont)
++jsonbIteratorInitExt(JsonContainer *cont,
++					 const JsonbContainerHeader *container,
++					 struct CompressedJsonb *cjb)
+ {
+-	const JsonbContainerHeader *container = JsonContainerDataPtr(cont);
+ 	jsonbIterator *it;
+ 
+ 	it = palloc0(sizeof(jsonbIterator));
+@@ -1216,6 +1257,7 @@ jsonbIteratorInit(JsonContainer *cont)
+ 	it->ji.next = jsonbIteratorNext;
+ 	it->container = container;
+ 	it->nElems = container->header & JBC_CMASK;
++	it->compressed = cjb;
+ 
+ 	/* Array starts just after header */
+ 	it->children = container->children;
+@@ -1242,9 +1284,19 @@ jsonbIteratorInit(JsonContainer *cont)
+ 			elog(ERROR, "unknown type of jsonb container");
+ 	}
+ 
++	if (it->dataProper && cjb)
++		CompressedDatumDecompress(cjb->datum,
++								  it->dataProper - (char *) cjb->datum->data);
++
+ 	return (JsonIterator *) it;
+ }
+ 
++static JsonIterator *
++jsonbIteratorInit(JsonContainer *cont)
++{
++	return jsonbIteratorInitExt(cont, (const JsonbContainerHeader *) JsonContainerDataPtr(cont), NULL);
++}
++
+ /*
+  * Worker for "contains" operator's function
+  *
+@@ -2085,11 +2137,17 @@ convertJsonbBinary(StringInfo buffer, JEntry *pheader, const JsonbValue *val,
+ 
+ 	Assert(val->type == jbvBinary);
+ 
+-	if (jc->ops == &jsonbContainerOps && !JsonContainerIsScalar(jc))
++	if ((jc->ops == &jsonbContainerOps ||
++		 jc->ops == &jsonbzContainerOps) && !JsonContainerIsScalar(jc))
+ 	{
+-		int base_offset = buffer->len;
++		JsonbContainerHeader *jbc;
++		int			base_offset = buffer->len;
++
++		jbc = jc->ops == &jsonbzContainerOps ?
++			jsonbzDecompress(jc) : JsonContainerDataPtr(jc);
++
+ 		padBufferToInt(buffer);
+-		appendToBuffer(buffer, JsonContainerDataPtr(jc), jc->len);
++		appendToBuffer(buffer, (void *) jbc, jc->len);
+ 		*pheader = JENTRY_ISCONTAINER | (buffer->len - base_offset);
+ 	}
+ 	else
+@@ -2238,6 +2296,7 @@ static void
+ jsonbInit(JsonContainerData *jc, Datum value)
+ {
+ 	JsonbDatum *jb = (JsonbDatum *) DatumGetPointer(value);
++
+ 	jsonbInitContainer(jc, &jb->root, VARSIZE_ANY_EXHDR(jb));
+ }
+ 
+@@ -2256,3 +2315,409 @@ jsonbContainerOps =
+ 	NULL,
+ 	NULL
+ };
++
++static void
++CompressedDatumInit(CompressedDatum *cd, Datum d)
++{
++	struct varlena *data = detoast_external_attr((struct varlena *) DatumGetPointer(d));
++
++	if (VARATT_IS_COMPRESSED(data))
++	{
++		cd->compressed = data;
++		cd->data = NULL;
++		cd->state = NULL;
++		cd->decompressed_len = 0;
++		cd->total_len = TOAST_COMPRESS_EXTSIZE(data) + VARHDRSZ;
++	}
++	else
++	{
++		if (VARATT_IS_SHORT(data))
++		{
++			struct varlena *short_data = data;
++
++			data = detoast_attr(data);
++
++			if (DatumGetPointer(d) != (Pointer) short_data)
++				pfree(short_data);
++		}
++
++		cd->compressed = NULL;
++		cd->data = data;
++		cd->state = NULL;
++		cd->total_len = cd->decompressed_len = VARSIZE(data);
++	}
++}
++
++static void
++CompressedDatumDecompress(CompressedDatum *cd, Size offset)
++{
++	int			res;
++
++	if (!cd->compressed || offset <= cd->decompressed_len)
++		return;
++
++#if 0
++	cd->data = detoast_attr_slice(cd->compressed, 0, offset - VARHDRSZ);
++#else
++	if (!cd->data)
++	{
++		cd->data = palloc(cd->total_len);
++		SET_VARSIZE(cd->data, cd->total_len);
++	}
++
++	res = pglz_decompress_state(VARDATA(cd->compressed) + VARHDRSZ_COMPRESSED,
++								VARSIZE(cd->compressed) - VARHDRSZ_COMPRESSED,
++								VARDATA(cd->data), offset - VARHDRSZ,
++								false, &cd->state);
++
++	if (res < 0)
++		elog(ERROR, "corrupt compressed data");
++
++	if (res != offset - VARHDRSZ)
++		elog(ERROR, "premature end of compressed data");
++#endif
++
++	cd->decompressed_len = offset;
++}
++
++static void
++CompressedDatumDecompressAll(CompressedDatum *cd)
++{
++	if (!cd->compressed || cd->decompressed_len >= cd->total_len)
++		return;
++
++	if (cd->data)
++		CompressedDatumDecompress(cd, cd->total_len);
++	else
++	{
++		cd->data = detoast_attr(cd->compressed);
++		cd->decompressed_len = cd->total_len;
++	}
++}
++
++static void
++jsonbzInitContainer(JsonContainerData *jc, CompressedJsonb *cjb, int len)
++{
++	JsonbDatum *jb = (JsonbDatum *) cjb->datum->data;
++	JsonbContainerHeader *jbc = (JsonbContainerHeader *)((char *) jb + cjb->offset);
++
++	*(CompressedJsonb *) &jc->_data = *cjb;
++
++	jc->ops = &jsonbzContainerOps;
++	jc->len = len;
++	jc->size = jbc->header & JBC_CMASK;
++	jc->type = jbc->header & JBC_FOBJECT ? jbvObject :
++			   jbc->header & JBC_FSCALAR ? jbvArray | jbvScalar :
++										   jbvArray;
++}
++
++static JsonbContainer *
++jsonbzDecompress(JsonContainer *jc)
++{
++	CompressedJsonb *cjb = (void *) &jc->_data;
++	Jsonb	   *jb = (Jsonb *) cjb->datum->data;
++	JsonbContainer *container = (JsonbContainer *)((char *) jb + cjb->offset);
++
++	CompressedDatumDecompress(cjb->datum, cjb->offset + jc->len);
++
++	return container;
++}
++
++static JsonbValue *
++fillCompressedJsonbValue(CompressedJsonb *cjb,
++						 const JsonbContainerHeader *container,
++						 int index, char *base_addr, uint32 offset,
++						 JsonValue *result)
++{
++	JEntry		entry = container->children[index];
++	uint32		len = getJsonbLength(container, index);
++	Size		base_offset;
++
++	if (!cjb)
++	{
++		fillJsonbValue(container, index, base_addr, offset, result);
++		return result;
++	}
++
++	base_offset = base_addr - (char *) cjb->datum->data;
++
++	if (JBE_ISCONTAINER(entry) /* && len > JSONBZ_MIN_CONTAINER_LEN */)
++	{
++		JsonContainerData *cont = JsonContainerAlloc(&jsonbzContainerOps);
++		CompressedJsonb cjb2;
++
++		cjb2.datum = cjb->datum;
++		/* Remove alignment padding from data pointer and length */
++		cjb2.offset = base_offset + INTALIGN(offset);
++
++		len -= INTALIGN(offset) - offset;
++
++		CompressedDatumDecompress(cjb->datum, cjb2.offset +
++								  offsetof(JsonbContainerHeader, children));
++
++		jsonbzInitContainer(cont, &cjb2, len);
++		JsonValueInitBinary(result, cont);
++	}
++	else
++	{
++		//CompressedDatumDecompressAll(cjb->datum);
++		CompressedDatumDecompress(cjb->datum, base_offset + offset + len);
++		fillJsonbValue(container, index, base_addr, offset, result);
++	}
++
++	return result;
++}
++
++static JsonbValue *
++findValueInCompressedJsonbObject(CompressedJsonb *cjb, const char *keystr, int keylen,
++								 JsonValue *res)
++{
++	JsonbDatum *jb = (JsonbDatum *) cjb->datum->data;
++	JsonbContainerHeader *container = (JsonbContainerHeader *)((char *) jb + cjb->offset);
++	JsonbValue	key;
++	JEntry	   *children = container->children;
++	int			count = container->header & JBC_CMASK;
++	/* Since this is an object, account for *Pairs* of Jentrys */
++	char	   *base_addr = (char *) (children + count * 2);
++	Size		base_offset = base_addr - (char *) jb;
++	uint32		stopLow = 0,
++				stopHigh = count;
++
++	Assert(jb->root.header & JB_FOBJECT);
++
++	/* Quick out if object/array is empty */
++	if (count <= 0)
++		return NULL;
++
++	key.type = jbvString;
++	key.val.string.val = keystr;
++	key.val.string.len = keylen;
++
++	Assert(cjb->datum->compressed);
++		//return findJsonbValueFromContainer(container, JB_FOBJECT, &key);
++
++	CompressedDatumDecompress(cjb->datum, base_offset);
++
++	/* Binary search on object/pair keys *only* */
++	while (stopLow < stopHigh)
++	{
++		uint32		stopMiddle;
++		int			difference;
++		uint32		offset;
++		uint32		len;
++
++		stopMiddle = stopLow + (stopHigh - stopLow) / 2;
++
++		offset = getJsonbOffset(container, stopMiddle);
++		len = getJsonbLength(container, stopMiddle);
++
++		CompressedDatumDecompress(cjb->datum, base_offset + offset + len);
++
++		difference = lengthCompareJsonbString(base_addr + offset, len,
++											  key.val.string.val,
++											  key.val.string.len);
++
++		if (difference == 0)
++		{
++			/* Found our key, return corresponding value */
++			int			index = stopMiddle + count;
++
++			if (!res)
++				res = palloc(sizeof(*res));
++
++			return fillCompressedJsonbValue(cjb, container, index, base_addr,
++											getJsonbOffset(container, index),
++											res);
++		}
++		else
++		{
++			if (difference < 0)
++				stopLow = stopMiddle + 1;
++			else
++				stopHigh = stopMiddle;
++		}
++	}
++
++	return NULL;
++}
++
++static JsonValue *
++jsonbzFindKeyInObject(JsonContainer *jc, const char *key, int len,
++					  JsonValue *res)
++{
++	CompressedJsonb *cjb = (void *) &jc->_data;
++	JsonbDatum *jb = (JsonbDatum *) cjb->datum->data;
++	JsonbContainerHeader *jbc = (JsonbContainerHeader *)((char *) jb + cjb->offset);
++
++	if (!cjb->datum->compressed)
++	{
++		JsonContainerData jcd;
++
++		jsonbInitContainer(&jcd, jbc, jc->len);
++
++		return jsonbFindKeyInObject(&jcd, key, len, res);
++	}
++
++	return findValueInCompressedJsonbObject(cjb, key, len, res);
++}
++
++typedef struct JsonbzArrayIterator
++{
++	CompressedJsonb *cjb;
++	const JsonbContainerHeader *container;
++	char	   *base_addr;
++	int			index;
++	int			count;
++	uint32		offset;
++} JsonbzArrayIterator;
++
++static void
++JsonbzArrayIteratorInit(JsonbzArrayIterator *it, CompressedJsonb *cjb)
++{
++	JsonbDatum *jb = (JsonbDatum *) cjb->datum->data;
++	const JsonbContainerHeader *jbc =
++		(const JsonbContainerHeader *)((char *) jb + cjb->offset);
++
++	it->cjb = cjb;
++	it->container = jbc;
++	it->index = 0;
++	it->count = (jbc->header & JBC_CMASK);
++	it->offset = 0;
++	it->base_addr = (char *) &jbc->children[it->count];
++}
++
++static bool
++JsonbzArrayIteratorNext(JsonbzArrayIterator *it, JsonValue *result)
++{
++	if (it->index >= it->count)
++		return false;
++
++	fillCompressedJsonbValue(it->cjb, it->container, it->index, it->base_addr,
++							 it->offset, result);
++
++	JBE_ADVANCE_OFFSET(it->offset, it->container->children[it->index]);
++	it->index++;
++
++	return true;
++}
++
++static JsonValue *
++JsonbzArrayIteratorGetIth(JsonbzArrayIterator *it, uint32 index)
++{
++	if (index >= it->count)
++		return NULL;
++
++	return fillCompressedJsonbValue(it->cjb, it->container, index,
++									it->base_addr,
++									getJsonbOffset(it->container, index),
++									palloc(sizeof(JsonValue)));
++}
++
++static JsonValue *
++jsonbzFindValueInArray(JsonContainer *jc, const JsonValue *val)
++{
++	CompressedJsonb *cjb = (void *) &jc->_data;
++	JsonbzArrayIterator it;
++	JsonValue  *result = palloc(sizeof(JsonValue));
++
++	JsonbzArrayIteratorInit(&it, cjb);
++
++	while (JsonbzArrayIteratorNext(&it, result))
++	{
++		if (val->type == result->type &&
++			equalsJsonbScalarValue(val, result))
++			return result;
++	}
++
++	pfree(result);
++	return NULL;
++}
++
++static JsonValue *
++jsonbzGetArrayElement(JsonContainer *jc, uint32 index)
++{
++	CompressedJsonb *cjb = (void *) &jc->_data;
++	JsonbzArrayIterator it;
++
++	if (!JsonContainerIsArray(jc))
++		elog(ERROR, "not a jsonb array");
++
++	JsonbzArrayIteratorInit(&it, cjb);
++
++	return JsonbzArrayIteratorGetIth(&it, index);
++}
++
++static JsonIterator *
++jsonbzIteratorInit(JsonContainer *jc)
++{
++	CompressedJsonb *cjb = (void *) &jc->_data;
++	Jsonb	   *jb = (Jsonb *) cjb->datum->data;
++	JsonbContainerHeader *jbc = (JsonbContainerHeader *)((char *) jb + cjb->offset);
++
++	//CompressedDatumDecompressAll(cjb->datum);
++
++	return jsonbIteratorInitExt(jc, jbc, cjb);
++}
++
++static void
++jsonbzInit(JsonContainerData *jc, Datum value)
++{
++	CompressedJsonb *cjb = palloc(sizeof(*cjb));
++	CompressedDatum *cd = palloc(sizeof(*cd));
++
++	cjb->datum = cd;
++	cjb->offset = offsetof(Jsonb, root);
++
++	CompressedDatumInit(cd, value);
++	CompressedDatumDecompress(cd, 256);
++
++	jsonbzInitContainer(jc, cjb, VARSIZE_ANY_EXHDR(cd->data)); // cd->total_len - VARHDRSZ
++}
++
++JsonContainerOps
++jsonbzContainerOps =
++{
++	sizeof(CompressedJsonb),
++	jsonbzInit,
++	jsonbzIteratorInit,
++	jsonbzFindKeyInObject,
++	jsonbzFindValueInArray,
++	jsonbzGetArrayElement,
++	NULL,
++	JsonbToCStringRaw,
++	JsonCopyFlat,	// FIXME
++};
++
++Json *
++DatumGetJsonbPC(Datum datum, Json *tmp, bool copy)
++{
++	CompressedDatum cd;
++	Json	   *js;
++
++	if (copy)
++	{
++		struct varlena *src = (struct varlena *) DatumGetPointer(datum);
++
++		if (VARATT_IS_EXTERNAL_ONDISK(src) || VARATT_IS_COMPRESSED(src))
++		{
++			Size		len = VARSIZE_ANY(src);
++			struct varlena *result = (struct varlena *) palloc(len);
++
++			memcpy(result, src, len);
++			datum = PointerGetDatum(result);
++		}
++		else
++			datum = PointerGetDatum(pg_detoast_datum_copy(src));
++	}
++
++	CompressedDatumInit(&cd, datum);
++
++	if (!cd.compressed)
++		return DatumGetJson(PointerGetDatum(cd.data), &jsonbContainerOps, tmp);
++
++	js = JsonExpand(tmp, (Datum) 0, false, &jsonbzContainerOps);
++
++	jsonbzInit(&js->root, datum);
++
++	return js;
++}
+diff --git a/src/common/pg_lzcompress.c b/src/common/pg_lzcompress.c
+index 9de5d5a0d4..b061a1a1b3 100644
+--- a/src/common/pg_lzcompress.c
++++ b/src/common/pg_lzcompress.c
+@@ -675,6 +675,16 @@ pglz_compress(const char *source, int32 slen, char *dest,
+ 	return result_size;
+ }
+ 
++/* Opaque pglz decompression state */
++typedef struct pglz_state
++{
++	const unsigned char *sp;
++	unsigned char *dp;
++	int32		len;
++	int32		off;
++	int			ctrlc;
++	unsigned char ctrl;
++} pglz_state;
+ 
+ /* ----------
+  * pglz_decompress -
+@@ -689,18 +699,70 @@ pglz_compress(const char *source, int32 slen, char *dest,
+  * ----------
+  */
+ int32
+-pglz_decompress(const char *source, int32 slen, char *dest,
+-				int32 rawsize, bool check_complete)
++pglz_decompress_state(const char *source, int32 slen, char *dest,
++					  int32 rawsize, bool check_complete, void **pstate)
+ {
++	pglz_state *state = pstate ? *pstate : NULL;
+ 	const unsigned char *sp;
+ 	const unsigned char *srcend;
+ 	unsigned char *dp;
+ 	unsigned char *destend;
++	unsigned char ctrl;
++	int			ctrlc;
++	int32		len;
++	int32		remlen;
++	int32		off;
+ 
+-	sp = (const unsigned char *) source;
+ 	srcend = ((const unsigned char *) source) + slen;
+-	dp = (unsigned char *) dest;
+-	destend = dp + rawsize;
++	destend = ((unsigned char *) dest) + rawsize;
++
++	if (state)
++	{
++		sp = state->sp;
++		dp = state->dp;
++		ctrl = state->ctrl;
++		ctrlc = state->ctrlc;
++
++		if (state->len)
++		{
++			int32		copylen;
++
++			len = state->len;
++			off = state->off;
++
++			copylen = Min(len, destend - dp);
++			remlen = len - copylen;
++			while (copylen--)
++			{
++				*dp = dp[-off];
++				dp++;
++			}
++
++			if (dp >= destend)
++			{
++				state->len = remlen;
++				state->dp = dp;
++				return (char *) dp - dest;
++			}
++
++			Assert(remlen == 0);
++		}
++
++		remlen = 0;
++		off = 0;
++
++		if (ctrlc < 8 && sp < srcend && dp < destend)
++			goto ctrl_loop;
++	}
++	else
++	{
++		sp = (const unsigned char *) source;
++		dp = (unsigned char *) dest;
++		ctrl = 0;
++		ctrlc = 8;
++		remlen = 0;
++		off = 0;
++	}
+ 
+ 	while (sp < srcend && dp < destend)
+ 	{
+@@ -708,13 +770,15 @@ pglz_decompress(const char *source, int32 slen, char *dest,
+ 		 * Read one control byte and process the next 8 items (or as many as
+ 		 * remain in the compressed input).
+ 		 */
+-		unsigned char ctrl = *sp++;
+-		int			ctrlc;
++		ctrl = *sp++;
+ 
+ 		for (ctrlc = 0; ctrlc < 8 && sp < srcend && dp < destend; ctrlc++)
+ 		{
++ctrl_loop:
+ 			if (ctrl & 1)
+ 			{
++				int32		copylen;
++
+ 				/*
+ 				 * Set control bit means we must read a match tag. The match
+ 				 * is coded with two bytes. First byte uses lower nibble to
+@@ -724,9 +788,6 @@ pglz_decompress(const char *source, int32 slen, char *dest,
+ 				 * extension tag byte tells how much longer the match really
+ 				 * was (0-255).
+ 				 */
+-				int32		len;
+-				int32		off;
+-
+ 				len = (sp[0] & 0x0f) + 3;
+ 				off = ((sp[0] & 0xf0) << 4) | sp[1];
+ 				sp += 2;
+@@ -745,7 +806,8 @@ pglz_decompress(const char *source, int32 slen, char *dest,
+ 				/*
+ 				 * Don't emit more data than requested.
+ 				 */
+-				len = Min(len, destend - dp);
++				copylen = Min(len, destend - dp);
++				remlen = len - copylen;
+ 
+ 				/*
+ 				 * Now we copy the bytes specified by the tag from OUTPUT to
+@@ -756,14 +818,14 @@ pglz_decompress(const char *source, int32 slen, char *dest,
+ 				 * Note that we cannot use memmove() instead, since while its
+ 				 * behavior is well-defined, it's also not what we want.
+ 				 */
+-				while (off < len)
++				while (off < copylen)
+ 				{
+ 					/*
+ 					 * We can safely copy "off" bytes since that clearly
+ 					 * results in non-overlapping source and destination.
+ 					 */
+ 					memcpy(dp, dp - off, off);
+-					len -= off;
++					copylen -= off;
+ 					dp += off;
+ 
+ 					/*----------
+@@ -792,8 +854,8 @@ pglz_decompress(const char *source, int32 slen, char *dest,
+ 					 */
+ 					off += off;
+ 				}
+-				memcpy(dp, dp - off, len);
+-				dp += len;
++				memcpy(dp, dp - off, copylen);
++				dp += copylen;
+ 			}
+ 			else
+ 			{
+@@ -817,6 +879,19 @@ pglz_decompress(const char *source, int32 slen, char *dest,
+ 	if (check_complete && (dp != destend || sp != srcend))
+ 		return -1;
+ 
++	if (pstate)
++	{
++		if (!state)
++			*pstate = state = palloc(sizeof(*state));
++
++		state->ctrl = ctrl;
++		state->ctrlc = ctrlc;
++		state->sp = sp;
++		state->dp = dp;
++		state->len = remlen;
++		state->off = off;
++	}
++
+ 	/*
+ 	 * That's it.
+ 	 */
+@@ -870,3 +945,10 @@ pglz_maximum_compressed_size(int32 rawsize, int32 total_compressed_size)
+ 
+ 	return (int32) compressed_size;
+ }
++
++int32
++pglz_decompress(const char *source, int32 slen, char *dest, int32 rawsize,
++				bool check_complete)
++{
++	return pglz_decompress_state(source, slen, dest, rawsize, check_complete, NULL);
++}
+diff --git a/src/include/common/pg_lzcompress.h b/src/include/common/pg_lzcompress.h
+index 2a12b33a00..10e91a9f7d 100644
+--- a/src/include/common/pg_lzcompress.h
++++ b/src/include/common/pg_lzcompress.h
+@@ -87,6 +87,9 @@ extern int32 pglz_compress(const char *source, int32 slen, char *dest,
+ 						   const PGLZ_Strategy *strategy);
+ extern int32 pglz_decompress(const char *source, int32 slen, char *dest,
+ 							 int32 rawsize, bool check_complete);
++extern int32 pglz_decompress_state(const char *source, int32 slen, char *dest,
++								   int32 rawsize, bool check_complete,
++								   void **state);
+ extern int32 pglz_maximum_compressed_size(int32 rawsize,
+ 										  int32 total_compressed_size);
+ 
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index 062101b351..51078d00a0 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -99,13 +99,18 @@ typedef JsonContainer JsonbContainer;
+ #define DatumGetJsonbP(datum)		DatumGetJson(datum, &jsonbContainerOps, NULL)
+ #define DatumGetJsontP(datum)		DatumGetJson(datum, &jsontContainerOps, NULL)
+ 
+-#define DatumGetJsonbPCopy(datum)	DatumGetJsonbP(PointerGetDatum(PG_DETOAST_DATUM_COPY(datum)))
++#define DatumGetJsonbPCopy(datum)	DatumGetJsonbPC(datum, NULL, true)
+ #define DatumGetJsontPCopy(datum)	DatumGetJsontP(PointerGetDatum(PG_DETOAST_DATUM_COPY(datum)))
+ 
+ #define PG_RETURN_JSONB_P(x)		PG_RETURN_DATUM(JsonbPGetDatum(x))
+ #define PG_RETURN_JSONB_VALUE_P(x)	PG_RETURN_DATUM(JsonValueToJsonbDatum(x))
+ 
+-#define PG_GETARG_JSONB_P(n)		DatumGetJson(PG_GETARG_DATUM(n), &jsonbContainerOps, alloca(sizeof(Json))) /* FIXME conditional alloca() */
++#if 1
++#define PG_GETARG_JSONB_P(n)		PG_GETARG_JSONB_PC(n)
++#else
++#define PG_GETARG_JSONB_P(n)		DatumGetJsonbP(PG_GETARG_DATUM(n), alloca(sizeof(Json)), false) /* FIXME conditional alloca() */
++#endif
++#define PG_GETARG_JSONB_PC(n)		DatumGetJsonbPC(PG_GETARG_DATUM(n), alloca(sizeof(Json)), false) /* FIXME conditional alloca() */
+ #define PG_GETARG_JSONB_P_COPY(x)	DatumGetJsonbPCopy(PG_GETARG_DATUM(x))
+ 
+ #define PG_FREE_IF_COPY_JSONB(json, n) JsonFree(json)
+@@ -312,7 +317,12 @@ extern int lengthCompareJsonbStringValue(const void *a, const void *b);
+ extern int lengthCompareJsonbString(const char *val1, int len1,
+ 									const char *val2, int len2);
+ 
+-extern JsonContainerOps jsonbContainerOps;
++extern Json *JsonExpand(Json *tmp, Datum value, bool freeValue,
++						JsonContainerOps *ops);
++extern Json *DatumGetJsonbPC(Datum datum, Json *tmp, bool copy);
++
++extern PGDLLIMPORT JsonContainerOps jsonbContainerOps;
++extern PGDLLIMPORT JsonContainerOps jsonbzContainerOps;
+ 
+ #define JSON_TOASTER_MAGIC 0x20211223
+ 
+diff --git a/src/test/regress/expected/jsonb.out b/src/test/regress/expected/jsonb.out
+index b2b3677482..fd39e8b67d 100644
+--- a/src/test/regress/expected/jsonb.out
++++ b/src/test/regress/expected/jsonb.out
+@@ -5516,3 +5516,243 @@ select '12345.0000000000000000000000000000000000000000000005'::jsonb::int8;
+  12345
+ (1 row)
+ 
++-- test partial decompression
++create table test_jsonbz_obj as
++select
++  jsonb_build_object('a',
++    jsonb_object_agg(i, repeat('a', pow(2, 10 + i)::int))) js
++from
++  generate_series(0, 9) i,
++  generate_series(0, 9) j
++group by j
++order by j;
++select
++  i,
++  js->'a'->>(i::text) = repeat('a', pow(2, 10 + i)::int) ok
++from
++  (select js from test_jsonbz_obj limit 1) t,
++  generate_series(0, 9) i;
++ i | ok 
++---+----
++ 0 | t
++ 1 | t
++ 2 | t
++ 3 | t
++ 4 | t
++ 5 | t
++ 6 | t
++ 7 | t
++ 8 | t
++ 9 | t
++(10 rows)
++
++select
++  kv.key::int,
++  kv.value = repeat('a', pow(2, kv.key::int + 10)::int)
++from
++  (select js from test_jsonbz_obj limit 1) t,
++  jsonb_each_text(js->'a') kv;
++ key | ?column? 
++-----+----------
++   0 | t
++   1 | t
++   2 | t
++   3 | t
++   4 | t
++   5 | t
++   6 | t
++   7 | t
++   8 | t
++   9 | t
++(10 rows)
++
++select
++  index,
++  elem->>0 = repeat('a', pow(2, index + 9)::int)
++from
++  (select js from test_jsonbz_obj limit 1) t,
++  jsonb_path_query(js, '$.a.*') with ordinality as elems(elem, index);
++ index | ?column? 
++-------+----------
++     1 | t
++     2 | t
++     3 | t
++     4 | t
++     5 | t
++     6 | t
++     7 | t
++     8 | t
++     9 | t
++    10 | t
++(10 rows)
++
++select
++  kv->>'key',
++  kv->>'value' = repeat('a', pow(2, (kv->>'key')::int + 10)::int)
++from
++  (select js from test_jsonbz_obj limit 1) t,
++  jsonb_path_query(js, '$.a.keyvalue()') as kv;
++ ?column? | ?column? 
++----------+----------
++ 0        | t
++ 1        | t
++ 2        | t
++ 3        | t
++ 4        | t
++ 5        | t
++ 6        | t
++ 7        | t
++ 8        | t
++ 9        | t
++(10 rows)
++
++select
++  index,
++  elem->>0 = repeat('a', pow(2, index + 9)::int) ok
++from
++  (select js from test_jsonbz_obj limit 1) t,
++  jsonb_path_query(js, '$.** ? (@.type() == "string")') with ordinality as elems(elem, index);
++ index | ok 
++-------+----
++     1 | t
++     2 | t
++     3 | t
++     4 | t
++     5 | t
++     6 | t
++     7 | t
++     8 | t
++     9 | t
++    10 | t
++(10 rows)
++
++select
++  index,
++  elem->>0 = repeat('a', pow(2, index + 9)::int) ok
++from
++  (select js from test_jsonbz_obj limit 1) t,
++  jsonb_path_query(js, '$.**{2}') with ordinality as elems(elem, index);
++ index | ok 
++-------+----
++     1 | t
++     2 | t
++     3 | t
++     4 | t
++     5 | t
++     6 | t
++     7 | t
++     8 | t
++     9 | t
++    10 | t
++(10 rows)
++
++create table test_jsonbz_arr as
++select
++  jsonb_build_object('a',
++    jsonb_agg(repeat('a', pow(2, 10 + i)::int))) js
++from
++  generate_series(0, 9) i,
++  generate_series(0, 9) j
++group by j
++order by j;
++select
++  i,
++  js->'a'->>i = repeat('a', pow(2, 10 + i)::int) ok
++from
++  (select js from test_jsonbz_arr limit 1) t,
++  generate_series(0, 9) i;
++ i | ok 
++---+----
++ 0 | t
++ 1 | t
++ 2 | t
++ 3 | t
++ 4 | t
++ 5 | t
++ 6 | t
++ 7 | t
++ 8 | t
++ 9 | t
++(10 rows)
++
++select
++  idx,
++  val = repeat('a', pow(2, idx + 9)::int) ok
++from
++  (select js from test_jsonbz_arr limit 1) t,
++  jsonb_array_elements_text(js->'a') with ordinality as elems(val, idx);
++ idx | ok 
++-----+----
++   1 | t
++   2 | t
++   3 | t
++   4 | t
++   5 | t
++   6 | t
++   7 | t
++   8 | t
++   9 | t
++  10 | t
++(10 rows)
++
++select
++  index,
++  elem->>0 = repeat('a', pow(2, index + 9)::int) ok
++from
++  (select js from test_jsonbz_arr limit 1) t,
++  jsonb_path_query(js, '$.a[*]') with ordinality as elems(elem, index);
++ index | ok 
++-------+----
++     1 | t
++     2 | t
++     3 | t
++     4 | t
++     5 | t
++     6 | t
++     7 | t
++     8 | t
++     9 | t
++    10 | t
++(10 rows)
++
++select
++  index,
++  elem->>0 = repeat('a', pow(2, index + 9)::int) ok
++from
++  (select js from test_jsonbz_arr limit 1) t,
++  jsonb_path_query(js, '$.** ? (@.type() == "string")') with ordinality as elems(elem, index)
++limit 10;
++ index | ok 
++-------+----
++     1 | t
++     2 | t
++     3 | t
++     4 | t
++     5 | t
++     6 | t
++     7 | t
++     8 | t
++     9 | t
++    10 | t
++(10 rows)
++
++select
++  index,
++  elem->>0 = repeat('a', pow(2, index + 9)::int) ok
++from
++  (select js from test_jsonbz_arr limit 1) t,
++  jsonb_path_query(js, '$.**{2}') with ordinality as elems(elem, index);
++ index | ok 
++-------+----
++     1 | t
++     2 | t
++     3 | t
++     4 | t
++     5 | t
++     6 | t
++     7 | t
++     8 | t
++     9 | t
++    10 | t
++(10 rows)
++
+diff --git a/src/test/regress/sql/jsonb.sql b/src/test/regress/sql/jsonb.sql
+index 8d25966267..99a191b80e 100644
+--- a/src/test/regress/sql/jsonb.sql
++++ b/src/test/regress/sql/jsonb.sql
+@@ -1492,3 +1492,104 @@ select '12345.0000000000000000000000000000000000000000000005'::jsonb::float8;
+ select '12345.0000000000000000000000000000000000000000000005'::jsonb::int2;
+ select '12345.0000000000000000000000000000000000000000000005'::jsonb::int4;
+ select '12345.0000000000000000000000000000000000000000000005'::jsonb::int8;
++
++
++-- test partial decompression
++create table test_jsonbz_obj as
++select
++  jsonb_build_object('a',
++    jsonb_object_agg(i, repeat('a', pow(2, 10 + i)::int))) js
++from
++  generate_series(0, 9) i,
++  generate_series(0, 9) j
++group by j
++order by j;
++
++select
++  i,
++  js->'a'->>(i::text) = repeat('a', pow(2, 10 + i)::int) ok
++from
++  (select js from test_jsonbz_obj limit 1) t,
++  generate_series(0, 9) i;
++
++select
++  kv.key::int,
++  kv.value = repeat('a', pow(2, kv.key::int + 10)::int)
++from
++  (select js from test_jsonbz_obj limit 1) t,
++  jsonb_each_text(js->'a') kv;
++
++select
++  index,
++  elem->>0 = repeat('a', pow(2, index + 9)::int)
++from
++  (select js from test_jsonbz_obj limit 1) t,
++  jsonb_path_query(js, '$.a.*') with ordinality as elems(elem, index);
++
++select
++  kv->>'key',
++  kv->>'value' = repeat('a', pow(2, (kv->>'key')::int + 10)::int)
++from
++  (select js from test_jsonbz_obj limit 1) t,
++  jsonb_path_query(js, '$.a.keyvalue()') as kv;
++
++select
++  index,
++  elem->>0 = repeat('a', pow(2, index + 9)::int) ok
++from
++  (select js from test_jsonbz_obj limit 1) t,
++  jsonb_path_query(js, '$.** ? (@.type() == "string")') with ordinality as elems(elem, index);
++
++select
++  index,
++  elem->>0 = repeat('a', pow(2, index + 9)::int) ok
++from
++  (select js from test_jsonbz_obj limit 1) t,
++  jsonb_path_query(js, '$.**{2}') with ordinality as elems(elem, index);
++
++
++create table test_jsonbz_arr as
++select
++  jsonb_build_object('a',
++    jsonb_agg(repeat('a', pow(2, 10 + i)::int))) js
++from
++  generate_series(0, 9) i,
++  generate_series(0, 9) j
++group by j
++order by j;
++
++select
++  i,
++  js->'a'->>i = repeat('a', pow(2, 10 + i)::int) ok
++from
++  (select js from test_jsonbz_arr limit 1) t,
++  generate_series(0, 9) i;
++
++select
++  idx,
++  val = repeat('a', pow(2, idx + 9)::int) ok
++from
++  (select js from test_jsonbz_arr limit 1) t,
++  jsonb_array_elements_text(js->'a') with ordinality as elems(val, idx);
++
++select
++  index,
++  elem->>0 = repeat('a', pow(2, index + 9)::int) ok
++from
++  (select js from test_jsonbz_arr limit 1) t,
++  jsonb_path_query(js, '$.a[*]') with ordinality as elems(elem, index);
++
++select
++  index,
++  elem->>0 = repeat('a', pow(2, index + 9)::int) ok
++from
++  (select js from test_jsonbz_arr limit 1) t,
++  jsonb_path_query(js, '$.** ? (@.type() == "string")') with ordinality as elems(elem, index)
++limit 10;
++
++select
++  index,
++  elem->>0 = repeat('a', pow(2, index + 9)::int) ok
++from
++  (select js from test_jsonbz_arr limit 1) t,
++  jsonb_path_query(js, '$.**{2}') with ordinality as elems(elem, index);
+-- 
+2.43.0
+

@@ -1,0 +1,1304 @@
+From 412eb4e53b6a6cbea43964898a4d85a17462d7a6 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Sun, 22 May 2022 17:29:26 +0300
+Subject: [PATCH 110/127] TMP: in-place updates
+
+---
+ .../jsonb_toaster/expected/jsonb_toaster.out  | 117 ++++++++
+ contrib/jsonb_toaster/jsonb_toast_internals.c |  75 +++--
+ contrib/jsonb_toaster/jsonb_toaster.c         | 266 ++++++++++++++++--
+ contrib/jsonb_toaster/jsonb_toaster.h         |  12 +
+ contrib/jsonb_toaster/sql/jsonb_toaster.sql   |  28 ++
+ src/backend/access/table/toast_helper.c       |   3 +
+ src/backend/utils/adt/json_generic.c          |   8 +-
+ src/backend/utils/adt/jsonb_util.c            |   8 +-
+ src/backend/utils/adt/jsonfuncs.c             | 219 ++++++++------
+ src/include/postgres.h                        |   9 +-
+ src/include/utils/json_generic.h              |  23 +-
+ src/include/utils/jsonfuncs.h                 |  14 +
+ 12 files changed, 645 insertions(+), 137 deletions(-)
+
+diff --git a/contrib/jsonb_toaster/expected/jsonb_toaster.out b/contrib/jsonb_toaster/expected/jsonb_toaster.out
+index 174c3c74ee..4b26765573 100644
+--- a/contrib/jsonb_toaster/expected/jsonb_toaster.out
++++ b/contrib/jsonb_toaster/expected/jsonb_toaster.out
+@@ -123,3 +123,120 @@ SELECT id, key, pg_column_size(value::text) FROM test_jsonb_toaster, jsonb_each(
+ (100 rows)
+ 
+ DROP TABLE test_jsonb_toaster;
++create table test_jsonbz_arr (id int, js jsonb toaster jsonb_toaster);
++insert into test_jsonbz_arr
++select
++  j id,
++  jsonb_build_object(
++     'a', jsonb_agg(repeat('a', pow(2, 6 + i)::int)),
++     'b', 'foo'
++  ) js
++from
++  generate_series(0, 19) j,
++  generate_series(0, j) i
++group by j
++order by j;
++update test_jsonbz_arr set js = jsonb_set(js, '{a,0}', to_jsonb(repeat('b', 64)));
++select id, js->'a'->>0 from test_jsonbz_arr order by id;
++ id |                             ?column?                             
++----+------------------------------------------------------------------
++  0 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  1 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  2 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  3 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  4 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  5 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  6 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  7 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  8 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++  9 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 10 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 11 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 12 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 13 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 14 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 15 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 16 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 17 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 18 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ 19 | bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++(20 rows)
++
++update test_jsonbz_arr set js = jsonb_set(js, '{a,0}', to_jsonb(repeat('c', 64)));
++select id, js->'a'->>0 from test_jsonbz_arr order by id;
++ id |                             ?column?                             
++----+------------------------------------------------------------------
++  0 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  1 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  2 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  3 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  4 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  5 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  6 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  7 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  8 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++  9 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 10 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 11 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 12 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 13 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 14 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 15 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 16 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 17 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 18 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++ 19 | cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
++(20 rows)
++
++update test_jsonbz_arr set js = jsonb_set(js, '{a,0}', to_jsonb(repeat('d', 65)));
++select id, js->'a'->>0 from test_jsonbz_arr order by id;
++ id |                             ?column?                              
++----+-------------------------------------------------------------------
++  0 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  1 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  2 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  3 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  4 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  5 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  6 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  7 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  8 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++  9 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 10 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 11 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 12 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 13 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 14 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 15 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 16 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 17 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 18 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++ 19 | ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
++(20 rows)
++
++update test_jsonbz_arr set js = jsonb_set(js, '{a,0}', to_jsonb(repeat('e', 65)));
++select id, js->'a'->>0 from test_jsonbz_arr order by id;
++ id |                             ?column?                              
++----+-------------------------------------------------------------------
++  0 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  1 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  2 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  3 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  4 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  5 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  6 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  7 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  8 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++  9 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 10 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 11 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 12 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 13 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 14 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 15 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 16 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 17 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 18 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++ 19 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
++(20 rows)
++
+diff --git a/contrib/jsonb_toaster/jsonb_toast_internals.c b/contrib/jsonb_toaster/jsonb_toast_internals.c
+index 68914c6b26..47a1c8772f 100644
+--- a/contrib/jsonb_toaster/jsonb_toast_internals.c
++++ b/contrib/jsonb_toaster/jsonb_toast_internals.c
+@@ -31,16 +31,11 @@
+ #include "miscadmin.h"
+ #include "utils/expandeddatum.h"
+ #include "utils/fmgroids.h"
++#include "utils/memutils.h"
+ #include "utils/rel.h"
+ #include "utils/snapmgr.h"
+ #include "utils/jsonb.h"
+ 
+-typedef struct varatt_external_diff
+-{
+-	int32		va_diff_offset;
+-	char		va_diff_data[FLEXIBLE_ARRAY_MEMBER];
+-} varatt_external_diff;
+-
+ char *
+ jsonxWriteCustomToastPointerHeader(char *ptr, Oid toasterid, uint32 header,
+ 								   int datalen, int rawsize)
+@@ -53,6 +48,14 @@ jsonxWriteCustomToastPointerHeader(char *ptr, Oid toasterid, uint32 header,
+ 
+ 	VARATT_CUSTOM_SET_TOASTERID(ptr, toasterid);
+ 	VARATT_CUSTOM_SET_DATA_RAW_SIZE(ptr, rawsize);
++
++	if (size - hdrsize > VARATT_CUSTOM_MAX_DATA_SIZE)
++		ereport(ERROR,
++				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
++				 errmsg("atribute length too large")));
++		//elog(ERROR, "custom TOAST pointer data size exceeds maximal size: %d > %d",
++		//	 (int)(size - hdrsize), VARATT_CUSTOM_MAX_DATA_SIZE);
++
+ 	VARATT_CUSTOM_SET_DATA_SIZE(ptr, size - hdrsize);
+ 
+ 	if (aligned_hdrsize != hdrsize)
+@@ -135,15 +138,41 @@ jsonx_toast_make_pointer_compressed_chunks(Oid toasterid,
+ 	return custom_ptr;
+ }
+ 
++struct varlena *
++jsonx_toast_make_pointer_diff(Oid toasterid,
++							  struct varatt_external *toast_pointer,
++							  int32 diff_offset, int32 diff_len,
++							  const void *diff_data)
++{
++	JsonxPointerDiff *diff;
++	char	   *data;
++	int			datalen =
++		TOAST_POINTER_SIZE + offsetof(JsonxPointerDiff, data) + diff_len;
++
++	struct varlena *result =
++		jsonx_toast_make_custom_pointer(toasterid, JSONX_POINTER_DIFF,
++										datalen, toast_pointer->va_rawsize, &data);
++
++	SET_VARTAG_EXTERNAL(data, VARTAG_ONDISK);
++	memcpy(VARDATA_EXTERNAL(data), toast_pointer, sizeof(*toast_pointer));
++
++	diff = (JsonxPointerDiff *)(data + TOAST_POINTER_SIZE);
++	memcpy(&diff->offset, &diff_offset, sizeof(diff_offset));
++	memcpy(diff->data, diff_data, diff_len);
++
++	return result;
++}
++
+ struct varlena *
+ jsonxMakeToastPointer(JsonbToastedContainerPointerData *ptr)
+ {
+-	if (ptr->ntids)
++	if (ptr->ntids || ptr->has_diff)
+ 	{
+ 		char	   *data;
+-		uint32		header = ptr->ntids | (ptr->compressed_tids ?
+-										   JSONX_POINTER_DIRECT_TIDS_COMP :
+-										   JSONX_POINTER_DIRECT_TIDS);
++		uint32		header = ptr->has_diff ? JSONX_POINTER_DIFF :
++			ptr->ntids | (ptr->compressed_tids ?
++						  JSONX_POINTER_DIRECT_TIDS_COMP :
++						  JSONX_POINTER_DIRECT_TIDS);
+ 		struct varlena *custom_ptr =
+ 			jsonx_toast_make_custom_pointer(ptr->toasterid, header,
+ 											TOAST_POINTER_SIZE + ptr->tail_size,
+@@ -175,14 +204,17 @@ jsonxMakeToastPointer(JsonbToastedContainerPointerData *ptr)
+ void
+ jsonxWriteToastPointer(StringInfo buffer, JsonbToastedContainerPointerData *ptr)
+ {
+-	if (ptr->ntids)
++	if (ptr->ntids || ptr->has_diff)
+ 	{
+ 		char		custom_ptr[JSONX_CUSTOM_PTR_HEADER_SIZE];
+ 		char		toast_ptr[TOAST_POINTER_SIZE];
+-		uint32		header = ptr->ntids | (ptr->compressed_tids ?
+-										   JSONX_POINTER_DIRECT_TIDS_COMP :
+-										   JSONX_POINTER_DIRECT_TIDS);
++		uint32		header = ptr->has_diff ?
++			JSONX_POINTER_DIFF :
++			ptr->ntids | (ptr->compressed_tids ?
++						  JSONX_POINTER_DIRECT_TIDS_COMP :
++						  JSONX_POINTER_DIRECT_TIDS);
+ 
++		Assert(ptr->has_diff ^ ptr->ntids);
+ 		Assert(!ptr->compressed_chunks);
+ 
+ 		jsonxWriteCustomToastPointerHeader(custom_ptr, ptr->toasterid, header,
+@@ -241,6 +273,7 @@ jsonxInitToastedContainerPointer(JsonbToastedContainerPointerData *jbcptr,
+ 	jbcptr->ntids = ntids;
+ 	jbcptr->compressed_tids = compressed_tids;
+ 	jbcptr->compressed_chunks = compressed_chunks;
++	jbcptr->has_diff = false;
+ 	jbcptr->toasterid = toasterid;
+ 	jbcptr->container_offset = container_offset;
+ }
+@@ -1611,13 +1644,13 @@ jsonx_create_detoast_iterator(struct varlena *attr)
+ 
+ 		if (type == JSONX_POINTER_DIFF)
+ 		{
+-			varatt_external_diff *diff = (varatt_external_diff *) inline_data;
++			JsonxPointerDiff *diff = (JsonxPointerDiff *) inline_data;
+ 
+ 			iter->diff.inline_data = inline_data;
+ 			iter->diff.inline_size = inline_size;
+-			iter->diff.size = inline_size - offsetof(varatt_external_diff, va_diff_data);
+-			iter->diff.offset = diff->va_diff_offset;
+-			iter->diff.data = diff->va_diff_data;	/* FIXME MemoryContext */
++			iter->diff.size = inline_size - offsetof(JsonxPointerDiff, data);
++			iter->diff.offset = diff->offset;
++			iter->diff.data = diff->data;	/* FIXME MemoryContext */
+ 		}
+ 
+ 		return iter;
+@@ -1726,12 +1759,12 @@ toast_apply_diff(struct varlena *attr, struct varlena *result,
+ 	if (VARATT_IS_EXTERNAL_ONDISK_INLINE_DIFF(attr))
+ 	{
+ 		struct varatt_external_versioned toast_pointer;
+-		struct varatt_external_diff diff;
++		struct JsonxPointerDiff diff;
+ 		const char *inline_data = VARDATA_EXTERNAL_INLINE(attr);
+ 		/* Must copy to access aligned fields */
+ 		int32		inline_size = VARATT_EXTERNAL_INLINE_GET_POINTER(toast_pointer, attr);
+ 		int32		attrsize = VARATT_EXTERNAL_GET_EXTSIZE(toast_pointer.va_external);
+-		Size		data_offset = offsetof(varatt_external_diff, va_diff_data);
++		Size		data_offset = offsetof(JsonxPointerDiff, data);
+ 		Size		diff_size = inline_size - data_offset;
+ 		const char *diff_data = inline_data + data_offset;
+ 
+@@ -1741,7 +1774,7 @@ toast_apply_diff(struct varlena *attr, struct varlena *result,
+ 			slicelength = attrsize - sliceoffset;
+ 
+ 		toast_apply_diff_internal(result, diff_data,
+-								  diff.va_diff_offset, diff_size,
++								  diff.offset, diff_size,
+ 								  sliceoffset, slicelength);
+ 	}
+ }
+diff --git a/contrib/jsonb_toaster/jsonb_toaster.c b/contrib/jsonb_toaster/jsonb_toaster.c
+index bd1d186131..25f2941484 100644
+--- a/contrib/jsonb_toaster/jsonb_toaster.c
++++ b/contrib/jsonb_toaster/jsonb_toaster.c
+@@ -35,6 +35,8 @@
+ #include "utils/builtins.h"
+ #include "utils/datetime.h"
+ #include "utils/json.h"
++#include "utils/jsonfuncs.h"
++#include "utils/json_generic.h"
+ #include "utils/jsonb.h"
+ #include "utils/jsonb_internals.h"
+ #include "utils/memutils.h"
+@@ -183,6 +185,7 @@ static void jsonxInitContainer(JsonContainerData *jc, JsonbContainerHeader *jbc,
+ static void jsonxzInitWithHeader(JsonContainerData *jc, Datum value, JsonbContainerHdr *header);
+ static void jsonxInit(JsonContainerData *jc, Datum value);
+ static void jsonxzInit(JsonContainerData *jc, Datum value);
++static JsonContainer *jsonxzInitContainerFromDatum(JsonContainer *jc, Datum toasted_val);
+ 
+ static JsonbValue *fillCompressedJsonbValue(CompressedJsonx *cjb,
+ 											const JsonbContainerHeader *container,
+@@ -209,6 +212,7 @@ static bool jsonb_compress_fields = true;			/* GUC */
+ static bool jsonb_compress_chunks = false;			/* GUC */
+ static bool jsonb_direct_toast = false;				/* GUC */
+ static bool jsonb_compress_chunk_tids = false;		/* GUC */
++static bool jsonb_inplace_updates = true;			/* GUC */
+ 
+ static JsonContainerOps jsonxContainerOps;
+ static JsonContainerOps jsonxzContainerOps;
+@@ -536,8 +540,8 @@ jsonxFillValue(const JsonbContainerHeader *container, Oid toasterid, int index,
+ 	}
+ 	else if (JBE_ISCONTAINER_PTR(entry))
+ 	{
+-		JsonbToastedContainerPointer *jbcptr = (JsonbToastedContainerPointer *)(base_addr + INTALIGN(offset));
+-		struct varlena *toast_ptr = &jbcptr->data;
++		JsonbToastedContainerPointer *jbcptr;
++		struct varlena *toast_ptr;
+ 		JsonContainerData *cont;
+ 
+ 		length = getJsonbLength(container, index);
+@@ -1136,7 +1140,20 @@ JsonContainerIsToasted(JsonContainer *jc, JsonbToastedContainerPointerData *jbcp
+ 		if (cjb->offset != offsetof(JsonbDatum, root))
+ 			return false;
+ 
+-		return jsonxInitToastedContainerPointerFromIterator(fetch_iter, jbcptr, cjb->offset);
++		if (jsonxInitToastedContainerPointerFromIterator(fetch_iter, jbcptr, cjb->offset))
++		{
++			if (jbcptr && cjb->iter->diff.inline_data)
++			{
++				Assert(!jbcptr->tail_data);
++
++				jbcptr->has_diff = true;
++				jbcptr->tail_data = cjb->iter->diff.inline_data;
++				jbcptr->tail_size = cjb->iter->diff.inline_size;
++				jbcptr->toasterid = jc->toasterid; /* FIXME */
++			}
++
++			return true;
++		}
+ 	}
+ 
+ 	return false;
+@@ -1596,7 +1613,7 @@ jsonxContainerHeader(JsonContainer *jc)
+ 
+ 	return JsonContainerSize(jc) |
+ 		(JsonContainerIsArray(jc) ? JBC_TARRAY :
+-			JBC_TOBJECT | (is_jsonx ? JBC_TOBJECT_TOASTED : 0));
++			JBC_TOBJECT | (is_jsonx ? JBC_TOBJECT_TOASTED : 0)); // FIXME
+ }
+ 
+ static void
+@@ -2131,12 +2148,200 @@ jsonxzCopy(JsonContainer *jc)
+ 	return res;
+ }
+ 
++static bool
++isValueReplacable(JsonValue *oldval, JsonValue *newval)
++{
++	if (oldval->type != newval->type)
++		return false;
++
++	switch (oldval->type)
++	{
++		case jbvString:
++			return oldval->val.string.len == newval->val.string.len;
++
++		case jbvBinary:
++			if (JsonContainerIsObject(oldval->val.binary.data) &&
++			   !JsonContainerIsObject(newval->val.binary.data))
++			   return false;
++
++			if (JsonContainerIsArray(oldval->val.binary.data) &&
++			   !JsonContainerIsArray(newval->val.binary.data))
++				return false;
++
++			if (oldval->val.binary.data->ops != &jsonbContainerOps ||
++				newval->val.binary.data->ops != &jsonbContainerOps)
++				return false;
++
++			if (oldval->val.binary.data->len !=
++				newval->val.binary.data->len)
++				return false;
++
++			return true;
++
++		case jbvNumeric:
++			return VARSIZE_ANY(oldval->val.numeric) ==
++				   VARSIZE_ANY(newval->val.numeric);
++			break;
++
++		default:	/* FIXME null, bool */
++			return true;
++	}
++}
++
++static bool
++jsonxSetPathInplace(JsonContainer *jc, int idx,
++					Datum *path_elems, bool *path_nulls,
++					int path_len, int level, JsonbValue *newval,
++					int op_type, JsonbParseState **st, JsonValue **res)
++{
++	JsonbToastedContainerPointerData jbcptr;
++
++	if (!jsonb_inplace_updates)
++		return false;
++
++	if (level != path_len - 1 ||	/* FIXME */
++		(op_type & (JB_PATH_INSERT_AFTER | JB_PATH_INSERT_BEFORE)))
++		return false;
++
++	if (JsonContainerIsToasted(jc, &jbcptr) &&
++		(!jbcptr.tail_data || jbcptr.has_diff))
++	{
++		JsonFieldPtr ptr = {0};
++		JsonValue *old_val;
++
++		if (JsonContainerIsObject(jc))
++			old_val = JsonFindKeyPtrInObject(jc,
++											 VARDATA_ANY(path_elems[level]),
++											 VARSIZE_ANY_EXHDR(path_elems[level]),
++											 NULL,
++											 &ptr);
++		else
++			old_val = JsonGetArrayElementPtr(jc, idx, &ptr);
++
++		if (old_val && ptr.offset)
++		{
++			JsonxPointerDiff diff;
++			JsonValue  *new_val = newval;
++			JsonValue	new_val_buf;
++
++			ptr.offset += jbcptr.container_offset;
++
++			if (newval->type == jbvBinary &&
++				JsonContainerIsScalar(newval->val.binary.data))
++				new_val = JsonExtractScalar(newval->val.binary.data,
++											&new_val_buf);
++
++			if (jbcptr.tail_size > 0)
++				memcpy(&diff, jbcptr.tail_data, offsetof(JsonxPointerDiff, data));
++			else
++				diff.offset = ptr.offset;
++
++			if (ptr.offset == diff.offset &&
++				isValueReplacable(old_val, new_val))
++			{
++				JsonIteratorToken r;
++				JsonValue	toast_diff_jv;
++				Datum		toast_diff;
++				const void *val;
++				int			len;
++
++				switch (new_val->type)
++				{
++					case jbvString:
++						val = new_val->val.string.val;
++						len = new_val->val.string.len;
++						break;
++
++					case jbvNumeric:
++						val = new_val->val.numeric;
++						len = VARSIZE_ANY(new_val->val.numeric);
++						break;
++
++					case jbvBinary:
++						Assert(new_val->val.binary.data->ops == &jsonbContainerOps);
++						val = JsonContainerDataPtr(new_val->val.binary.data);
++						len = new_val->val.binary.data->len;
++						break;
++
++					default:
++						break;
++				}
++
++				pfree(old_val);
++
++				toast_diff = PointerGetDatum(
++					jsonx_toast_make_pointer_diff(jbcptr.toasterid,
++												  &jbcptr.ptr,
++												  diff.offset,
++												  len, val));
++
++				JsonValueInitBinary(&toast_diff_jv,
++									jsonxzInitContainerFromDatum(jc, toast_diff));
++
++				r = *st && (*st)->contVal.type == jbvArray ? WJB_ELEM : WJB_VALUE;
++
++				*res = pushJsonbValueExt(st, r, &toast_diff_jv, false);
++				return true;
++			}
++		}
++
++		if (old_val)
++			pfree(old_val);
++	}
++
++	return false;
++}
++
+ static Datum
+ jsonxSetPath(JsonContainer *js, Datum *path_elems,
+ 			 bool *path_nulls, int path_len,
+-			 JsonValue *newval, int flags)
++			 JsonValue *newval, int op_type)
+ {
+-	return JsonSetPathGeneric(js, path_elems, path_nulls, path_len, newval, flags);
++#if 0
++	Datum		res =
++		jsonxSetPathInplace(js, -1 path_elems, path_nulls, path_len, 0,
++							newval, op_type);
++
++	if (res != (Datum) 0)
++		return res;
++#endif
++
++	return JsonSetPathGeneric(js, path_elems, path_nulls, path_len,
++							  newval, op_type);
++}
++
++static JsonValue *
++jsonxSetArrayElement(JsonContainer *jc, int idx,
++					 Datum *path_elems, bool *path_nulls, int path_len,
++					 JsonbParseState **st, int level,
++					 JsonValue *newval, int op_type)
++{
++	JsonValue *res;
++
++	if (jsonxSetPathInplace(jc, idx, path_elems,
++							path_nulls, path_len,
++							level, newval, op_type, st, &res))
++		return res;
++
++	return JsonSetArrayElementGeneric(jc, idx, path_elems, path_nulls, path_len,
++									  st, level, newval, op_type);
++}
++
++static JsonValue *
++jsonxSetObjectKey(JsonContainer *jc,
++				  Datum *path_elems, bool *path_nulls, int path_len,
++				  JsonbParseState **st, int level,
++				  JsonValue *newval, int op_type)
++{
++	JsonValue *res;
++
++	if (jsonxSetPathInplace(jc, -1, path_elems,
++							path_nulls, path_len,
++							level, newval, op_type, st, &res))
++		return res;
++
++	return JsonSetObjectKeyGeneric(jc, path_elems, path_nulls, path_len,
++								   st, level, newval, op_type);
+ }
+ 
+ static JsonContainerOps
+@@ -2153,7 +2358,9 @@ jsonxzContainerOps =
+ 	jsonxzCopy,
+ 	jsonxzFree,
+ 	jsonxzEncode,
+-	jsonxSetPath
++	jsonxSetPath,
++	jsonxSetObjectKey,
++	jsonxSetArrayElement
+ };
+ 
+ static JsonContainerOps
+@@ -2170,7 +2377,9 @@ jsonxContainerOps =
+ 	JsonCopyFlat,
+ 	NULL,
+ 	jsonxEncode,
+-	jsonxSetPath
++	jsonxSetPath,
++	jsonxSetObjectKey,
++	jsonxSetArrayElement
+ };
+ 
+ static JsonContainer *
+@@ -2247,13 +2456,18 @@ jsonb_toaster_save_object(Relation rel, Oid toasterid, JsonContainer *root,
+ 		}
+ 		else if (tok == WJB_VALUE)
+ 		{
++			JsonbToastedContainerPointerData jbcptr;
++
+ 			if (i >= nkeys)
+ 				elog(ERROR, "invalid jsonb keys count");
+ 
+-			if (JsonValueIsToasted(&jsv, NULL))
++			if (JsonValueIsToasted(&jsv, &jbcptr))
+ 			{
+ 				Size		size = offsetof(JsonbToastedContainerPointer, data) + TOAST_POINTER_SIZE;
+ 
++				if (jbcptr.has_diff)
++					size += jbcptr.tail_size;
++
+ 				fields[i].value = NULL;
+ 				fields[i].size = size;
+ 				fields[i].status = 't';
+@@ -2354,7 +2568,10 @@ jsonb_toaster_save_object(Relation rel, Oid toasterid, JsonContainer *root,
+ 		}
+ 
+ 		total_size -= INTALIGN(max_key_size + 3);
+-		jc = fields[max_key_idx].value;
++
++		//jc = fields[max_key_idx].value;
++		Assert(pairs[max_key_idx].value.type == jbvBinary);
++		jc = pairs[max_key_idx].value.val.binary.data;
+ 
+ 		if (fields[max_key_idx].status == 'c')
+ 		{
+@@ -2575,7 +2792,7 @@ JsonbIteratorGetValuePtr(jsonbIterator *it, uint32 offset)
+ }
+ 
+ static Datum
+-jsonb_toaster_copy(Relation rel, JsonContainer *jc, char cmethod);
++jsonb_toaster_copy(Relation rel, JsonContainer *jc, char cmethod, bool apply_changes);
+ 
+ static void
+ jsonb_toaster_copy_recursive(Relation rel, JsonContainer *jc, char cmethod);
+@@ -2593,7 +2810,7 @@ jsonb_toaster_replace_toasted(Relation rel, JsonValue *jsv,
+ 
+ 	if (JsonContainerIsToasted(jc, NULL))
+ 	{
+-		Datum		copied = jsonb_toaster_copy(rel, jc, cmethod);
++		Datum		copied = jsonb_toaster_copy(rel, jc, cmethod, false);
+ 		Datum		compressed;
+ 		Datum		toasted;
+ 		JsonbToastedContainerPointer *jbcptr;
+@@ -2644,7 +2861,8 @@ jsonb_toaster_copy_recursive(Relation rel, JsonContainer *jc, char cmethod)
+ }
+ 
+ static Datum
+-jsonb_toaster_copy(Relation rel, JsonContainer *jc, char cmethod)
++jsonb_toaster_copy(Relation rel, JsonContainer *jc, char cmethod,
++				   bool apply_changes)
+ {
+ 	JsonbContainerHeader *jbc;
+ 	void	   *jb;
+@@ -2658,6 +2876,9 @@ jsonb_toaster_copy(Relation rel, JsonContainer *jc, char cmethod)
+ 		jc->ops == &jsonxzContainerOps ? jsonxzDecompress(jc) :
+ 		JsonContainerDataPtr(jc);
+ 
++	//if (apply_changes && jc->ops == &jsonbzContainerOps)
++	//	jsonbApplyChanges(jbc); FIXME!!!
++
+ 	if (jc->ops == &jsonxContainerOps)
+ 	{
+ 		jb = jsonx_toast_make_plain_pointer(jc->toasterid, jbc, jc->len);
+@@ -2860,7 +3081,7 @@ jsonb_toaster_cmp(Relation rel, JsonContainer *new_jc, JsonContainer *old_jc, ch
+ 			!memcmp(&new_jbcptr.ptr, &old_jbcptr.ptr, sizeof(new_jbcptr.ptr)))
+ 			return (Datum) 0;
+ 
+-		res = jsonb_toaster_copy(rel, new_jc, cmethod);
++		res = jsonb_toaster_copy(rel, new_jc, cmethod, true);
+ 		jsonb_toaster_delete_recursive(rel, old_jc, false);
+ 
+ 		return res;
+@@ -2869,7 +3090,7 @@ jsonb_toaster_cmp(Relation rel, JsonContainer *new_jc, JsonContainer *old_jc, ch
+ 	if (new_jc->type != old_jc->type ||
+ 		new_jc->type != jbvObject)
+ 	{
+-		res = jsonb_toaster_copy(rel, new_jc, cmethod);
++		res = jsonb_toaster_copy(rel, new_jc, cmethod, true);
+ 		jsonb_toaster_delete_recursive(rel, old_jc, false);
+ 		return res;
+ 	}
+@@ -2881,7 +3102,7 @@ jsonb_toaster_cmp(Relation rel, JsonContainer *new_jc, JsonContainer *old_jc, ch
+ 	}
+ 
+ 	if (!JsonContainerContainsToasted(old_jc))
+-		return jsonb_toaster_copy(rel, new_jc, cmethod);
++		return jsonb_toaster_copy(rel, new_jc, cmethod, true);
+ 
+ 	new_jbc =
+ 		new_jc->ops == &jsonbzContainerOps ? jsonbzDecompress(new_jc) :
+@@ -3012,7 +3233,7 @@ jsonb_toaster_copy_toast(Relation rel, Oid toasterid,
+ 	jsonbInitIterators();
+ 
+ 	new_js = DatumGetJsonbPC(new_val, NULL, false);
+-	res = jsonb_toaster_copy(rel, JsonRoot(new_js), cmethod);
++	res = jsonb_toaster_copy(rel, JsonRoot(new_js), cmethod, true);
+ 
+ 	jsonbFreeIterators();
+ 
+@@ -3181,4 +3402,15 @@ _PG_init(void)
+ 							 NULL,
+ 							 NULL,
+ 							 NULL);
++
++	DefineCustomBoolVariable("jsonb_toaster.inplace_updates",
++							 "Use in-place TOASTed jsonb updates.",
++							 NULL,
++							 &jsonb_inplace_updates,
++							 true,
++							 PGC_USERSET,
++							 0,
++							 NULL,
++							 NULL,
++							 NULL);
+ }
+diff --git a/contrib/jsonb_toaster/jsonb_toaster.h b/contrib/jsonb_toaster/jsonb_toaster.h
+index 273e48ede1..0f7206f7af 100644
+--- a/contrib/jsonb_toaster/jsonb_toaster.h
++++ b/contrib/jsonb_toaster/jsonb_toaster.h
+@@ -109,8 +109,15 @@ typedef struct JsonbToastedContainerPointerData
+ 	uint32		ntids;
+ 	bool		compressed_tids;
+ 	bool		compressed_chunks;
++	bool		has_diff;
+ } JsonbToastedContainerPointerData;
+ 
++typedef struct JsonxPointerDiff
++{
++	int32		offset;
++	char		data[FLEXIBLE_ARRAY_MEMBER];
++} JsonxPointerDiff;
++
+ extern Datum jsonx_toast_save_datum(Relation rel, Datum value,
+ 									struct varlena *oldexternal,
+ 									int options);
+@@ -131,6 +138,11 @@ extern void jsonx_detoast_iterate_slice(JsonxDetoastIterator detoast_iter,
+ extern struct varlena *
+ jsonx_toast_make_plain_pointer(Oid toasterid, JsonbContainerHeader *jbc, int len);
+ 
++extern struct varlena *
++jsonx_toast_make_pointer_diff(Oid toasterid, struct varatt_external *ptr,
++							  int32 diff_offset, int32 diff_len,
++							  const void *diff_data);
++
+ extern struct varlena *
+ jsonx_toast_compress_tids(struct varlena *chunk_tids, int max_size);
+ 
+diff --git a/contrib/jsonb_toaster/sql/jsonb_toaster.sql b/contrib/jsonb_toaster/sql/jsonb_toaster.sql
+index 7d82976d4f..70ff111545 100644
+--- a/contrib/jsonb_toaster/sql/jsonb_toaster.sql
++++ b/contrib/jsonb_toaster/sql/jsonb_toaster.sql
+@@ -28,3 +28,31 @@ FROM generate_series(1, 10) i;
+ SELECT id, key, pg_column_size(value::text) FROM test_jsonb_toaster, jsonb_each(jb);
+ 
+ DROP TABLE test_jsonb_toaster;
++
++
++create table test_jsonbz_arr (id int, js jsonb toaster jsonb_toaster);
++
++insert into test_jsonbz_arr
++select
++  j id,
++  jsonb_build_object(
++     'a', jsonb_agg(repeat('a', pow(2, 6 + i)::int)),
++     'b', 'foo'
++  ) js
++from
++  generate_series(0, 19) j,
++  generate_series(0, j) i
++group by j
++order by j;
++
++update test_jsonbz_arr set js = jsonb_set(js, '{a,0}', to_jsonb(repeat('b', 64)));
++select id, js->'a'->>0 from test_jsonbz_arr order by id;
++
++update test_jsonbz_arr set js = jsonb_set(js, '{a,0}', to_jsonb(repeat('c', 64)));
++select id, js->'a'->>0 from test_jsonbz_arr order by id;
++
++update test_jsonbz_arr set js = jsonb_set(js, '{a,0}', to_jsonb(repeat('d', 65)));
++select id, js->'a'->>0 from test_jsonbz_arr order by id;
++
++update test_jsonbz_arr set js = jsonb_set(js, '{a,0}', to_jsonb(repeat('e', 65)));
++select id, js->'a'->>0 from test_jsonbz_arr order by id;
+diff --git a/src/backend/access/table/toast_helper.c b/src/backend/access/table/toast_helper.c
+index 1b59025303..eda71963a9 100644
+--- a/src/backend/access/table/toast_helper.c
++++ b/src/backend/access/table/toast_helper.c
+@@ -306,6 +306,9 @@ toast_tuple_try_compression(ToastTupleContext *ttc, int attribute)
+ 	Datum		new_value;
+ 	ToastAttrInfo *attr = &ttc->ttc_attr[attribute];
+ 
++	if (VARATT_IS_CUSTOM(*value))
++		return;
++
+ 	new_value = toast_compress_datum(*value, attr->tai_compression);
+ 
+ 	if (DatumGetPointer(new_value) != NULL)
+diff --git a/src/backend/utils/adt/json_generic.c b/src/backend/utils/adt/json_generic.c
+index 4d026e2afc..07c404b35c 100644
+--- a/src/backend/utils/adt/json_generic.c
++++ b/src/backend/utils/adt/json_generic.c
+@@ -176,14 +176,12 @@ JsonValueToJson(JsonValue *val)
+ }
+ 
+ Datum
+-JsonbValueToOrigJsonbDatum(JsonValue *val, Json *orig_json)
++JsonbValueToOrigJsonbDatum2(JsonValue *val, JsonContainer *orig_json)
+ {
+-	if (val->type != jbvBinary && orig_json &&
+-		JsonRoot(orig_json)->ops->encode)
++	if (val->type != jbvBinary && orig_json && orig_json->ops->encode)
+ 	{
+ 		void	   *res =
+-			JsonRoot(orig_json)->ops->encode(val, &jsonbContainerOps,
+-											 JsonRoot(orig_json)->toasterid);
++			orig_json->ops->encode(val, &jsonbContainerOps, orig_json->toasterid);
+ 
+ 		if (res)
+ 			return PointerGetDatum(res);
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 0b96cedcaf..c0b3db04be 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -2579,7 +2579,9 @@ jsonbContainerOps =
+ 	JsonCopyFlat,
+ 	NULL,
+ 	NULL,
+-	JsonSetPathGeneric
++	JsonSetPathGeneric,
++	JsonSetObjectKeyGeneric,
++	JsonSetArrayElementGeneric
+ };
+ 
+ #ifndef JSONB_DETOAST_ITERATOR
+@@ -3171,7 +3173,9 @@ jsonbzContainerOps =
+ 	JsonCopyFlat,	// FIXME
+ 	jsonbzFree,
+ 	NULL,
+-	JsonSetPathGeneric
++	JsonSetPathGeneric,
++	JsonSetObjectKeyGeneric,
++	JsonSetArrayElementGeneric
+ };
+ 
+ Json *
+diff --git a/src/backend/utils/adt/jsonfuncs.c b/src/backend/utils/adt/jsonfuncs.c
+index ec01540aec..8e10d7edc2 100644
+--- a/src/backend/utils/adt/jsonfuncs.c
++++ b/src/backend/utils/adt/jsonfuncs.c
+@@ -37,17 +37,6 @@
+ #include "utils/syscache.h"
+ #include "utils/typcache.h"
+ 
+-/* Operations available for setPath */
+-#define JB_PATH_CREATE					0x0001
+-#define JB_PATH_DELETE					0x0002
+-#define JB_PATH_REPLACE					0x0004
+-#define JB_PATH_INSERT_BEFORE			0x0008
+-#define JB_PATH_INSERT_AFTER			0x0010
+-#define JB_PATH_CREATE_OR_INSERT \
+-	(JB_PATH_INSERT_BEFORE | JB_PATH_INSERT_AFTER | JB_PATH_CREATE)
+-#define JB_PATH_FILL_GAPS				0x0020
+-#define JB_PATH_CONSISTENT_POSITION		0x0040
+-
+ /* state for json_object_keys */
+ typedef struct OkeysState
+ {
+@@ -472,7 +461,7 @@ static JsonbIteratorToken setPathObject(JsonbIterator **it, Datum *path_elems,
+ 										bool *path_nulls, int path_len,
+ 										JsonbParseState **st, int level,
+ 										JsonbValue *newval, int op_type);
+-static void setPathArray(JsonbIterator **it, Datum *path_elems,
++static void setPathArray(JsonbIterator **it, int idx, Datum *path_elems,
+ 						 bool *path_nulls, int path_len, JsonbParseState **st,
+ 						 int level,
+ 						 JsonbValue *newval, uint32 nelems, int op_type);
+@@ -1646,23 +1635,19 @@ Datum
+ jsonb_set_element(Jsonb *jb, Datum *path, int path_len,
+ 				  JsonbValue *newval)
+ {
+-	JsonbValue *res;
+-	JsonbParseState *state = NULL;
+-	JsonbIterator *it;
++	Datum		res;
+ 	bool	   *path_nulls = palloc0(path_len * sizeof(bool));
+ 
+ 	if (newval->type == jbvArray && newval->val.array.rawScalar)
+ 		*newval = newval->val.array.elems[0];
+ 
+-	it = JsonbIteratorInit(JsonbRoot(jb));
+-
+-	res = setPath(&it, path, path_nulls, path_len, &state, 0, newval,
+-				  JB_PATH_CREATE | JB_PATH_FILL_GAPS |
+-				  JB_PATH_CONSISTENT_POSITION);
++	res = JsonSetPath(JsonbRoot(jb), path, path_nulls, path_len, newval,
++					  JB_PATH_CREATE | JB_PATH_FILL_GAPS |
++					  JB_PATH_CONSISTENT_POSITION);
+ 
+ 	pfree(path_nulls);
+ 
+-	PG_RETURN_DATUM(JsonbValueToOrigJsonbDatum(res, jb));
++	PG_RETURN_DATUM(res);
+ }
+ 
+ static void
+@@ -4667,12 +4652,10 @@ jsonb_delete_path(PG_FUNCTION_ARGS)
+ {
+ 	Jsonb	   *in = PG_GETARG_JSONB_P(0);
+ 	ArrayType  *path = PG_GETARG_ARRAYTYPE_P(1);
+-	JsonbValue *res = NULL;
++	Datum		res;
+ 	Datum	   *path_elems;
+ 	bool	   *path_nulls;
+ 	int			path_len;
+-	JsonbIterator *it;
+-	JsonbParseState *st = NULL;
+ 
+ 	if (ARR_NDIM(path) > 1)
+ 		ereport(ERROR,
+@@ -4692,14 +4675,12 @@ jsonb_delete_path(PG_FUNCTION_ARGS)
+ 	if (path_len == 0)
+ 		PG_RETURN_JSONB_P(in);
+ 
+-	it = JsonbIteratorInit(JsonbRoot(in));
+-
+-	res = setPath(&it, path_elems, path_nulls, path_len, &st,
+-				  0, NULL, JB_PATH_DELETE);
++	res = JsonSetPath(JsonbRoot(in), path_elems, path_nulls, path_len,
++					  NULL, JB_PATH_DELETE);
+ 
+-	Assert(res != NULL);
++	Assert(res != (Datum) 0);
+ 
+-	PG_RETURN_DATUM(JsonbValueToOrigJsonbDatum(res, in));
++	PG_RETURN_DATUM(res);
+ }
+ 
+ /*
+@@ -4713,12 +4694,10 @@ jsonb_insert(PG_FUNCTION_ARGS)
+ 	Jsonb	   *newjsonb = PG_GETARG_JSONB_P(2);
+ 	JsonbValue	newval;
+ 	bool		after = PG_GETARG_BOOL(3);
+-	JsonbValue *res = NULL;
++	Datum		res;
+ 	Datum	   *path_elems;
+ 	bool	   *path_nulls;
+ 	int			path_len;
+-	JsonbIterator *it;
+-	JsonbParseState *st = NULL;
+ 
+ 	JsonToJsonValue(newjsonb, &newval);
+ 
+@@ -4737,14 +4716,12 @@ jsonb_insert(PG_FUNCTION_ARGS)
+ 	if (path_len == 0)
+ 		PG_RETURN_JSONB_P(in);
+ 
+-	it = JsonbIteratorInit(JsonbRoot(in));
++	res = JsonSetPath(JsonbRoot(in), path_elems, path_nulls, path_len, &newval,
++					  after ? JB_PATH_INSERT_AFTER : JB_PATH_INSERT_BEFORE);
+ 
+-	res = setPath(&it, path_elems, path_nulls, path_len, &st, 0, &newval,
+-				  after ? JB_PATH_INSERT_AFTER : JB_PATH_INSERT_BEFORE);
++	Assert(res != (Datum) 0);
+ 
+-	Assert(res != NULL);
+-
+-	PG_RETURN_DATUM(JsonbValueToOrigJsonbDatum(res, in));
++	PG_RETURN_DATUM(res);
+ }
+ 
+ /*
+@@ -4853,6 +4830,50 @@ IteratorConcat(JsonbIterator **it1, JsonbIterator **it2,
+ 	return res;
+ }
+ 
++JsonValue *
++JsonSetArrayElementGeneric(JsonContainer *jc, int idx,
++						   Datum *path_elems, bool *path_nulls, int path_len,
++						   JsonbParseState **st, int level,
++						   JsonbValue *newval, int op_type)
++{
++	JsonValue	v;
++	JsonIterator *it = JsonIteratorInit(jc);
++	JsonIteratorToken r;
++
++	r = JsonIteratorNext(&it, &v, false);
++	Assert(r == WJB_BEGIN_ARRAY);
++	(void) pushJsonbValue(st, r, NULL);
++
++	setPathArray(&it, idx, path_elems, path_nulls, path_len, st, level,
++				 newval, v.val.array.nElems, op_type);
++
++	r = JsonbIteratorNext(&it, &v, false);
++	Assert(r == WJB_END_ARRAY);
++
++	return pushJsonbValue(st, r, NULL);
++}
++
++JsonValue *
++JsonSetObjectKeyGeneric(JsonContainer *jc,
++						Datum *path_elems, bool *path_nulls, int path_len,
++						JsonbParseState **st, int level,
++						JsonbValue *newval, int op_type)
++{
++	JsonValue	v;
++	JsonIterator *it = JsonIteratorInit(jc);
++	JsonIteratorToken r;
++
++	r = JsonIteratorNext(&it, &v, false);
++	Assert(r == WJB_BEGIN_OBJECT);
++	(void) pushJsonbValue(st, r, NULL);
++
++	r = setPathObject(&it, path_elems, path_nulls, path_len, st, level,
++					  newval, op_type);
++	Assert(r == WJB_END_OBJECT);
++
++	return pushJsonbValue(st, r, NULL);
++}
++
+ /*
+  * Do most of the heavy work for jsonb_set/jsonb_insert
+  *
+@@ -4899,11 +4920,26 @@ setPath(JsonbIterator **it, Datum *path_elems,
+ 				 errmsg("path element at position %d is null",
+ 						level + 1)));
+ 
+-	r = JsonbIteratorNext(it, &v, false);
++	if (!level)
++	{
++		JsonValueInitBinary(&v, (*it)->container);	/* FIXME pass container here */
++		r = WJB_VALUE;
++	}
++	else
++		r = JsonbIteratorNext(it, &v, true);
+ 
+-	switch (r)
++	if (r != WJB_ELEM && r != WJB_VALUE)
+ 	{
+-		case WJB_BEGIN_ARRAY:
++		elog(ERROR, "unrecognized iterator result: %d", (int) r);
++		res = NULL;			/* keep compiler quiet */
++	}
++	else if (v.type == jbvBinary)
++	{
++		JsonContainer *jc = v.val.binary.data;
++
++		if (JsonContainerIsArray(jc))
++		{
++			int			idx;
+ 
+ 			/*
+ 			 * If instructed complain about attempts to replace within a raw
+@@ -4912,49 +4948,48 @@ setPath(JsonbIterator **it, Datum *path_elems,
+ 			 * an object or an array, not raw scalar.
+ 			 */
+ 			if ((op_type & JB_PATH_FILL_GAPS) && (level <= path_len - 1) &&
+-				v.val.array.rawScalar)
++				JsonContainerIsScalar(jc))
+ 				ereport(ERROR,
+ 						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+ 						 errmsg("cannot replace existing key"),
+ 						 errdetail("The path assumes key is a composite object, "
+ 								   "but it is a scalar value.")));
+ 
+-			(void) pushJsonbValue(st, r, NULL);
+-			setPathArray(it, path_elems, path_nulls, path_len, st, level,
+-						 newval, v.val.array.nElems, op_type);
+-			r = JsonbIteratorNext(it, &v, false);
+-			Assert(r == WJB_END_ARRAY);
+-			res = pushJsonbValue(st, r, NULL);
+-			break;
+-		case WJB_BEGIN_OBJECT:
+-			(void) pushJsonbValue(st, r, NULL);
+-			r = setPathObject(it, path_elems, path_nulls, path_len, st, level,
+-							  newval, op_type);
+-			Assert(r == WJB_END_OBJECT);
+-			res = pushJsonbValue(st, r, NULL);
+-			break;
+-		case WJB_ELEM:
+-		case WJB_VALUE:
++			/* pick correct index */
++			idx = JsonGetPathArrayIndex(path_elems, path_nulls, path_len, level,
++										JsonContainerSize(jc), op_type);
+ 
+-			/*
+-			 * If instructed complain about attempts to replace within a
+-			 * scalar value. This happens even when current level is equal to
+-			 * path_len, because the last path key should also correspond to
+-			 * an object or an array, not an element or value.
+-			 */
+-			if ((op_type & JB_PATH_FILL_GAPS) && (level <= path_len - 1))
+-				ereport(ERROR,
+-						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+-						 errmsg("cannot replace existing key"),
+-						 errdetail("The path assumes key is a composite object, "
+-								   "but it is a scalar value.")));
++			res = jc->ops->setArrayElement(jc, idx,
++										   path_elems, path_nulls, path_len,
++										   st, level,
++										   newval, op_type);
++		}
++		else
++		{
++			Assert(JsonContainerIsObject(jc));
+ 
+-			res = pushJsonbValueExt(st, r, &v, false);
+-			break;
+-		default:
+-			elog(ERROR, "unrecognized iterator result: %d", (int) r);
+-			res = NULL;			/* keep compiler quiet */
+-			break;
++			res = jc->ops->setObjectKey(jc,
++									    path_elems, path_nulls, path_len,
++									    st, level,
++									    newval, op_type);
++		}
++	}
++	else
++	{
++		/*
++		 * If instructed complain about attempts to replace within a
++		 * scalar value. This happens even when current level is equal to
++		 * path_len, because the last path key should also correspond to
++		 * an object or an array, not an element or value.
++		 */
++		if ((op_type & JB_PATH_FILL_GAPS) && (level <= path_len - 1))
++			ereport(ERROR,
++					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++					 errmsg("cannot replace existing key"),
++					 errdetail("The path assumes key is a composite object, "
++							   "but it is a scalar value.")));
++
++		res = pushJsonbValueExt(st, r, &v, false);
+ 	}
+ 
+ 	return res;
+@@ -5059,18 +5094,11 @@ setPathObject(JsonbIterator **it, Datum *path_elems, bool *path_nulls,
+ 	return r;
+ }
+ 
+-/*
+- * Array walker for setPath
+- */
+-static void
+-setPathArray(JsonbIterator **it, Datum *path_elems, bool *path_nulls,
+-			 int path_len, JsonbParseState **st, int level,
+-			 JsonbValue *newval, uint32 nelems, int op_type)
++int
++JsonGetPathArrayIndex(Datum *path_elems, bool *path_nulls, int path_len,
++					  int level,  uint32 nelems, int op_type)
+ {
+-	JsonbValue	v;
+-	int			idx,
+-				i;
+-	bool		done = false;
++	int		idx;
+ 
+ 	/* pick correct index */
+ 	if (level < path_len && !path_nulls[level])
+@@ -5119,6 +5147,21 @@ setPathArray(JsonbIterator **it, Datum *path_elems, bool *path_nulls,
+ 			idx = nelems;
+ 	}
+ 
++	return idx;
++}
++
++/*
++ * Array walker for setPath
++ */
++static void
++setPathArray(JsonbIterator **it, int idx, Datum *path_elems, bool *path_nulls,
++			 int path_len, JsonbParseState **st, int level,
++			 JsonbValue *newval, uint32 nelems, int op_type)
++{
++	JsonbValue	v;
++	int			i;
++	bool		done = false;
++
+ 	/*
+ 	 * if we're creating, and idx == INT_MIN, we prepend the new value to the
+ 	 * array also if the array is empty - in which case we don't really care
+diff --git a/src/include/postgres.h b/src/include/postgres.h
+index 5c7af74101..2c8b9bb0c5 100644
+--- a/src/include/postgres.h
++++ b/src/include/postgres.h
+@@ -93,7 +93,7 @@ typedef struct uint32align16
+ /* varatt_custom uses 16bit aligment */
+ typedef struct varatt_custom
+ {
+-	uint16			va_toasterdatalen;/* total size of toast pointer, < BLCKSZ */
++	uint32align16	va_toasterdatalen;	/* total size of toast pointer, < BLCKSZ */
+ 	uint32align16	va_rawsize;		/* Original data size (includes header) */
+ 	uint32align16	va_toasterid;	/* Toaster ID, actually Oid */
+ 	char		va_toasterdata[FLEXIBLE_ARRAY_MEMBER];	/* Custom toaster data */
+@@ -391,10 +391,10 @@ typedef struct
+ 	(set_uint32align16(&VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_rawsize, (V)))
+ 
+ #define VARATT_CUSTOM_GET_DATA_SIZE(PTR) \
+-	((int32) VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_toasterdatalen)
++	((int32) get_uint32align16(&VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_toasterdatalen))
+ 
+ #define VARATT_CUSTOM_SET_DATA_SIZE(PTR, V) \
+-	(VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_toasterdatalen = (V))
++	(set_uint32align16(&VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_toasterdatalen, (V)))
+ 
+ #define VARATT_CUSTOM_GET_DATA(PTR) \
+ 	(VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_toasterdata)
+@@ -402,6 +402,9 @@ typedef struct
+ #define VARATT_CUSTOM_SIZE(datalen) \
+ 	((Size) VARHDRSZ_EXTERNAL + offsetof(varatt_custom, va_toasterdata) + (datalen))
+ 
++#define VARATT_CUSTOM_MAX_DATA_SIZE \
++	(MaxAllocSize - VARATT_CUSTOM_SIZE(0))
++
+ #define VARSIZE_CUSTOM(PTR)	VARATT_CUSTOM_SIZE(VARATT_CUSTOM_GET_DATA_SIZE(PTR))
+ 
+ #define SET_VARSIZE(PTR, len)				SET_VARSIZE_4B(PTR, len)
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index 117903f618..d0cb3468da 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -74,9 +74,18 @@ struct JsonContainerOps
+ 	JsonContainer  *(*copy)(JsonContainer *jc);
+ 	void			(*free)(JsonContainer *jc);
+ 	void		   *(*encode)(JsonValue *jc, JsonContainerOps *ops, Oid toasterid);
++
+ 	Datum			(*setPath)(JsonContainer *js, Datum *path_elems,
+ 							   bool *path_nulls, int path_len,
+ 							   JsonValue *newval, int flags);
++	JsonValue	   *(*setObjectKey)(JsonContainer *jc,
++									Datum *path_elems, bool *path_nulls, int path_len,
++									JsonbParseState **st, int level,
++									JsonbValue *newval, int op_type);
++	JsonValue	   *(*setArrayElement)(JsonContainer *jc, int idx,
++									   Datum *path_elems, bool *path_nulls, int path_len,
++									   JsonbParseState **st, int level,
++									   JsonbValue *newval, int op_type);
+ };
+ 
+ typedef struct CompressedObject
+@@ -304,7 +313,9 @@ JsonValueInitArray(JsonValue *val, int nElems, int nElemsAllocated,
+ }
+ 
+ extern Json *JsonValueToJson(JsonValue *val);
+-extern Datum JsonbValueToOrigJsonbDatum(JsonValue *val, Json *origjs);
++extern Datum JsonbValueToOrigJsonbDatum2(JsonValue *val, JsonContainer *origjs);
++#define JsonbValueToOrigJsonbDatum(val, json) \
++		JsonbValueToOrigJsonbDatum2(val, (json) ? JsonRoot(json) : NULL)
+ extern JsonValue *JsonToJsonValue(Json *json, JsonValue *jv);
+ extern JsonValue *JsonValueUnpackBinary(const JsonValue *jbv);
+ extern JsonValue *JsonValueCopy(JsonValue *res, const JsonValue *val);
+@@ -314,6 +325,16 @@ extern JsonValue *JsonExtractScalar(JsonContainer *jc, JsonValue *scalar);
+ extern Datum JsonSetPathGeneric(JsonContainer *js, Datum *path_elems,
+ 								bool *path_nulls, int path_len,
+ 								JsonValue *newval, int flags);
++extern JsonValue *
++JsonSetArrayElementGeneric(JsonContainer *jc, int idx,
++						   Datum *path_elems, bool *path_nulls, int path_len,
++						   JsonbParseState **st, int level,
++						   JsonbValue *newval, int op_type);
++extern JsonValue *
++JsonSetObjectKeyGeneric(JsonContainer *jc,
++						Datum *path_elems, bool *path_nulls, int path_len,
++						JsonbParseState **st, int level,
++						JsonbValue *newval, int op_type);
+ 
+ extern Jsonb *JsonbMakeEmptyArray(void);
+ extern Jsonb *JsonbMakeEmptyObject(void);
+diff --git a/src/include/utils/jsonfuncs.h b/src/include/utils/jsonfuncs.h
+index e65ef8607e..13a0b83e6b 100644
+--- a/src/include/utils/jsonfuncs.h
++++ b/src/include/utils/jsonfuncs.h
+@@ -17,6 +17,17 @@
+ #include "common/jsonapi.h"
+ #include "utils/jsonb.h"
+ 
++/* Operations available for setPath */
++#define JB_PATH_CREATE					0x0001
++#define JB_PATH_DELETE					0x0002
++#define JB_PATH_REPLACE					0x0004
++#define JB_PATH_INSERT_BEFORE			0x0008
++#define JB_PATH_INSERT_AFTER			0x0010
++#define JB_PATH_CREATE_OR_INSERT \
++	(JB_PATH_INSERT_BEFORE | JB_PATH_INSERT_AFTER | JB_PATH_CREATE)
++#define JB_PATH_FILL_GAPS				0x0020
++#define JB_PATH_CONSISTENT_POSITION		0x0040
++
+ /*
+  * Flag types for iterate_json(b)_values to specify what elements from a
+  * json(b) document we want to iterate.
+@@ -67,4 +78,7 @@ extern Datum jsonb_set_element(Jsonb *jb, Datum *path, int path_len,
+ extern Datum jsonb_get_element(Jsonb *jb, Datum *path, int npath,
+ 							   bool *isnull, bool as_text);
+ 
++extern int JsonGetPathArrayIndex(Datum *path_elems, bool *path_nulls, int path_len,
++								 int level,  uint32 nelems, int op_type);
++
+ #endif
+-- 
+2.43.0
+

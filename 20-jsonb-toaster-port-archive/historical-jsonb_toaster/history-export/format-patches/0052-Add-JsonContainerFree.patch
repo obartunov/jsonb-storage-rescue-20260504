@@ -1,0 +1,62 @@
+From e46e50f5c4555f0e0409213b4d37b9136ffbd845 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Sat, 26 Feb 2022 03:42:24 +0300
+Subject: [PATCH 052/127] Add JsonContainerFree()
+
+---
+ src/backend/utils/adt/json_generic.c | 2 ++
+ src/backend/utils/adt/jsonb_util.c   | 1 +
+ src/include/utils/json_generic.h     | 7 +++++++
+ 3 files changed, 10 insertions(+)
+
+diff --git a/src/backend/utils/adt/json_generic.c b/src/backend/utils/adt/json_generic.c
+index 02de1043c0..e004cf30bd 100644
+--- a/src/backend/utils/adt/json_generic.c
++++ b/src/backend/utils/adt/json_generic.c
+@@ -130,6 +130,8 @@ DatumGetJson(Datum value, JsonContainerOps *ops, Json *tmp)
+ void
+ JsonFree(Json *json)
+ {
++	JsonContainerFree(&json->root);
++
+ 	if (json->obj.freeValue)
+ 		pfree(DatumGetPointer(json->obj.value));
+ 
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 559fd9ac92..87a92c1045 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -2229,4 +2229,5 @@ jsonbContainerOps =
+ 	NULL,
+ 	JsonbToCStringRaw,
+ 	JsonCopyFlat,
++	NULL,
+ };
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index e0ec476d67..00805790d4 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -62,6 +62,7 @@ struct JsonContainerOps
+ 	char		   *(*toString)(StringInfo out, JsonContainer *jc,
+ 								int estimated_len);
+ 	JsonContainer  *(*copy)(JsonContainer *jc);
++	void		   *(*free)(JsonContainer *jc);
+ };
+ 
+ typedef struct CompressedObject
+@@ -164,6 +165,12 @@ typedef JsonContainer JsonbContainer;
+ #define JsonCopy(jscontainer) \
+ 		JsonOp0(copy, jscontainer)
+ 
++#define	JsonContainerFree(jc) do { \
++		if ((jc)->ops->free) \
++			(jc)->ops->free(jc); \
++	} while (0)
++
++
+ static inline JsonIteratorToken
+ JsonIteratorNext(JsonIterator **it, JsonValue *val, bool skipNested)
+ {
+-- 
+2.43.0
+

@@ -1,0 +1,26 @@
+From 1be6c2b3dc1f0bf8f0a9a8dc1f6a1704d47cfca7 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Wed, 25 May 2022 18:07:08 +0300
+Subject: [PATCH 108/127] Use jsonb_partial_detoast GUC
+
+---
+ contrib/jsonb_toaster/jsonb_toaster.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/contrib/jsonb_toaster/jsonb_toaster.c b/contrib/jsonb_toaster/jsonb_toaster.c
+index 1f9a63a22e..bd1d186131 100644
+--- a/contrib/jsonb_toaster/jsonb_toaster.c
++++ b/contrib/jsonb_toaster/jsonb_toaster.c
+@@ -2089,6 +2089,9 @@ jsonxzInitWithHeader(JsonContainerData *jc, Datum value, JsonbContainerHdr *head
+ 		oldcxt = MemoryContextSwitchTo(mcxt);
+ #endif
+ 
++	if (!jsonb_partial_detoast && VARATT_IS_EXTERNAL_ONDISK(value))
++		value = PointerGetDatum(detoast_external_attr((struct varlena *) DatumGetPointer(value)));
++
+ 	iter = jsonx_create_detoast_iterator((struct varlena *) DatumGetPointer(value));
+ 
+ #ifdef JSONB_FREE_ITERATORS
+-- 
+2.43.0
+

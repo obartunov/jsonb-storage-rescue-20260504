@@ -1,0 +1,154 @@
+From 35e6d572966c8162de7f658211c8400c6753c5ef Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Tue, 15 Feb 2022 19:56:36 +0300
+Subject: [PATCH 084/127] Fix jsonb iterator freeing
+
+---
+ src/backend/access/common/detoast.c |  4 ++--
+ src/backend/utils/adt/jsonb_util.c  | 21 ++++++++++++++++-----
+ src/include/access/detoast.h        |  2 +-
+ src/include/utils/jsonb.h           |  6 ++++++
+ 4 files changed, 25 insertions(+), 8 deletions(-)
+
+diff --git a/src/backend/access/common/detoast.c b/src/backend/access/common/detoast.c
+index d98c42ffc4..13dd8619f8 100644
+--- a/src/backend/access/common/detoast.c
++++ b/src/backend/access/common/detoast.c
+@@ -42,7 +42,7 @@ create_detoast_iterator(struct varlena *attr)
+ 		iter = (DetoastIterator) palloc0(sizeof(DetoastIteratorData));
+ 		iter->done = false;
+ 		iter->nrefs = 1;
+-		iter->gen.free = (void (*)(void *)) free_detoast_iterator;
++		iter->gen.free_callback.func = (void (*)(void *)) free_detoast_iterator;
+ 
+ 		/* This is an externally stored datum --- initialize fetch datum iterator */
+ 		iter->fetch_datum_iterator = fetch_iter = create_fetch_datum_iterator(attr);
+@@ -87,7 +87,7 @@ create_detoast_iterator(struct varlena *attr)
+ 		iter = (DetoastIterator) palloc0(sizeof(DetoastIteratorData));
+ 		iter->done = false;
+ 		iter->nrefs = 1;
+-		iter->gen.free = (void (*)(void *)) free_detoast_iterator;
++		iter->gen.free_callback.func = (void (*)(void *)) free_detoast_iterator;
+ 
+ 		iter->fetch_datum_iterator = palloc0(sizeof(*iter->fetch_datum_iterator));
+ 		iter->fetch_datum_iterator->buf = buf = create_toast_buffer(VARSIZE_ANY(attr), true);
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 628e2d7bcd..c571d80fd8 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -2961,7 +2961,6 @@ jsonbzIteratorInit(JsonContainer *jc)
+ 	return jsonbIteratorInitExt(jc, jbc, cjb);
+ }
+ 
+-#define JSONB_FREE_ITERATORS
+ #ifdef JSONB_FREE_ITERATORS
+ static struct
+ {
+@@ -3003,20 +3002,20 @@ jsonbzInitFromDetoastIterator(JsonContainerData *jc, DetoastIterator iter)
+ #endif
+ }
+ 
++#ifdef JSONB_FREE_ITERATORS
+ void
+ jsonbInitIterators(void)
+ {
+-#ifdef JSONB_FREE_ITERATORS
+ 	jsonb_detoast_iterators = palloc(sizeof(*jsonb_detoast_iterators));
+ 	jsonb_detoast_iterators->mcxt = CurrentMemoryContext;
+ 	jsonb_detoast_iterators->iterators = NIL;
+-#endif
+ }
++#endif
+ 
++#ifdef JSONB_FREE_ITERATORS
+ void
+ jsonbFreeIterators(void)
+ {
+-#ifdef JSONB_FREE_ITERATORS
+ 	ListCell *lc;
+ 
+ 	if (jsonb_detoast_iterators)
+@@ -3031,20 +3030,28 @@ jsonbFreeIterators(void)
+ 		pfree(jsonb_detoast_iterators);
+ 		jsonb_detoast_iterators = NULL;
+ 	}
+-#endif
+ }
++#endif
+ 
++#ifdef JSONB_FREE_ITERATORS
+ MemoryContext
+ jsonbGetIteratorContext(void)
+ {
+ 	return jsonb_detoast_iterators ? jsonb_detoast_iterators->mcxt : NULL;
+ }
++#endif
+ 
+ void
+ jsonbRegisterIterator(GenericDetoastIterator iter)
+ {
++#ifndef JSONB_FREE_ITERATORS
++	//iter->free_callback.func = iter->free;
++	iter->free_callback.arg = iter;
++	MemoryContextRegisterResetCallback(CurrentMemoryContext, &iter->free_callback);
++#else
+ 	if (jsonb_detoast_iterators)
+ 		jsonb_detoast_iterators->iterators = lappend(jsonb_detoast_iterators->iterators, iter);
++#endif
+ }
+ 
+ static void
+@@ -3079,6 +3086,8 @@ jsonbzInit(JsonContainerData *jc, Datum value)
+ 		jsonbRegisterIterator(&iter->gen);
+ 		MemoryContextSwitchTo(oldcxt);
+ 	}
++#else
++	jsonbRegisterIterator(&iter->gen);
+ #endif
+ 
+ 	jsonbzInitFromDetoastIterator(jc, iter);
+@@ -3172,6 +3181,8 @@ DatumGetJsonbPC(Datum datum, Json *tmp, bool copy)
+ 		jsonbRegisterIterator(&iter->gen);
+ 		MemoryContextSwitchTo(oldcxt);
+ 	}
++# else
++	jsonbRegisterIterator(&iter->gen);
+ # endif
+ #endif
+ 
+diff --git a/src/include/access/detoast.h b/src/include/access/detoast.h
+index 34dbd0554e..4b46d5223f 100644
+--- a/src/include/access/detoast.h
++++ b/src/include/access/detoast.h
+@@ -95,7 +95,7 @@ typedef struct FetchDatumIteratorData *FetchDatumIterator;
+ 
+ typedef struct GenericDetoastIteratorData
+ {
+-	void (*free)(void *iter);
++	MemoryContextCallback free_callback;
+ } GenericDetoastIteratorData, *GenericDetoastIterator;
+ 
+ typedef struct DetoastIteratorData
+diff --git a/src/include/utils/jsonb.h b/src/include/utils/jsonb.h
+index 929495f5ca..c043fc86c7 100644
+--- a/src/include/utils/jsonb.h
++++ b/src/include/utils/jsonb.h
+@@ -255,9 +255,15 @@ extern bool jsonb_sort_field_values;		/* GUC */
+ extern bool jsonb_partial_decompression;	/* GUC */
+ extern bool jsonb_partial_detoast;			/* GUC */
+ 
++//#define JSONB_FREE_ITERATORS
++#ifdef JSONB_FREE_ITERATORS
+ extern void jsonbInitIterators(void);
+ extern void jsonbFreeIterators(void);
+ extern MemoryContext jsonbGetIteratorContext(void);
++#else
++# define jsonbInitIterators() ((void) 0)
++# define jsonbFreeIterators() ((void) 0)
++#endif
+ extern void jsonbRegisterIterator(GenericDetoastIterator iter);
+ 
+ #endif							/* __JSONB_H__ */
+-- 
+2.43.0
+

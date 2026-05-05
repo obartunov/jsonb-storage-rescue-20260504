@@ -1,0 +1,25 @@
+From 8e491359608a7646bd6437c4d398e5741727b71e Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Sat, 26 Feb 2022 03:53:48 +0300
+Subject: [PATCH 053/127] Add PG_FREE_JSONB() to jsonb_out()
+
+---
+ src/backend/utils/adt/jsonb.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/backend/utils/adt/jsonb.c b/src/backend/utils/adt/jsonb.c
+index 4d881df2e4..6ad7f4fc44 100644
+--- a/src/backend/utils/adt/jsonb.c
++++ b/src/backend/utils/adt/jsonb.c
+@@ -113,6 +113,8 @@ jsonb_out(PG_FUNCTION_ARGS)
+ 
+ 	out = JsonToCString(JsonbRoot(jb), NULL);
+ 
++	PG_FREE_IF_COPY_JSONB(jb, 0);
++
+ 	PG_RETURN_CSTRING(out);
+ }
+ 
+-- 
+2.43.0
+

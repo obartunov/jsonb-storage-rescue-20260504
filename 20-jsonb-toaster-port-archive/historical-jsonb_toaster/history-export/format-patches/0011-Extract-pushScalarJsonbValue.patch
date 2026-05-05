@@ -1,0 +1,161 @@
+From c605bb4a0126718158f0975747920fb99d78460b Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Fri, 29 Jul 2016 13:00:14 +0300
+Subject: [PATCH 011/127] Extract pushScalarJsonbValue()
+
+---
+ src/backend/utils/adt/jsonb.c      | 57 ++----------------------------
+ src/backend/utils/adt/jsonb_util.c | 40 +++++++++++++++++++++
+ src/include/utils/jsonb.h          |  2 ++
+ 3 files changed, 44 insertions(+), 55 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonb.c b/src/backend/utils/adt/jsonb.c
+index 1fe8d2e458..e72f8a70ce 100644
+--- a/src/backend/utils/adt/jsonb.c
++++ b/src/backend/utils/adt/jsonb.c
+@@ -353,20 +353,6 @@ jsonb_put_escaped_value(StringInfo out, JsonbValue *scalarVal)
+ 	}
+ }
+ 
+-static JsonbValue *
+-pushSingleScalarJsonbValue(JsonbParseState **pstate, JsonbValue *jbval)
+-{
+-	/* single root scalar */
+-	JsonbValue	va;
+-
+-	va.type = jbvArray;
+-	va.val.array.rawScalar = true;
+-	va.val.array.nElems = 1;
+-
+-	pushJsonbValue(pstate, WJB_BEGIN_ARRAY, &va);
+-	pushJsonbValue(pstate, WJB_ELEM, jbval);
+-	return pushJsonbValue(pstate, WJB_END_ARRAY, NULL);
+-}
+ 
+ /*
+  * For jsonb we always want the de-escaped value - that's what's in token
+@@ -418,26 +404,7 @@ jsonb_in_scalar(void *pstate, char *token, JsonTokenType tokentype)
+ 			break;
+ 	}
+ 
+-	if (_state->parseState == NULL)
+-	{
+-		_state->res = pushSingleScalarJsonbValue(&_state->parseState, &v);
+-	}
+-	else
+-	{
+-		JsonbValue *o = &_state->parseState->contVal;
+-
+-		switch (o->type)
+-		{
+-			case jbvArray:
+-				_state->res = pushJsonbValue(&_state->parseState, WJB_ELEM, &v);
+-				break;
+-			case jbvObject:
+-				_state->res = pushJsonbValue(&_state->parseState, WJB_VALUE, &v);
+-				break;
+-			default:
+-				elog(ERROR, "unexpected parent of nested structure");
+-		}
+-	}
++	_state->res = pushScalarJsonbValue(&_state->parseState, &v, false);
+ }
+ 
+ /*
+@@ -906,28 +873,8 @@ datum_to_jsonb(Datum val, bool is_null, JsonbInState *result,
+ 		/* work has been done recursively */
+ 		return;
+ 	}
+-	else if (result->parseState == NULL)
+-	{
+-		result->res = pushSingleScalarJsonbValue(&result->parseState, &jb);
+-	}
+-	else
+-	{
+-		JsonbValue *o = &result->parseState->contVal;
+ 
+-		switch (o->type)
+-		{
+-			case jbvArray:
+-				result->res = pushJsonbValue(&result->parseState, WJB_ELEM, &jb);
+-				break;
+-			case jbvObject:
+-				result->res = pushJsonbValue(&result->parseState,
+-											 key_scalar ? WJB_KEY : WJB_VALUE,
+-											 &jb);
+-				break;
+-			default:
+-				elog(ERROR, "unexpected parent of nested structure");
+-		}
+-	}
++	result->res = pushScalarJsonbValue(&result->parseState, &jb, key_scalar);
+ }
+ 
+ /*
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 4a5fa7aae6..e2404f3251 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -754,6 +754,46 @@ pushJsonbValueScalar(JsonbParseState **pstate, JsonbIteratorToken seq,
+ 	return result;
+ }
+ 
++static JsonbValue *
++pushSingleScalarJsonbValue(JsonbParseState **pstate, JsonbValue *jbval)
++{
++	/* single root scalar */
++	JsonbValue	va;
++
++	va.type = jbvArray;
++	va.val.array.rawScalar = true;
++	va.val.array.nElems = 1;
++
++	pushJsonbValue(pstate, WJB_BEGIN_ARRAY, &va);
++	pushJsonbValue(pstate, WJB_ELEM, jbval);
++	return pushJsonbValue(pstate, WJB_END_ARRAY, NULL);
++}
++
++static JsonbValue *
++pushNestedScalarJsonbValue(JsonbParseState **pstate, JsonbValue *jbval,
++						   bool isKey)
++{
++	switch ((*pstate)->contVal.type)
++	{
++		case jbvArray:
++			return pushJsonbValue(pstate, WJB_ELEM, jbval);
++		case jbvObject:
++			return pushJsonbValue(pstate, isKey ? WJB_KEY : WJB_VALUE, jbval);
++		default:
++			elog(ERROR, "unexpected parent of nested structure");
++			return NULL;
++	}
++}
++
++JsonbValue *
++pushScalarJsonbValue(JsonbParseState **pstate, JsonbValue *jbval, bool isKey)
++{
++	return *pstate == NULL
++				? pushSingleScalarJsonbValue(pstate, jbval)
++				: pushNestedScalarJsonbValue(pstate, jbval, isKey);
++
++}
++
+ /*
+  * pushJsonbValue() worker:  Iteration-like forming of Jsonb
+  */
+diff --git a/src/include/utils/jsonb.h b/src/include/utils/jsonb.h
+index 366cbbfd75..42c124a01b 100644
+--- a/src/include/utils/jsonb.h
++++ b/src/include/utils/jsonb.h
+@@ -405,6 +405,8 @@ extern JsonbValue *getIthJsonbValueFromContainer(JsonbContainer *sheader,
+ 												 uint32 i);
+ extern JsonbValue *pushJsonbValue(JsonbParseState **pstate,
+ 								  JsonbIteratorToken seq, JsonbValue *jbval);
++extern JsonbValue *pushScalarJsonbValue(JsonbParseState **pstate,
++										JsonbValue *jbval, bool isKey);
+ extern JsonbParseState *JsonbParseStateClone(JsonbParseState *state);
+ extern JsonbIterator *JsonbIteratorInit(JsonbContainer *container);
+ extern JsonbIteratorToken JsonbIteratorNext(JsonbIterator **it, JsonbValue *val,
+-- 
+2.43.0
+

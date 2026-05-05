@@ -1,0 +1,120 @@
+From ec108e79322e5e34b5f3a2a2222979fc290658fd Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Fri, 29 Jul 2016 13:05:40 +0300
+Subject: [PATCH 012/127] Hide JsonbParseState struct definition
+
+---
+ src/backend/utils/adt/jsonb.c      | 12 +++++++-----
+ src/backend/utils/adt/jsonb_util.c | 22 ++++++++++++++++++++++
+ src/include/utils/jsonb.h          | 11 +++--------
+ 3 files changed, 32 insertions(+), 13 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonb.c b/src/backend/utils/adt/jsonb.c
+index e72f8a70ce..a35fdae615 100644
+--- a/src/backend/utils/adt/jsonb.c
++++ b/src/backend/utils/adt/jsonb.c
+@@ -285,7 +285,7 @@ jsonb_in_object_start(void *pstate)
+ 	JsonbInState *_state = (JsonbInState *) pstate;
+ 
+ 	_state->res = pushJsonbValue(&_state->parseState, WJB_BEGIN_OBJECT, NULL);
+-	_state->parseState->unique_keys = _state->unique_keys;
++	JsonbParseStateSetUniqueKeys(_state->parseState, _state->unique_keys);
+ }
+ 
+ static void
+@@ -1143,8 +1143,9 @@ jsonb_build_object_worker(int nargs, Datum *args, bool *nulls, Oid *types,
+ 	memset(&result, 0, sizeof(JsonbInState));
+ 
+ 	result.res = pushJsonbValue(&result.parseState, WJB_BEGIN_OBJECT, NULL);
+-	result.parseState->unique_keys = unique_keys;
+-	result.parseState->skip_nulls = absent_on_null;
++
++	JsonbParseStateSetUniqueKeys(result.parseState, unique_keys);
++	JsonbParseStateSetSkipNulls(result.parseState, absent_on_null);
+ 
+ 	for (i = 0; i < nargs; i += 2)
+ 	{
+@@ -1675,8 +1676,9 @@ jsonb_object_agg_transfn_worker(FunctionCallInfo fcinfo,
+ 		state->res = result;
+ 		result->res = pushJsonbValue(&result->parseState,
+ 									 WJB_BEGIN_OBJECT, NULL);
+-		result->parseState->unique_keys = unique_keys;
+-		result->parseState->skip_nulls = absent_on_null;
++
++		JsonbParseStateSetUniqueKeys(result->parseState, unique_keys);
++		JsonbParseStateSetSkipNulls(result->parseState, absent_on_null);
+ 
+ 		MemoryContextSwitchTo(oldcontext);
+ 
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index e2404f3251..8fe19e2a8d 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -38,6 +38,16 @@
+ #define JSONB_MAX_ELEMS (Min(MaxAllocSize / sizeof(JsonbValue), JB_CMASK))
+ #define JSONB_MAX_PAIRS (Min(MaxAllocSize / sizeof(JsonbPair), JB_CMASK))
+ 
++/* Conversion state used when parsing Jsonb from text, or for type coercion */
++struct JsonbParseState
++{
++	JsonbValue	contVal;
++	Size		size;
++	struct JsonbParseState *next;
++	bool		unique_keys;	/* Check object key uniqueness */
++	bool		skip_nulls;		/* Skip null object fields */
++};
++
+ static void fillJsonbValue(JsonbContainer *container, int index,
+ 						   char *base_addr, uint32 offset,
+ 						   JsonbValue *result);
+@@ -575,6 +585,18 @@ JsonbParseStateClone(JsonbParseState *state)
+ 	return result;
+ }
+ 
++void
++JsonbParseStateSetUniqueKeys(JsonbParseState *state, bool unique_keys)
++{
++	state->unique_keys = unique_keys;
++}
++
++void
++JsonbParseStateSetSkipNulls(JsonbParseState *state, bool skip_nulls)
++{
++	state->skip_nulls = skip_nulls;
++}
++
+ /*
+  * Push JsonbValue into JsonbParseState.
+  *
+diff --git a/src/include/utils/jsonb.h b/src/include/utils/jsonb.h
+index 42c124a01b..93acf4d04f 100644
+--- a/src/include/utils/jsonb.h
++++ b/src/include/utils/jsonb.h
+@@ -324,14 +324,7 @@ struct JsonbPair
+ };
+ 
+ /* Conversion state used when parsing Jsonb from text, or for type coercion */
+-typedef struct JsonbParseState
+-{
+-	JsonbValue	contVal;
+-	Size		size;
+-	struct JsonbParseState *next;
+-	bool		unique_keys;	/* Check object key uniqueness */
+-	bool		skip_nulls;		/* Skip null object fields */
+-} JsonbParseState;
++typedef struct JsonbParseState JsonbParseState;
+ 
+ /*
+  * JsonbIterator holds details of the type for each iteration. It also stores a
+@@ -408,6 +401,8 @@ extern JsonbValue *pushJsonbValue(JsonbParseState **pstate,
+ extern JsonbValue *pushScalarJsonbValue(JsonbParseState **pstate,
+ 										JsonbValue *jbval, bool isKey);
+ extern JsonbParseState *JsonbParseStateClone(JsonbParseState *state);
++extern void JsonbParseStateSetUniqueKeys(JsonbParseState *state, bool unique_keys);
++extern void JsonbParseStateSetSkipNulls(JsonbParseState *state, bool skip_nulls);
+ extern JsonbIterator *JsonbIteratorInit(JsonbContainer *container);
+ extern JsonbIteratorToken JsonbIteratorNext(JsonbIterator **it, JsonbValue *val,
+ 											bool skipNested);
+-- 
+2.43.0
+

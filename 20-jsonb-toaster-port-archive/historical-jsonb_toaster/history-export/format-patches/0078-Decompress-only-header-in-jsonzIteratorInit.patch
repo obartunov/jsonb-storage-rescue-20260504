@@ -1,0 +1,25 @@
+From b9acb6b5764490d4fdb9c2615ecec011e6509fc5 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Sun, 28 Feb 2021 15:51:44 +0300
+Subject: [PATCH 078/127] Decompress only header in jsonzIteratorInit()
+
+---
+ src/backend/utils/adt/jsonb_util.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index dceec7ae5e..8949db763f 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -2972,7 +2972,7 @@ jsonbzInitFromDetoastIterator(JsonContainerData *jc, DetoastIterator iter)
+ 	if (!jsonb_partial_decompression)
+ 		PG_DETOAST_ITERATE(iter, iter->buf->capacity);
+ 	else
+-		PG_DETOAST_ITERATE(iter, Min(iter->buf->buf + 256, iter->buf->capacity));
++		PG_DETOAST_ITERATE(iter, Min(iter->buf->buf + offsetof(Jsonb, root.children), iter->buf->capacity));
+ 
+ 	jsonbzInitContainer(jc, cjb, VARSIZE_ANY_EXHDR(iter->buf->buf)); // cd->total_len - VARHDRSZ
+ #endif
+-- 
+2.43.0
+

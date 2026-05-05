@@ -1,0 +1,95 @@
+From 856dc9a96a2a5b996c1af8b60df37935b3907d7f Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Fri, 29 Jul 2016 13:22:03 +0300
+Subject: [PATCH 015/127] Hide JsonbIterator struct definition
+
+---
+ src/backend/utils/adt/jsonb_util.c | 30 ++++++++++++++++++++++++++++++
+ src/include/utils/jsonb.h          | 30 +-----------------------------
+ 2 files changed, 31 insertions(+), 29 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 8fe19e2a8d..e0e05fd47b 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -48,6 +48,36 @@ struct JsonbParseState
+ 	bool		skip_nulls;		/* Skip null object fields */
+ };
+ 
++struct JsonbIterator
++{
++	/* Container being iterated */
++	JsonbContainer *container;
++	uint32		nElems;			/* Number of elements in children array (will
++								 * be nPairs for objects) */
++	bool		isScalar;		/* Pseudo-array scalar value? */
++	JEntry	   *children;		/* JEntrys for child nodes */
++	/* Data proper.  This points to the beginning of the variable-length data */
++	char	   *dataProper;
++
++	/* Current item in buffer (up to nElems) */
++	int			curIndex;
++
++	/* Data offset corresponding to current item */
++	uint32		curDataOffset;
++
++	/*
++	 * If the container is an object, we want to return keys and values
++	 * alternately; so curDataOffset points to the current key, and
++	 * curValueOffset points to the current value.
++	 */
++	uint32		curValueOffset;
++
++	/* Private state */
++	JsonbIterState state;
++
++	struct JsonbIterator *parent;
++};
++
+ static void fillJsonbValue(JsonbContainer *container, int index,
+ 						   char *base_addr, uint32 offset,
+ 						   JsonbValue *result);
+diff --git a/src/include/utils/jsonb.h b/src/include/utils/jsonb.h
+index 93acf4d04f..d690e98c7f 100644
+--- a/src/include/utils/jsonb.h
++++ b/src/include/utils/jsonb.h
+@@ -339,35 +339,7 @@ typedef enum
+ 	JBI_OBJECT_VALUE
+ } JsonbIterState;
+ 
+-typedef struct JsonbIterator
+-{
+-	/* Container being iterated */
+-	JsonbContainer *container;
+-	uint32		nElems;			/* Number of elements in children array (will
+-								 * be nPairs for objects) */
+-	bool		isScalar;		/* Pseudo-array scalar value? */
+-	JEntry	   *children;		/* JEntrys for child nodes */
+-	/* Data proper.  This points to the beginning of the variable-length data */
+-	char	   *dataProper;
+-
+-	/* Current item in buffer (up to nElems) */
+-	int			curIndex;
+-
+-	/* Data offset corresponding to current item */
+-	uint32		curDataOffset;
+-
+-	/*
+-	 * If the container is an object, we want to return keys and values
+-	 * alternately; so curDataOffset points to the current key, and
+-	 * curValueOffset points to the current value.
+-	 */
+-	uint32		curValueOffset;
+-
+-	/* Private state */
+-	JsonbIterState state;
+-
+-	struct JsonbIterator *parent;
+-} JsonbIterator;
++typedef struct JsonbIterator JsonbIterator;
+ 
+ /* unlike with json categories, we need to treat json and jsonb differently */
+ typedef enum					/* type categories for datum_to_jsonb */
+-- 
+2.43.0
+

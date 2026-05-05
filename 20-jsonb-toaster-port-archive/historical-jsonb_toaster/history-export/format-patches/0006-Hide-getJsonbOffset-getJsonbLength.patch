@@ -1,0 +1,48 @@
+From 2b60f86b7e1f7d1dc0e1749bb513022d7ffe31bd Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Thu, 28 Jul 2016 16:57:54 +0300
+Subject: [PATCH 006/127] Hide getJsonbOffset(), getJsonbLength()
+
+---
+ src/backend/utils/adt/jsonb_util.c | 4 ++--
+ src/include/utils/jsonb.h          | 2 --
+ 2 files changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 5318eda9cf..9918280b48 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -132,7 +132,7 @@ JsonbValueToJsonb(JsonbValue *val)
+  * the variable-length-data part of its container.  The node is identified
+  * by index within the container's JEntry array.
+  */
+-uint32
++static uint32
+ getJsonbOffset(const JsonbContainer *jc, int index)
+ {
+ 	uint32		offset = 0;
+@@ -157,7 +157,7 @@ getJsonbOffset(const JsonbContainer *jc, int index)
+  * Get the length of the variable-length portion of a Jsonb node.
+  * The node is identified by index within the container's JEntry array.
+  */
+-uint32
++static uint32
+ getJsonbLength(const JsonbContainer *jc, int index)
+ {
+ 	uint32		off;
+diff --git a/src/include/utils/jsonb.h b/src/include/utils/jsonb.h
+index bae466b523..d92e5bc950 100644
+--- a/src/include/utils/jsonb.h
++++ b/src/include/utils/jsonb.h
+@@ -394,8 +394,6 @@ typedef enum					/* type categories for datum_to_jsonb */
+ } JsonbTypeCategory;
+ 
+ /* Support functions */
+-extern uint32 getJsonbOffset(const JsonbContainer *jc, int index);
+-extern uint32 getJsonbLength(const JsonbContainer *jc, int index);
+ extern int	compareJsonbContainers(JsonbContainer *a, JsonbContainer *b);
+ extern JsonbValue *findJsonbValueFromContainer(JsonbContainer *sheader,
+ 											   uint32 flags,
+-- 
+2.43.0
+

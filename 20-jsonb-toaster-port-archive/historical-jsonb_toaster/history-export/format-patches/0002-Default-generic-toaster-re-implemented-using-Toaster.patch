@@ -1,0 +1,4776 @@
+From 1bec3143762178789a899443bbbe14ada44a58a8 Mon Sep 17 00:00:00 2001
+From: Nikita Malakhov <n.malakhov@postgrespro.ru>
+Date: Fri, 22 Jul 2022 10:41:41 +0300
+Subject: [PATCH 002/127] Default (generic) toaster re-implemented using
+ Toaster API. Default Toaster could be replaced with custom toaster by SET
+ TOASTER clause in CREATE TABLE or ALTER TABLE expression
+
+Added src/backend/access/toast/README.toastapi
+
+0003_toaster_default patch
+---
+ contrib/amcheck/verify_heapam.c               |   4 +-
+ contrib/dummy_toaster/dummy_toaster--1.0.sql  |   1 +
+ contrib/dummy_toaster/dummy_toaster.c         | 112 ++-
+ .../dummy_toaster/expected/dummy_toaster.out  | 184 ++++-
+ contrib/dummy_toaster/sql/dummy_toaster.sql   |  58 +-
+ src/backend/access/Makefile                   |   2 +-
+ src/backend/access/brin/brin_tuple.c          |   4 +-
+ src/backend/access/common/Makefile            |   1 -
+ src/backend/access/common/detoast.c           | 622 +-------------
+ src/backend/access/common/indextuple.c        |   3 +-
+ src/backend/access/common/toast_compression.c |   2 +-
+ src/backend/access/common/toast_internals.c   | 448 ++++++----
+ src/backend/access/heap/heaptoast.c           | 227 ++----
+ src/backend/access/table/toast_helper.c       | 762 +++++++++++++++++-
+ src/backend/access/toast/Makefile             |  18 +
+ src/backend/access/toast/README.toastapi      | 432 ++++++++++
+ src/backend/access/toast/generic_toaster.c    | 150 ++++
+ src/backend/catalog/Makefile                  |   1 -
+ src/backend/catalog/pg_toaster.c              |  43 -
+ src/backend/catalog/toasting.c                | 211 ++++-
+ src/backend/commands/analyze.c                |   4 +-
+ src/backend/commands/cluster.c                |   1 +
+ src/backend/executor/tstoreReceiver.c         |   4 +-
+ src/backend/parser/gram.y                     |   2 +-
+ .../replication/logical/reorderbuffer.c       |   2 +-
+ src/backend/statistics/extended_stats.c       |   3 +-
+ src/backend/storage/large_object/inv_api.c    |   3 +-
+ src/backend/utils/adt/array_typanalyze.c      |   4 +-
+ src/backend/utils/adt/datum.c                 |   4 +-
+ src/backend/utils/adt/expandedrecord.c        |   3 +-
+ src/backend/utils/adt/rowtypes.c              |   4 +-
+ src/backend/utils/adt/varchar.c               |   3 +-
+ src/backend/utils/adt/varlena.c               |   3 +-
+ src/backend/utils/fmgr/fmgr.c                 |   3 +-
+ src/bin/psql/command.c                        |   2 +-
+ src/bin/psql/large_obj.c                      |  31 +-
+ src/bin/psql/large_obj.h                      |   2 +-
+ src/include/access/detoast.h                  |  58 +-
+ src/include/access/generic_toaster.h          |  43 +
+ src/include/access/heaptoast.h                |   1 +
+ src/include/access/tableam.h                  |   3 +
+ src/include/access/toast_helper.h             |  68 +-
+ src/include/access/toast_internals.h          |  34 +-
+ src/include/access/toasterapi.h               |  37 +-
+ src/include/access/tupmacs.h                  |   2 +-
+ src/include/catalog/pg_toaster.h              |   1 +
+ src/include/catalog/toasting.h                |  17 +-
+ src/include/postgres.h                        |   1 +
+ src/pl/plpgsql/src/pl_exec.c                  |   3 +-
+ src/test/regress/regress.c                    |   3 +-
+ 50 files changed, 2430 insertions(+), 1204 deletions(-)
+ create mode 100644 src/backend/access/toast/Makefile
+ create mode 100644 src/backend/access/toast/README.toastapi
+ create mode 100644 src/backend/access/toast/generic_toaster.c
+ delete mode 100644 src/backend/catalog/pg_toaster.c
+ create mode 100644 src/include/access/generic_toaster.h
+
+diff --git a/contrib/amcheck/verify_heapam.c b/contrib/amcheck/verify_heapam.c
+index d33f33f170..91a7d6bf2f 100644
+--- a/contrib/amcheck/verify_heapam.c
++++ b/contrib/amcheck/verify_heapam.c
+@@ -10,7 +10,7 @@
+  */
+ #include "postgres.h"
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/genam.h"
+ #include "access/heapam.h"
+ #include "access/heaptoast.h"
+@@ -24,6 +24,8 @@
+ #include "storage/procarray.h"
+ #include "utils/builtins.h"
+ #include "utils/fmgroids.h"
++#include "access/toast_helper.h"
++#include "catalog/toasting.h"
+ 
+ PG_FUNCTION_INFO_V1(verify_heapam);
+ 
+diff --git a/contrib/dummy_toaster/dummy_toaster--1.0.sql b/contrib/dummy_toaster/dummy_toaster--1.0.sql
+index e826c3d227..3ddb03295c 100644
+--- a/contrib/dummy_toaster/dummy_toaster--1.0.sql
++++ b/contrib/dummy_toaster/dummy_toaster--1.0.sql
+@@ -12,3 +12,4 @@ LANGUAGE C;
+ CREATE TOASTER dummy_toaster  HANDLER dummy_toaster_handler;
+ 
+ COMMENT ON TOASTER dummy_toaster IS 'dummy_toaster is a dummy toaster';
++
+diff --git a/contrib/dummy_toaster/dummy_toaster.c b/contrib/dummy_toaster/dummy_toaster.c
+index 0d261f6042..02f49052b7 100644
+--- a/contrib/dummy_toaster/dummy_toaster.c
++++ b/contrib/dummy_toaster/dummy_toaster.c
+@@ -1,7 +1,7 @@
+ /*-------------------------------------------------------------------------
+  *
+  * dummy_toaster.c
+- *		Dummy toaster for Toaster API.
++ *		Dummy toaster - sample toaster for Toaster API.
+  *
+  * Portions Copyright (c) 2016-2021, PostgreSQL Global Development Group
+  * Portions Copyright (c) 1990-1993, Regents of the University of California
+@@ -14,6 +14,26 @@
+ #include "postgres.h"
+ #include "fmgr.h"
+ #include "access/toasterapi.h"
++#include "access/heaptoast.h"
++#include "access/htup_details.h"
++#include "catalog/pg_toaster.h"
++#include "commands/defrem.h"
++#include "utils/builtins.h"
++#include "utils/syscache.h"
++#include "access/toast_compression.h"
++#include "access/xact.h"
++#include "catalog/binary_upgrade.h"
++#include "catalog/catalog.h"
++#include "catalog/dependency.h"
++#include "catalog/heap.h"
++#include "catalog/index.h"
++#include "catalog/namespace.h"
++#include "catalog/pg_am.h"
++#include "catalog/pg_namespace.h"
++#include "catalog/pg_opclass.h"
++#include "catalog/pg_type.h"
++#include "catalog/toasting.h"
++#include "miscadmin.h"
+ #include "nodes/makefuncs.h"
+ 
+ PG_MODULE_MAGIC;
+@@ -22,38 +42,79 @@ PG_FUNCTION_INFO_V1(dummy_toaster_handler);
+ #define MAX_DUMMY_CHUNK_SIZE 1024
+ 
+ /*
+- * Dummy Toaster is a sample custom toaster for developers to show Toaster API
+- * functionality and correct way to add new Toasters to PgSQL.
+- */
+-
+-
+-/*
+- * Dummy detoast function, does nothing
++ * Dummy Detoast function, receives single varatt_custom pointer,
++ * detoasts it to varlena.
++ *
+  */
+ static Datum
+-dummy_detoast(Relation toast_rel, Datum toast_ptr,
++dummy_detoast(Datum toast_ptr,
+ 			 int offset, int length)
+ {
++	struct varlena *attr = (struct varlena *) DatumGetPointer(toast_ptr);
+ 	struct varlena *result;
+-	result = palloc(0);
++
++	Assert(VARATT_IS_EXTERNAL(attr));
++	Assert(VARATT_IS_CUSTOM(attr));
++
++	result = palloc(VARATT_CUSTOM_GET_DATA_RAW_SIZE(attr));
++	SET_VARSIZE(result, VARATT_CUSTOM_GET_DATA_RAW_SIZE(attr));
++	memcpy(VARDATA(result), VARATT_CUSTOM_GET_DATA(attr),
++		   VARATT_CUSTOM_GET_DATA_RAW_SIZE(attr) - VARHDRSZ);
++
+ 	return PointerGetDatum(result);
+ }
+ 
+ /*
+- * Dummy Toast function, does nothing
++ * Dummy Toast function, receives varlena pointer, creates single varatt_custom
++ * varlena size is limited to 1024 bytes
+  */
+ static Datum
+ dummy_toast(Relation toast_rel, Oid toasterid,
+ 		   Datum value, Datum oldvalue,
+ 		   int max_inline_size,  int options)
+ {
++	struct varlena			*attr;
+ 	struct varlena			*result;
+-	result = palloc(0);
++	int	len;
++	attr = pg_detoast_datum((struct varlena*)DatumGetPointer(value));
++
++	if(VARSIZE_ANY_EXHDR(attr) > MAX_DUMMY_CHUNK_SIZE)
++	{
++		ereport(ERROR,
++				(errcode(ERRCODE_DATA_CORRUPTED),
++				 errmsg_internal("Data <%d> size exceeds MAX_DUMMY_CHUNK_SIZE <%d>",
++								 (int)VARSIZE_ANY_EXHDR(attr), MAX_DUMMY_CHUNK_SIZE)));
++
++	}
++
++	len = VARATT_CUSTOM_SIZE(VARSIZE_ANY_EXHDR(attr));
++
++	if (max_inline_size > 0 && len > max_inline_size)
++	{
++		ereport(ERROR,
++				(errcode(ERRCODE_DATA_CORRUPTED),
++				 errmsg_internal("Data <%d> size exceeds max inline size <%d>",
++								 len, max_inline_size)));
++	}
++
++	result = palloc(len);
++
++	SET_VARTAG_EXTERNAL(result, VARTAG_CUSTOM);
++	VARATT_CUSTOM_SET_DATA_RAW_SIZE(result, VARSIZE_ANY_EXHDR(attr) + VARHDRSZ);
++	VARATT_CUSTOM_SET_DATA_SIZE(result, len);
++	VARATT_CUSTOM_SET_TOASTERID(result, toasterid);
++
++	memcpy(VARATT_CUSTOM_GET_DATA(result), VARDATA_ANY(attr),
++		   VARSIZE_ANY_EXHDR(attr));
++
++	if ((char*)attr != DatumGetPointer(value))
++		pfree(attr);
++
+ 	return PointerGetDatum(result);
+ }
+ 
+ /*
+- * Dummy deltoast function, does nothing
++ * Dummy delete function
+  */
+ static void
+ dummy_delete(Datum value, bool is_speculative)
+@@ -61,29 +122,26 @@ dummy_delete(Datum value, bool is_speculative)
+ }
+ 
+ /*
+- * Dummy init function, does nothing
++ * Dummy Validate, always returns True
++ *
+  */
+-static void
+-dummy_toast_init(Relation rel, Datum reloptions, LOCKMODE lockmode,
+-				 bool check, Oid OIDOldToast)
++static bool
++dummy_toaster_validate(Oid typeoid, char storage, char compression,
++                                        Oid amoid, bool false_ok)
+ {
++	bool result = true;
++	return result;
+ }
+ 
+ /*
+  * Dummy validation function, always returns TRUE
+  */
+-static bool
+-dummy_toaster_validate(Oid typeoid,  char storage, char compression,
+-					 Oid amoid, bool false_ok)
++static void
++dummy_toast_init(Relation rel, Oid toastoid, Oid toastindexoid, Datum reloptions, LOCKMODE lockmode,
++						   bool check, Oid OIDOldToast)
+ {
+-	return true;
+ }
+ 
+-/*
+- * Dummy toaster handler.
+- * All Toaster functions declared in toasterapi.h and implemented in Custom
+- * Toasters must be assigned to TsrRoutine structure
+- */
+ Datum
+ dummy_toaster_handler(PG_FUNCTION_ARGS)
+ {
+@@ -95,7 +153,7 @@ dummy_toaster_handler(PG_FUNCTION_ARGS)
+ 	tsr->detoast = dummy_detoast;
+ 	tsr->deltoast = dummy_delete;
+ 	tsr->get_vtable = NULL;
+-	tsr->toastervalidate = NULL;
++	tsr->toastervalidate = dummy_toaster_validate;
+ 
+ 	PG_RETURN_POINTER(tsr);
+ }
+diff --git a/contrib/dummy_toaster/expected/dummy_toaster.out b/contrib/dummy_toaster/expected/dummy_toaster.out
+index 8c919a2ae5..e59439a316 100644
+--- a/contrib/dummy_toaster/expected/dummy_toaster.out
++++ b/contrib/dummy_toaster/expected/dummy_toaster.out
+@@ -4,19 +4,71 @@ CREATE TABLE tst_failed (
+ );
+ ERROR:  multiple TOASTER clauses not allowed
+ CREATE TABLE tst1 (
+-	t text TOASTER dummy_toaster
++	f text STORAGE plain,
++	t text STORAGE external TOASTER dummy_toaster,
++	l int
+ );
++SELECT  setseed(0);
++ setseed 
++---------
++ 
++(1 row)
++
++INSERT INTO tst1
++	SELECT repeat('a', 2000)::text as f, t.t as t, length(t.t) as l FROM
++		(SELECT
++			repeat(random()::text, (20+30*random())::int) as t
++		 FROM
++			generate_series(1, 32) as  i) as t;
++SELECT length(t), l, length(t) = l FROM tst1 ORDER BY 1, 3;
++ length |  l  | ?column? 
++--------+-----+----------
++    391 | 391 | t
++    414 | 414 | t
++    437 | 437 | t
++    442 | 442 | t
++    448 | 448 | t
++    450 | 450 | t
++    540 | 540 | t
++    540 | 540 | t
++    551 | 551 | t
++    558 | 558 | t
++    594 | 594 | t
++    612 | 612 | t
++    630 | 630 | t
++    646 | 646 | t
++    648 | 648 | t
++    648 | 648 | t
++    665 | 665 | t
++    666 | 666 | t
++    684 | 684 | t
++    702 | 702 | t
++    738 | 738 | t
++    738 | 738 | t
++    741 | 741 | t
++    756 | 756 | t
++    756 | 756 | t
++    774 | 774 | t
++    792 | 792 | t
++    798 | 798 | t
++    833 | 833 | t
++    836 | 836 | t
++    855 | 855 | t
++    882 | 882 | t
++(32 rows)
++
+ SELECT attnum, attname, atttypid, attstorage, tsrname
+ 	FROM pg_attribute, pg_toaster t
+ 	WHERE attrelid = 'tst1'::regclass and attnum>0 and t.oid = atttoaster
+ 	ORDER BY attnum;
+  attnum | attname | atttypid | attstorage |    tsrname    
+ --------+---------+----------+------------+---------------
+-      1 | t       |       25 | x          | dummy_toaster
+-(1 row)
++      1 | f       |       25 | p          | deftoaster
++      2 | t       |       25 | e          | dummy_toaster
++(2 rows)
+ 
+ CREATE TABLE tst2 (
+-	t	text
++	t text
+ );
+ SELECT attnum, attname, atttypid, attstorage, tsrname
+ 	FROM pg_attribute, pg_toaster t
+@@ -37,15 +89,117 @@ SELECT attnum, attname, atttypid, attstorage, tsrname
+       1 | t       |       25 | x          | dummy_toaster
+ (1 row)
+ 
+-\d+ tst1
+-                                          Table "public.tst1"
+- Column | Type | Collation | Nullable | Default | Storage  |    Toaster    | Stats target | Description 
+---------+------+-----------+----------+---------+----------+---------------+--------------+-------------
+- t      | text |           |          |         | extended | dummy_toaster |              | 
+-
+-\d+ tst2
+-                                          Table "public.tst2"
+- Column | Type | Collation | Nullable | Default | Storage  |    Toaster    | Stats target | Description 
+---------+------+-----------+----------+---------+----------+---------------+--------------+-------------
+- t      | text |           |          |         | extended | dummy_toaster |              | 
++CREATE TABLE tst3 (
++	f text STORAGE external TOASTER deftoaster,
++	t text STORAGE external TOASTER dummy_toaster,
++	l int
++);
++alter table tst3 add id serial;
++INSERT INTO tst3
++	SELECT repeat('a', 2000)::text as f, t.t as t, length(t.t) as l FROM
++		(SELECT
++			repeat(random()::text, (20+30*random())::int) as t
++		 FROM
++			generate_series(1, 32) as  i) as t;
++SELECT length(t), l, length(t) = l FROM tst1 ORDER BY 1, 3;
++ length |  l  | ?column? 
++--------+-----+----------
++    391 | 391 | t
++    414 | 414 | t
++    437 | 437 | t
++    442 | 442 | t
++    448 | 448 | t
++    450 | 450 | t
++    540 | 540 | t
++    540 | 540 | t
++    551 | 551 | t
++    558 | 558 | t
++    594 | 594 | t
++    612 | 612 | t
++    630 | 630 | t
++    646 | 646 | t
++    648 | 648 | t
++    648 | 648 | t
++    665 | 665 | t
++    666 | 666 | t
++    684 | 684 | t
++    702 | 702 | t
++    738 | 738 | t
++    738 | 738 | t
++    741 | 741 | t
++    756 | 756 | t
++    756 | 756 | t
++    774 | 774 | t
++    792 | 792 | t
++    798 | 798 | t
++    833 | 833 | t
++    836 | 836 | t
++    855 | 855 | t
++    882 | 882 | t
++(32 rows)
++
++SELECT attnum, attname, atttypid, attstorage, tsrname
++	FROM pg_attribute, pg_toaster t
++	WHERE attrelid = 'tst3'::regclass and attnum>0 and t.oid = atttoaster
++	ORDER BY attnum;
++ attnum | attname | atttypid | attstorage |    tsrname    
++--------+---------+----------+------------+---------------
++      1 | f       |       25 | e          | deftoaster
++      2 | t       |       25 | e          | dummy_toaster
++(2 rows)
++
++update tst3 set f = repeat('b', 2000)::text;
++update tst3 set t = repeat('c', 2000)::text;
++ERROR:  Data <2000> size exceeds MAX_DUMMY_CHUNK_SIZE <1024>
++ALTER TABLE tst3 ALTER COLUMN f SET TOASTER dummy_toaster;
++update tst3 set f = repeat('d', 2000)::text;
++ERROR:  Data <2000> size exceeds MAX_DUMMY_CHUNK_SIZE <1024>
++ALTER TABLE tst3 ALTER COLUMN t SET TOASTER deftoaster;
++update tst3 set t = repeat('e', 2000)::text;
++SELECT l, left(f,20), left(t,20) FROM tst3 ORDER BY 1, 3;
++  l  |         left         |         left         
++-----+----------------------+----------------------
++ 378 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 396 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 414 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 456 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 468 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 468 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 494 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 504 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 522 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 528 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 540 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 558 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 558 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 594 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 594 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 608 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 627 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 646 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 648 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 665 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 666 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 702 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 703 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 720 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 741 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 760 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 760 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 774 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 798 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 810 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 810 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++ 817 | bbbbbbbbbbbbbbbbbbbb | eeeeeeeeeeeeeeeeeeee
++(32 rows)
++
++SELECT attnum, attname, atttypid, attstorage, tsrname
++	FROM pg_attribute, pg_toaster t
++	WHERE attrelid = 'tst3'::regclass and attnum>0 and t.oid = atttoaster
++	ORDER BY attnum;
++ attnum | attname | atttypid | attstorage |    tsrname    
++--------+---------+----------+------------+---------------
++      1 | f       |       25 | e          | dummy_toaster
++      2 | t       |       25 | e          | deftoaster
++(2 rows)
+ 
+diff --git a/contrib/dummy_toaster/sql/dummy_toaster.sql b/contrib/dummy_toaster/sql/dummy_toaster.sql
+index 3b1cb612c1..7e34ea2e4a 100644
+--- a/contrib/dummy_toaster/sql/dummy_toaster.sql
++++ b/contrib/dummy_toaster/sql/dummy_toaster.sql
+@@ -1,12 +1,22 @@
+ CREATE EXTENSION dummy_toaster;
+-
+ CREATE TABLE tst_failed (
+ 	t text TOASTER dummy_toaster TOASTER dummy_toaster
+ );
+ 
+ CREATE TABLE tst1 (
+-	t text TOASTER dummy_toaster
++	f text STORAGE plain,
++	t text STORAGE external TOASTER dummy_toaster,
++	l int
+ );
++SELECT  setseed(0);
++
++INSERT INTO tst1
++	SELECT repeat('a', 2000)::text as f, t.t as t, length(t.t) as l FROM
++		(SELECT
++			repeat(random()::text, (20+30*random())::int) as t
++		 FROM
++			generate_series(1, 32) as  i) as t;
++SELECT length(t), l, length(t) = l FROM tst1 ORDER BY 1, 3;
+ 
+ SELECT attnum, attname, atttypid, attstorage, tsrname
+ 	FROM pg_attribute, pg_toaster t
+@@ -14,7 +24,7 @@ SELECT attnum, attname, atttypid, attstorage, tsrname
+ 	ORDER BY attnum;
+ 
+ CREATE TABLE tst2 (
+-	t	text
++	t text
+ );
+ 
+ SELECT attnum, attname, atttypid, attstorage, tsrname
+@@ -29,5 +39,43 @@ SELECT attnum, attname, atttypid, attstorage, tsrname
+ 	WHERE attrelid = 'tst2'::regclass and attnum>0 and t.oid = atttoaster
+ 	ORDER BY attnum;
+ 
+-\d+ tst1
+-\d+ tst2
++CREATE TABLE tst3 (
++	f text STORAGE external TOASTER deftoaster,
++	t text STORAGE external TOASTER dummy_toaster,
++	l int
++);
++
++alter table tst3 add id serial;
++
++INSERT INTO tst3
++	SELECT repeat('a', 2000)::text as f, t.t as t, length(t.t) as l FROM
++		(SELECT
++			repeat(random()::text, (20+30*random())::int) as t
++		 FROM
++			generate_series(1, 32) as  i) as t;
++SELECT length(t), l, length(t) = l FROM tst1 ORDER BY 1, 3;
++
++SELECT attnum, attname, atttypid, attstorage, tsrname
++	FROM pg_attribute, pg_toaster t
++	WHERE attrelid = 'tst3'::regclass and attnum>0 and t.oid = atttoaster
++	ORDER BY attnum;
++
++update tst3 set f = repeat('b', 2000)::text;
++
++update tst3 set t = repeat('c', 2000)::text;
++
++ALTER TABLE tst3 ALTER COLUMN f SET TOASTER dummy_toaster;
++
++update tst3 set f = repeat('d', 2000)::text;
++
++ALTER TABLE tst3 ALTER COLUMN t SET TOASTER deftoaster;
++
++update tst3 set t = repeat('e', 2000)::text;
++
++SELECT l, left(f,20), left(t,20) FROM tst3 ORDER BY 1, 3;
++
++SELECT attnum, attname, atttypid, attstorage, tsrname
++	FROM pg_attribute, pg_toaster t
++	WHERE attrelid = 'tst3'::regclass and attnum>0 and t.oid = atttoaster
++	ORDER BY attnum;
++
+diff --git a/src/backend/access/Makefile b/src/backend/access/Makefile
+index 0880e0a8bb..a7c59d9e57 100644
+--- a/src/backend/access/Makefile
++++ b/src/backend/access/Makefile
+@@ -9,6 +9,6 @@ top_builddir = ../../..
+ include $(top_builddir)/src/Makefile.global
+ 
+ SUBDIRS	    = brin common gin gist hash heap index nbtree rmgrdesc spgist \
+-			  table tablesample transam
++			  table tablesample toast transam
+ 
+ include $(top_srcdir)/src/backend/common.mk
+diff --git a/src/backend/access/brin/brin_tuple.c b/src/backend/access/brin/brin_tuple.c
+index c0e2dbd23b..1d88ff71be 100644
+--- a/src/backend/access/brin/brin_tuple.c
++++ b/src/backend/access/brin/brin_tuple.c
+@@ -32,7 +32,7 @@
+ #include "postgres.h"
+ 
+ #include "access/brin_tuple.h"
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/heaptoast.h"
+ #include "access/htup_details.h"
+ #include "access/toast_internals.h"
+@@ -40,7 +40,7 @@
+ #include "access/tupmacs.h"
+ #include "utils/datum.h"
+ #include "utils/memutils.h"
+-
++#include "access/toast_helper.h"
+ 
+ /*
+  * This enables de-toasting of index entries.  Needed until VACUUM is
+diff --git a/src/backend/access/common/Makefile b/src/backend/access/common/Makefile
+index b9aff0ccfd..47890d9e46 100644
+--- a/src/backend/access/common/Makefile
++++ b/src/backend/access/common/Makefile
+@@ -15,7 +15,6 @@ include $(top_builddir)/src/Makefile.global
+ OBJS = \
+ 	attmap.o \
+ 	bufmask.o \
+-	detoast.o \
+ 	heaptuple.o \
+ 	indextuple.o \
+ 	printsimple.o \
+diff --git a/src/backend/access/common/detoast.c b/src/backend/access/common/detoast.c
+index 92c9c658d3..aff8042166 100644
+--- a/src/backend/access/common/detoast.c
++++ b/src/backend/access/common/detoast.c
+@@ -21,626 +21,14 @@
+ #include "common/pg_lzcompress.h"
+ #include "utils/expandeddatum.h"
+ #include "utils/rel.h"
+-
++#include "access/toasterapi.h"
++/*
+ static struct varlena *toast_fetch_datum(struct varlena *attr);
+ static struct varlena *toast_fetch_datum_slice(struct varlena *attr,
+ 											   int32 sliceoffset,
+-											   int32 slicelength);
++											   int32 slicelength);*/
++/*
+ static struct varlena *toast_decompress_datum(struct varlena *attr);
+ static struct varlena *toast_decompress_datum_slice(struct varlena *attr, int32 slicelength);
++*/
+ 
+-/* ----------
+- * detoast_external_attr -
+- *
+- *	Public entry point to get back a toasted value from
+- *	external source (possibly still in compressed format).
+- *
+- * This will return a datum that contains all the data internally, ie, not
+- * relying on external storage or memory, but it can still be compressed or
+- * have a short header.  Note some callers assume that if the input is an
+- * EXTERNAL datum, the result will be a pfree'able chunk.
+- * ----------
+- */
+-struct varlena *
+-detoast_external_attr(struct varlena *attr)
+-{
+-	struct varlena *result;
+-
+-	if (VARATT_IS_EXTERNAL_ONDISK(attr))
+-	{
+-		/*
+-		 * This is an external stored plain value
+-		 */
+-		result = toast_fetch_datum(attr);
+-	}
+-	else if (VARATT_IS_EXTERNAL_INDIRECT(attr))
+-	{
+-		/*
+-		 * This is an indirect pointer --- dereference it
+-		 */
+-		struct varatt_indirect redirect;
+-
+-		VARATT_EXTERNAL_GET_POINTER(redirect, attr);
+-		attr = (struct varlena *) redirect.pointer;
+-
+-		/* nested indirect Datums aren't allowed */
+-		Assert(!VARATT_IS_EXTERNAL_INDIRECT(attr));
+-
+-		/* recurse if value is still external in some other way */
+-		if (VARATT_IS_EXTERNAL(attr))
+-			return detoast_external_attr(attr);
+-
+-		/*
+-		 * Copy into the caller's memory context, in case caller tries to
+-		 * pfree the result.
+-		 */
+-		result = (struct varlena *) palloc(VARSIZE_ANY(attr));
+-		memcpy(result, attr, VARSIZE_ANY(attr));
+-	}
+-	else if (VARATT_IS_EXTERNAL_EXPANDED(attr))
+-	{
+-		/*
+-		 * This is an expanded-object pointer --- get flat format
+-		 */
+-		ExpandedObjectHeader *eoh;
+-		Size		resultsize;
+-
+-		eoh = DatumGetEOHP(PointerGetDatum(attr));
+-		resultsize = EOH_get_flat_size(eoh);
+-		result = (struct varlena *) palloc(resultsize);
+-		EOH_flatten_into(eoh, (void *) result, resultsize);
+-	}
+-	else
+-	{
+-		/*
+-		 * This is a plain value inside of the main tuple - why am I called?
+-		 */
+-		result = attr;
+-	}
+-
+-	return result;
+-}
+-
+-
+-/* ----------
+- * detoast_attr -
+- *
+- *	Public entry point to get back a toasted value from compression
+- *	or external storage.  The result is always non-extended varlena form.
+- *
+- * Note some callers assume that if the input is an EXTERNAL or COMPRESSED
+- * datum, the result will be a pfree'able chunk.
+- * ----------
+- */
+-struct varlena *
+-detoast_attr(struct varlena *attr)
+-{
+-	if (VARATT_IS_EXTERNAL_ONDISK(attr))
+-	{
+-		/*
+-		 * This is an externally stored datum --- fetch it back from there
+-		 */
+-		attr = toast_fetch_datum(attr);
+-		/* If it's compressed, decompress it */
+-		if (VARATT_IS_COMPRESSED(attr))
+-		{
+-			struct varlena *tmp = attr;
+-
+-			attr = toast_decompress_datum(tmp);
+-			pfree(tmp);
+-		}
+-	}
+-	else if (VARATT_IS_EXTERNAL_INDIRECT(attr))
+-	{
+-		/*
+-		 * This is an indirect pointer --- dereference it
+-		 */
+-		struct varatt_indirect redirect;
+-
+-		VARATT_EXTERNAL_GET_POINTER(redirect, attr);
+-		attr = (struct varlena *) redirect.pointer;
+-
+-		/* nested indirect Datums aren't allowed */
+-		Assert(!VARATT_IS_EXTERNAL_INDIRECT(attr));
+-
+-		/* recurse in case value is still extended in some other way */
+-		attr = detoast_attr(attr);
+-
+-		/* if it isn't, we'd better copy it */
+-		if (attr == (struct varlena *) redirect.pointer)
+-		{
+-			struct varlena *result;
+-
+-			result = (struct varlena *) palloc(VARSIZE_ANY(attr));
+-			memcpy(result, attr, VARSIZE_ANY(attr));
+-			attr = result;
+-		}
+-	}
+-	else if (VARATT_IS_EXTERNAL_EXPANDED(attr))
+-	{
+-		/*
+-		 * This is an expanded-object pointer --- get flat format
+-		 */
+-		attr = detoast_external_attr(attr);
+-		/* flatteners are not allowed to produce compressed/short output */
+-		Assert(!VARATT_IS_EXTENDED(attr));
+-	}
+-	else if (VARATT_IS_COMPRESSED(attr))
+-	{
+-		/*
+-		 * This is a compressed value inside of the main tuple
+-		 */
+-		attr = toast_decompress_datum(attr);
+-	}
+-	else if (VARATT_IS_SHORT(attr))
+-	{
+-		/*
+-		 * This is a short-header varlena --- convert to 4-byte header format
+-		 */
+-		Size		data_size = VARSIZE_SHORT(attr) - VARHDRSZ_SHORT;
+-		Size		new_size = data_size + VARHDRSZ;
+-		struct varlena *new_attr;
+-
+-		new_attr = (struct varlena *) palloc(new_size);
+-		SET_VARSIZE(new_attr, new_size);
+-		memcpy(VARDATA(new_attr), VARDATA_SHORT(attr), data_size);
+-		attr = new_attr;
+-	}
+-
+-	return attr;
+-}
+-
+-
+-/* ----------
+- * detoast_attr_slice -
+- *
+- *		Public entry point to get back part of a toasted value
+- *		from compression or external storage.
+- *
+- * sliceoffset is where to start (zero or more)
+- * If slicelength < 0, return everything beyond sliceoffset
+- * ----------
+- */
+-struct varlena *
+-detoast_attr_slice(struct varlena *attr,
+-				   int32 sliceoffset, int32 slicelength)
+-{
+-	struct varlena *preslice;
+-	struct varlena *result;
+-	char	   *attrdata;
+-	int32		slicelimit;
+-	int32		attrsize;
+-
+-	if (sliceoffset < 0)
+-		elog(ERROR, "invalid sliceoffset: %d", sliceoffset);
+-
+-	/*
+-	 * Compute slicelimit = offset + length, or -1 if we must fetch all of the
+-	 * value.  In case of integer overflow, we must fetch all.
+-	 */
+-	if (slicelength < 0)
+-		slicelimit = -1;
+-	else if (pg_add_s32_overflow(sliceoffset, slicelength, &slicelimit))
+-		slicelength = slicelimit = -1;
+-
+-	if (VARATT_IS_EXTERNAL_ONDISK(attr))
+-	{
+-		struct varatt_external toast_pointer;
+-
+-		VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
+-
+-		/* fast path for non-compressed external datums */
+-		if (!VARATT_EXTERNAL_IS_COMPRESSED(toast_pointer))
+-			return toast_fetch_datum_slice(attr, sliceoffset, slicelength);
+-
+-		/*
+-		 * For compressed values, we need to fetch enough slices to decompress
+-		 * at least the requested part (when a prefix is requested).
+-		 * Otherwise, just fetch all slices.
+-		 */
+-		if (slicelimit >= 0)
+-		{
+-			int32		max_size = VARATT_EXTERNAL_GET_EXTSIZE(toast_pointer);
+-
+-			/*
+-			 * Determine maximum amount of compressed data needed for a prefix
+-			 * of a given length (after decompression).
+-			 *
+-			 * At least for now, if it's LZ4 data, we'll have to fetch the
+-			 * whole thing, because there doesn't seem to be an API call to
+-			 * determine how much compressed data we need to be sure of being
+-			 * able to decompress the required slice.
+-			 */
+-			if (VARATT_EXTERNAL_GET_COMPRESS_METHOD(toast_pointer) ==
+-				TOAST_PGLZ_COMPRESSION_ID)
+-				max_size = pglz_maximum_compressed_size(slicelimit, max_size);
+-
+-			/*
+-			 * Fetch enough compressed slices (compressed marker will get set
+-			 * automatically).
+-			 */
+-			preslice = toast_fetch_datum_slice(attr, 0, max_size);
+-		}
+-		else
+-			preslice = toast_fetch_datum(attr);
+-	}
+-	else if (VARATT_IS_EXTERNAL_INDIRECT(attr))
+-	{
+-		struct varatt_indirect redirect;
+-
+-		VARATT_EXTERNAL_GET_POINTER(redirect, attr);
+-
+-		/* nested indirect Datums aren't allowed */
+-		Assert(!VARATT_IS_EXTERNAL_INDIRECT(redirect.pointer));
+-
+-		return detoast_attr_slice(redirect.pointer,
+-								  sliceoffset, slicelength);
+-	}
+-	else if (VARATT_IS_EXTERNAL_EXPANDED(attr))
+-	{
+-		/* pass it off to detoast_external_attr to flatten */
+-		preslice = detoast_external_attr(attr);
+-	}
+-	else
+-		preslice = attr;
+-
+-	Assert(!VARATT_IS_EXTERNAL(preslice));
+-
+-	if (VARATT_IS_COMPRESSED(preslice))
+-	{
+-		struct varlena *tmp = preslice;
+-
+-		/* Decompress enough to encompass the slice and the offset */
+-		if (slicelimit >= 0)
+-			preslice = toast_decompress_datum_slice(tmp, slicelimit);
+-		else
+-			preslice = toast_decompress_datum(tmp);
+-
+-		if (tmp != attr)
+-			pfree(tmp);
+-	}
+-
+-	if (VARATT_IS_SHORT(preslice))
+-	{
+-		attrdata = VARDATA_SHORT(preslice);
+-		attrsize = VARSIZE_SHORT(preslice) - VARHDRSZ_SHORT;
+-	}
+-	else
+-	{
+-		attrdata = VARDATA(preslice);
+-		attrsize = VARSIZE(preslice) - VARHDRSZ;
+-	}
+-
+-	/* slicing of datum for compressed cases and plain value */
+-
+-	if (sliceoffset >= attrsize)
+-	{
+-		sliceoffset = 0;
+-		slicelength = 0;
+-	}
+-	else if (slicelength < 0 || slicelimit > attrsize)
+-		slicelength = attrsize - sliceoffset;
+-
+-	result = (struct varlena *) palloc(slicelength + VARHDRSZ);
+-	SET_VARSIZE(result, slicelength + VARHDRSZ);
+-
+-	memcpy(VARDATA(result), attrdata + sliceoffset, slicelength);
+-
+-	if (preslice != attr)
+-		pfree(preslice);
+-
+-	return result;
+-}
+-
+-/* ----------
+- * toast_fetch_datum -
+- *
+- *	Reconstruct an in memory Datum from the chunks saved
+- *	in the toast relation
+- * ----------
+- */
+-static struct varlena *
+-toast_fetch_datum(struct varlena *attr)
+-{
+-	Relation	toastrel;
+-	struct varlena *result;
+-	struct varatt_external toast_pointer;
+-	int32		attrsize;
+-
+-	if (!VARATT_IS_EXTERNAL_ONDISK(attr))
+-		elog(ERROR, "toast_fetch_datum shouldn't be called for non-ondisk datums");
+-
+-	/* Must copy to access aligned fields */
+-	VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
+-
+-	attrsize = VARATT_EXTERNAL_GET_EXTSIZE(toast_pointer);
+-
+-	result = (struct varlena *) palloc(attrsize + VARHDRSZ);
+-
+-	if (VARATT_EXTERNAL_IS_COMPRESSED(toast_pointer))
+-		SET_VARSIZE_COMPRESSED(result, attrsize + VARHDRSZ);
+-	else
+-		SET_VARSIZE(result, attrsize + VARHDRSZ);
+-
+-	if (attrsize == 0)
+-		return result;			/* Probably shouldn't happen, but just in
+-								 * case. */
+-
+-	/*
+-	 * Open the toast relation and its indexes
+-	 */
+-	toastrel = table_open(toast_pointer.va_toastrelid, AccessShareLock);
+-
+-	/* Fetch all chunks */
+-	table_relation_fetch_toast_slice(toastrel, toast_pointer.va_valueid,
+-									 attrsize, 0, attrsize, result);
+-
+-	/* Close toast table */
+-	table_close(toastrel, AccessShareLock);
+-
+-	return result;
+-}
+-
+-/* ----------
+- * toast_fetch_datum_slice -
+- *
+- *	Reconstruct a segment of a Datum from the chunks saved
+- *	in the toast relation
+- *
+- *	Note that this function supports non-compressed external datums
+- *	and compressed external datums (in which case the requested slice
+- *	has to be a prefix, i.e. sliceoffset has to be 0).
+- * ----------
+- */
+-static struct varlena *
+-toast_fetch_datum_slice(struct varlena *attr, int32 sliceoffset,
+-						int32 slicelength)
+-{
+-	Relation	toastrel;
+-	struct varlena *result;
+-	struct varatt_external toast_pointer;
+-	int32		attrsize;
+-
+-	if (!VARATT_IS_EXTERNAL_ONDISK(attr))
+-		elog(ERROR, "toast_fetch_datum_slice shouldn't be called for non-ondisk datums");
+-
+-	/* Must copy to access aligned fields */
+-	VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
+-
+-	/*
+-	 * It's nonsense to fetch slices of a compressed datum unless when it's a
+-	 * prefix -- this isn't lo_* we can't return a compressed datum which is
+-	 * meaningful to toast later.
+-	 */
+-	Assert(!VARATT_EXTERNAL_IS_COMPRESSED(toast_pointer) || 0 == sliceoffset);
+-
+-	attrsize = VARATT_EXTERNAL_GET_EXTSIZE(toast_pointer);
+-
+-	if (sliceoffset >= attrsize)
+-	{
+-		sliceoffset = 0;
+-		slicelength = 0;
+-	}
+-
+-	/*
+-	 * When fetching a prefix of a compressed external datum, account for the
+-	 * space required by va_tcinfo, which is stored at the beginning as an
+-	 * int32 value.
+-	 */
+-	if (VARATT_EXTERNAL_IS_COMPRESSED(toast_pointer) && slicelength > 0)
+-		slicelength = slicelength + sizeof(int32);
+-
+-	/*
+-	 * Adjust length request if needed.  (Note: our sole caller,
+-	 * detoast_attr_slice, protects us against sliceoffset + slicelength
+-	 * overflowing.)
+-	 */
+-	if (((sliceoffset + slicelength) > attrsize) || slicelength < 0)
+-		slicelength = attrsize - sliceoffset;
+-
+-	result = (struct varlena *) palloc(slicelength + VARHDRSZ);
+-
+-	if (VARATT_EXTERNAL_IS_COMPRESSED(toast_pointer))
+-		SET_VARSIZE_COMPRESSED(result, slicelength + VARHDRSZ);
+-	else
+-		SET_VARSIZE(result, slicelength + VARHDRSZ);
+-
+-	if (slicelength == 0)
+-		return result;			/* Can save a lot of work at this point! */
+-
+-	/* Open the toast relation */
+-	toastrel = table_open(toast_pointer.va_toastrelid, AccessShareLock);
+-
+-	/* Fetch all chunks */
+-	table_relation_fetch_toast_slice(toastrel, toast_pointer.va_valueid,
+-									 attrsize, sliceoffset, slicelength,
+-									 result);
+-
+-	/* Close toast table */
+-	table_close(toastrel, AccessShareLock);
+-
+-	return result;
+-}
+-
+-/* ----------
+- * toast_decompress_datum -
+- *
+- * Decompress a compressed version of a varlena datum
+- */
+-static struct varlena *
+-toast_decompress_datum(struct varlena *attr)
+-{
+-	ToastCompressionId cmid;
+-
+-	Assert(VARATT_IS_COMPRESSED(attr));
+-
+-	/*
+-	 * Fetch the compression method id stored in the compression header and
+-	 * decompress the data using the appropriate decompression routine.
+-	 */
+-	cmid = TOAST_COMPRESS_METHOD(attr);
+-	switch (cmid)
+-	{
+-		case TOAST_PGLZ_COMPRESSION_ID:
+-			return pglz_decompress_datum(attr);
+-		case TOAST_LZ4_COMPRESSION_ID:
+-			return lz4_decompress_datum(attr);
+-		default:
+-			elog(ERROR, "invalid compression method id %d", cmid);
+-			return NULL;		/* keep compiler quiet */
+-	}
+-}
+-
+-
+-/* ----------
+- * toast_decompress_datum_slice -
+- *
+- * Decompress the front of a compressed version of a varlena datum.
+- * offset handling happens in detoast_attr_slice.
+- * Here we just decompress a slice from the front.
+- */
+-static struct varlena *
+-toast_decompress_datum_slice(struct varlena *attr, int32 slicelength)
+-{
+-	ToastCompressionId cmid;
+-
+-	Assert(VARATT_IS_COMPRESSED(attr));
+-
+-	/*
+-	 * Some callers may pass a slicelength that's more than the actual
+-	 * decompressed size.  If so, just decompress normally.  This avoids
+-	 * possibly allocating a larger-than-necessary result object, and may be
+-	 * faster and/or more robust as well.  Notably, some versions of liblz4
+-	 * have been seen to give wrong results if passed an output size that is
+-	 * more than the data's true decompressed size.
+-	 */
+-	if ((uint32) slicelength >= TOAST_COMPRESS_EXTSIZE(attr))
+-		return toast_decompress_datum(attr);
+-
+-	/*
+-	 * Fetch the compression method id stored in the compression header and
+-	 * decompress the data slice using the appropriate decompression routine.
+-	 */
+-	cmid = TOAST_COMPRESS_METHOD(attr);
+-	switch (cmid)
+-	{
+-		case TOAST_PGLZ_COMPRESSION_ID:
+-			return pglz_decompress_datum_slice(attr, slicelength);
+-		case TOAST_LZ4_COMPRESSION_ID:
+-			return lz4_decompress_datum_slice(attr, slicelength);
+-		default:
+-			elog(ERROR, "invalid compression method id %d", cmid);
+-			return NULL;		/* keep compiler quiet */
+-	}
+-}
+-
+-/* ----------
+- * toast_raw_datum_size -
+- *
+- *	Return the raw (detoasted) size of a varlena datum
+- *	(including the VARHDRSZ header)
+- * ----------
+- */
+-Size
+-toast_raw_datum_size(Datum value)
+-{
+-	struct varlena *attr = (struct varlena *) DatumGetPointer(value);
+-	Size		result;
+-
+-	if (VARATT_IS_EXTERNAL_ONDISK(attr))
+-	{
+-		/* va_rawsize is the size of the original datum -- including header */
+-		struct varatt_external toast_pointer;
+-
+-		VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
+-		result = toast_pointer.va_rawsize;
+-	}
+-	else if (VARATT_IS_EXTERNAL_INDIRECT(attr))
+-	{
+-		struct varatt_indirect toast_pointer;
+-
+-		VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
+-
+-		/* nested indirect Datums aren't allowed */
+-		Assert(!VARATT_IS_EXTERNAL_INDIRECT(toast_pointer.pointer));
+-
+-		return toast_raw_datum_size(PointerGetDatum(toast_pointer.pointer));
+-	}
+-	else if (VARATT_IS_EXTERNAL_EXPANDED(attr))
+-	{
+-		result = EOH_get_flat_size(DatumGetEOHP(value));
+-	}
+-	else if (VARATT_IS_COMPRESSED(attr))
+-	{
+-		/* here, va_rawsize is just the payload size */
+-		result = VARDATA_COMPRESSED_GET_EXTSIZE(attr) + VARHDRSZ;
+-	}
+-	else if (VARATT_IS_SHORT(attr))
+-	{
+-		/*
+-		 * we have to normalize the header length to VARHDRSZ or else the
+-		 * callers of this function will be confused.
+-		 */
+-		result = VARSIZE_SHORT(attr) - VARHDRSZ_SHORT + VARHDRSZ;
+-	}
+-	else
+-	{
+-		/* plain untoasted datum */
+-		result = VARSIZE(attr);
+-	}
+-	return result;
+-}
+-
+-/* ----------
+- * toast_datum_size
+- *
+- *	Return the physical storage size (possibly compressed) of a varlena datum
+- * ----------
+- */
+-Size
+-toast_datum_size(Datum value)
+-{
+-	struct varlena *attr = (struct varlena *) DatumGetPointer(value);
+-	Size		result;
+-
+-	if (VARATT_IS_EXTERNAL_ONDISK(attr))
+-	{
+-		/*
+-		 * Attribute is stored externally - return the extsize whether
+-		 * compressed or not.  We do not count the size of the toast pointer
+-		 * ... should we?
+-		 */
+-		struct varatt_external toast_pointer;
+-
+-		VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
+-		result = VARATT_EXTERNAL_GET_EXTSIZE(toast_pointer);
+-	}
+-	else if (VARATT_IS_EXTERNAL_INDIRECT(attr))
+-	{
+-		struct varatt_indirect toast_pointer;
+-
+-		VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
+-
+-		/* nested indirect Datums aren't allowed */
+-		Assert(!VARATT_IS_EXTERNAL_INDIRECT(attr));
+-
+-		return toast_datum_size(PointerGetDatum(toast_pointer.pointer));
+-	}
+-	else if (VARATT_IS_EXTERNAL_EXPANDED(attr))
+-	{
+-		result = EOH_get_flat_size(DatumGetEOHP(value));
+-	}
+-	else if (VARATT_IS_SHORT(attr))
+-	{
+-		result = VARSIZE_SHORT(attr);
+-	}
+-	else
+-	{
+-		/*
+-		 * Attribute is stored inline either compressed or not, just calculate
+-		 * the size of the datum in either case.
+-		 */
+-		result = VARSIZE(attr);
+-	}
+-	return result;
+-}
+diff --git a/src/backend/access/common/indextuple.c b/src/backend/access/common/indextuple.c
+index c0bad3cd95..2d9401f00f 100644
+--- a/src/backend/access/common/indextuple.c
++++ b/src/backend/access/common/indextuple.c
+@@ -16,11 +16,12 @@
+ 
+ #include "postgres.h"
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/heaptoast.h"
+ #include "access/htup_details.h"
+ #include "access/itup.h"
+ #include "access/toast_internals.h"
++#include "access/toast_helper.h"
+ 
+ /*
+  * This enables de-toasting of index entries.  Needed until VACUUM is
+diff --git a/src/backend/access/common/toast_compression.c b/src/backend/access/common/toast_compression.c
+index f90f9f11e3..69ede55af0 100644
+--- a/src/backend/access/common/toast_compression.c
++++ b/src/backend/access/common/toast_compression.c
+@@ -17,7 +17,7 @@
+ #include <lz4.h>
+ #endif
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/toast_compression.h"
+ #include "common/pg_lzcompress.h"
+ #include "fmgr.h"
+diff --git a/src/backend/access/common/toast_internals.c b/src/backend/access/common/toast_internals.c
+index 576e585a89..911f4c69f2 100644
+--- a/src/backend/access/common/toast_internals.c
++++ b/src/backend/access/common/toast_internals.c
+@@ -13,12 +13,13 @@
+ 
+ #include "postgres.h"
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/genam.h"
+ #include "access/heapam.h"
+ #include "access/heaptoast.h"
+ #include "access/table.h"
+ #include "access/toast_internals.h"
++#include "catalog/toasting.h"
+ #include "access/xact.h"
+ #include "catalog/catalog.h"
+ #include "common/pg_lzcompress.h"
+@@ -30,79 +31,6 @@
+ static bool toastrel_valueid_exists(Relation toastrel, Oid valueid);
+ static bool toastid_valueid_exists(Oid toastrelid, Oid valueid);
+ 
+-/* ----------
+- * toast_compress_datum -
+- *
+- *	Create a compressed version of a varlena datum
+- *
+- *	If we fail (ie, compressed result is actually bigger than original)
+- *	then return NULL.  We must not use compressed data if it'd expand
+- *	the tuple!
+- *
+- *	We use VAR{SIZE,DATA}_ANY so we can handle short varlenas here without
+- *	copying them.  But we can't handle external or compressed datums.
+- * ----------
+- */
+-Datum
+-toast_compress_datum(Datum value, char cmethod)
+-{
+-	struct varlena *tmp = NULL;
+-	int32		valsize;
+-	ToastCompressionId cmid = TOAST_INVALID_COMPRESSION_ID;
+-
+-	Assert(!VARATT_IS_EXTERNAL(DatumGetPointer(value)));
+-	Assert(!VARATT_IS_COMPRESSED(DatumGetPointer(value)));
+-
+-	valsize = VARSIZE_ANY_EXHDR(DatumGetPointer(value));
+-
+-	/* If the compression method is not valid, use the current default */
+-	if (!CompressionMethodIsValid(cmethod))
+-		cmethod = default_toast_compression;
+-
+-	/*
+-	 * Call appropriate compression routine for the compression method.
+-	 */
+-	switch (cmethod)
+-	{
+-		case TOAST_PGLZ_COMPRESSION:
+-			tmp = pglz_compress_datum((const struct varlena *) value);
+-			cmid = TOAST_PGLZ_COMPRESSION_ID;
+-			break;
+-		case TOAST_LZ4_COMPRESSION:
+-			tmp = lz4_compress_datum((const struct varlena *) value);
+-			cmid = TOAST_LZ4_COMPRESSION_ID;
+-			break;
+-		default:
+-			elog(ERROR, "invalid compression method %c", cmethod);
+-	}
+-
+-	if (tmp == NULL)
+-		return PointerGetDatum(NULL);
+-
+-	/*
+-	 * We recheck the actual size even if compression reports success, because
+-	 * it might be satisfied with having saved as little as one byte in the
+-	 * compressed data --- which could turn into a net loss once you consider
+-	 * header and alignment padding.  Worst case, the compressed format might
+-	 * require three padding bytes (plus header, which is included in
+-	 * VARSIZE(tmp)), whereas the uncompressed format would take only one
+-	 * header byte and no padding if the value is short enough.  So we insist
+-	 * on a savings of more than 2 bytes to ensure we have a gain.
+-	 */
+-	if (VARSIZE(tmp) < valsize - 2)
+-	{
+-		/* successful compression */
+-		Assert(cmid != TOAST_INVALID_COMPRESSION_ID);
+-		TOAST_COMPRESS_SET_SIZE_AND_COMPRESS_METHOD(tmp, valsize, cmid);
+-		return PointerGetDatum(tmp);
+-	}
+-	else
+-	{
+-		/* incompressible data */
+-		pfree(tmp);
+-		return PointerGetDatum(NULL);
+-	}
+-}
+ 
+ /* ----------
+  * toast_save_datum -
+@@ -145,7 +73,7 @@ toast_save_datum(Relation rel, Datum value,
+ 	int			num_indexes;
+ 	int			validIndex;
+ 
+-	Assert(!VARATT_IS_EXTERNAL(value));
++	Assert(!(VARATT_IS_EXTERNAL(value)));
+ 
+ 	/*
+ 	 * Open the toast relation and its indexes.  We can use the index to check
+@@ -383,7 +311,7 @@ toast_save_datum(Relation rel, Datum value,
+  * ----------
+  */
+ void
+-toast_delete_datum(Relation rel, Datum value, bool is_speculative)
++toast_delete_datum(Datum value, bool is_speculative)
+ {
+ 	struct varlena *attr = (struct varlena *) DatumGetPointer(value);
+ 	struct varatt_external toast_pointer;
+@@ -521,144 +449,214 @@ toastid_valueid_exists(Oid toastrelid, Oid valueid)
+ 	return result;
+ }
+ 
++
+ /* ----------
+- * toast_get_valid_index
++ * toast_fetch_datum -
+  *
+- *	Get OID of valid index associated to given toast relation. A toast
+- *	relation can have only one valid index at the same time.
++ *	Reconstruct an in memory Datum from the chunks saved
++ *	in the toast relation
++ * ----------
+  */
+-Oid
+-toast_get_valid_index(Oid toastoid, LOCKMODE lock)
++extern struct varlena *
++toast_fetch_datum(struct varlena *attr)
+ {
+-	int			num_indexes;
+-	int			validIndex;
+-	Oid			validIndexOid;
+-	Relation   *toastidxs;
+ 	Relation	toastrel;
++	struct varlena *result;
++	struct varatt_external toast_pointer;
++	int32		attrsize;
+ 
+-	/* Open the toast relation */
+-	toastrel = table_open(toastoid, lock);
++	if (!VARATT_IS_EXTERNAL_ONDISK(attr))
++		elog(ERROR, "toast_fetch_datum shouldn't be called for non-ondisk datums");
+ 
+-	/* Look for the valid index of the toast relation */
+-	validIndex = toast_open_indexes(toastrel,
+-									lock,
+-									&toastidxs,
+-									&num_indexes);
+-	validIndexOid = RelationGetRelid(toastidxs[validIndex]);
++	/* Must copy to access aligned fields */
++	VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
+ 
+-	/* Close the toast relation and all its indexes */
+-	toast_close_indexes(toastidxs, num_indexes, NoLock);
+-	table_close(toastrel, NoLock);
++	attrsize = VARATT_EXTERNAL_GET_EXTSIZE(toast_pointer);
++
++	result = (struct varlena *) palloc(attrsize + VARHDRSZ);
++
++	if (VARATT_EXTERNAL_IS_COMPRESSED(toast_pointer))
++		SET_VARSIZE_COMPRESSED(result, attrsize + VARHDRSZ);
++	else
++		SET_VARSIZE(result, attrsize + VARHDRSZ);
++
++	if (attrsize == 0)
++		return result;			/* Probably shouldn't happen, but just in
++								 * case. */
++
++	/*
++	 * Open the toast relation and its indexes
++	 */
++	toastrel = table_open(toast_pointer.va_toastrelid, AccessShareLock);
++
++	/* Fetch all chunks */
++	toast_fetch_toast_slice(toastrel, toast_pointer.va_valueid,
++									 attr, attrsize, 0, attrsize, result);
++
++	/* Close toast table */
++	table_close(toastrel, AccessShareLock);
+ 
+-	return validIndexOid;
++	return result;
+ }
+ 
+ /* ----------
+- * toast_open_indexes
++ * toast_fetch_datum_slice -
+  *
+- *	Get an array of the indexes associated to the given toast relation
+- *	and return as well the position of the valid index used by the toast
+- *	relation in this array. It is the responsibility of the caller of this
+- *	function to close the indexes as well as free them.
++ *	Reconstruct a segment of a Datum from the chunks saved
++ *	in the toast relation
++ *
++ *	Note that this function supports non-compressed external datums
++ *	and compressed external datums (in which case the requested slice
++ *	has to be a prefix, i.e. sliceoffset has to be 0).
++ * ----------
+  */
+-int
+-toast_open_indexes(Relation toastrel,
+-				   LOCKMODE lock,
+-				   Relation **toastidxs,
+-				   int *num_indexes)
++extern struct varlena *
++toast_fetch_datum_slice(struct varlena *attr, int32 sliceoffset,
++						int32 slicelength)
+ {
+-	int			i = 0;
+-	int			res = 0;
+-	bool		found = false;
+-	List	   *indexlist;
+-	ListCell   *lc;
++	Relation	toastrel;
++	struct varlena *result;
++	struct varatt_external toast_pointer;
++	int32		attrsize;
+ 
+-	/* Get index list of the toast relation */
+-	indexlist = RelationGetIndexList(toastrel);
+-	Assert(indexlist != NIL);
++	if (!VARATT_IS_EXTERNAL_ONDISK(attr))
++		elog(ERROR, "toast_fetch_datum_slice shouldn't be called for non-ondisk datums");
+ 
+-	*num_indexes = list_length(indexlist);
++	/* Must copy to access aligned fields */
++	VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
+ 
+-	/* Open all the index relations */
+-	*toastidxs = (Relation *) palloc(*num_indexes * sizeof(Relation));
+-	foreach(lc, indexlist)
+-		(*toastidxs)[i++] = index_open(lfirst_oid(lc), lock);
++	/*
++	 * It's nonsense to fetch slices of a compressed datum unless when it's a
++	 * prefix -- this isn't lo_* we can't return a compressed datum which is
++	 * meaningful to toast later.
++	 */
++	Assert(!VARATT_EXTERNAL_IS_COMPRESSED(toast_pointer) || 0 == sliceoffset);
+ 
+-	/* Fetch the first valid index in list */
+-	for (i = 0; i < *num_indexes; i++)
+-	{
+-		Relation	toastidx = (*toastidxs)[i];
++	attrsize = VARATT_EXTERNAL_GET_EXTSIZE(toast_pointer);
+ 
+-		if (toastidx->rd_index->indisvalid)
+-		{
+-			res = i;
+-			found = true;
+-			break;
+-		}
++	if (sliceoffset >= attrsize)
++	{
++		sliceoffset = 0;
++		slicelength = 0;
+ 	}
+ 
+ 	/*
+-	 * Free index list, not necessary anymore as relations are opened and a
+-	 * valid index has been found.
++	 * When fetching a prefix of a compressed external datum, account for the
++	 * space required by va_tcinfo, which is stored at the beginning as an
++	 * int32 value.
+ 	 */
+-	list_free(indexlist);
++	if (VARATT_EXTERNAL_IS_COMPRESSED(toast_pointer) && slicelength > 0)
++		slicelength = slicelength + sizeof(int32);
+ 
+ 	/*
+-	 * The toast relation should have one valid index, so something is going
+-	 * wrong if there is nothing.
++	 * Adjust length request if needed.  (Note: our sole caller,
++	 * detoast_attr_slice, protects us against sliceoffset + slicelength
++	 * overflowing.)
+ 	 */
+-	if (!found)
+-		elog(ERROR, "no valid index found for toast relation with Oid %u",
+-			 RelationGetRelid(toastrel));
++	if (((sliceoffset + slicelength) > attrsize) || slicelength < 0)
++		slicelength = attrsize - sliceoffset;
+ 
+-	return res;
+-}
++	result = (struct varlena *) palloc(slicelength + VARHDRSZ);
+ 
+-/* ----------
+- * toast_close_indexes
+- *
+- *	Close an array of indexes for a toast relation and free it. This should
+- *	be called for a set of indexes opened previously with toast_open_indexes.
+- */
+-void
+-toast_close_indexes(Relation *toastidxs, int num_indexes, LOCKMODE lock)
+-{
+-	int			i;
++	if (VARATT_EXTERNAL_IS_COMPRESSED(toast_pointer))
++		SET_VARSIZE_COMPRESSED(result, slicelength + VARHDRSZ);
++	else
++		SET_VARSIZE(result, slicelength + VARHDRSZ);
++
++	if (slicelength == 0)
++		return result;			/* Can save a lot of work at this point! */
++
++	/* Open the toast relation */
++	toastrel = table_open(toast_pointer.va_toastrelid, AccessShareLock);
++
++	/* Fetch all chunks */
++	toast_fetch_toast_slice(toastrel, toast_pointer.va_valueid,
++									 attr, attrsize, sliceoffset, slicelength,
++									 result);
++
++	/* Close toast table */
++	table_close(toastrel, AccessShareLock);
+ 
+-	/* Close relations and clean up things */
+-	for (i = 0; i < num_indexes; i++)
+-		index_close(toastidxs[i], lock);
+-	pfree(toastidxs);
++	return result;
+ }
+ 
+-/* ----------
+- * init_toast_snapshot
++/*
++ * Fetch a TOAST slice from a toast table.
+  *
+- *	Initialize an appropriate TOAST snapshot.  We must use an MVCC snapshot
+- *	to initialize the TOAST snapshot; since we don't know which one to use,
+- *	just use the oldest one.  This is safe: at worst, we will get a "snapshot
+- *	too old" error that might have been avoided otherwise.
++ * toastrel is the relation from which chunks are to be fetched.
++ * valueid identifies the TOAST value from which chunks are being fetched.
++ * attrsize is the total size of the TOAST value.
++ * sliceoffset is the byte offset within the TOAST value from which to fetch.
++ * slicelength is the number of bytes to be fetched from the TOAST value.
++ * result is the varlena into which the results should be written.
+  */
+ void
+-init_toast_snapshot(Snapshot toast_snapshot)
++toast_fetch_toast_slice(Relation toastrel, Oid valueid,
++					   struct varlena *attr, int32 attrsize,
++					   int32 sliceoffset, int32 slicelength,
++					   struct varlena *result)
+ {
+-	Snapshot	snapshot = GetOldestSnapshot();
++	Relation   *toastidxs;
++	ScanKeyData toastkey[3];
++	TupleDesc	toasttupDesc = toastrel->rd_att;
++	int			nscankeys;
++	SysScanDesc toastscan;
++	HeapTuple	ttup;
++	int32		expectedchunk;
++	int32		totalchunks = ((attrsize - 1) / TOAST_MAX_CHUNK_SIZE) + 1;
++	int			startchunk;
++	int			endchunk;
++	int			num_indexes;
++	int			validIndex;
++	SnapshotData SnapshotToast;
++
++	/* Look for the valid index of toast relation */
++	validIndex = toast_open_indexes(toastrel,
++									AccessShareLock,
++									&toastidxs,
++									&num_indexes);
++
++	startchunk = sliceoffset / TOAST_MAX_CHUNK_SIZE;
++	endchunk = (sliceoffset + slicelength - 1) / TOAST_MAX_CHUNK_SIZE;
++	Assert(endchunk <= totalchunks);
++
++	/* Set up a scan key to fetch from the index. */
++	ScanKeyInit(&toastkey[0],
++				(AttrNumber) 1,
++				BTEqualStrategyNumber, F_OIDEQ,
++				ObjectIdGetDatum(valueid));
+ 
+ 	/*
+-	 * GetOldestSnapshot returns NULL if the session has no active snapshots.
+-	 * We can get that if, for example, a procedure fetches a toasted value
+-	 * into a local variable, commits, and then tries to detoast the value.
+-	 * Such coding is unsafe, because once we commit there is nothing to
+-	 * prevent the toast data from being deleted.  Detoasting *must* happen in
+-	 * the same transaction that originally fetched the toast pointer.  Hence,
+-	 * rather than trying to band-aid over the problem, throw an error.  (This
+-	 * is not very much protection, because in many scenarios the procedure
+-	 * would have already created a new transaction snapshot, preventing us
+-	 * from detecting the problem.  But it's better than nothing, and for sure
+-	 * we shouldn't expend code on masking the problem more.)
++	 * No additional condition if fetching all chunks. Otherwise, use an
++	 * equality condition for one chunk, and a range condition otherwise.
+ 	 */
+-	if (snapshot == NULL)
+-		elog(ERROR, "cannot fetch toast data without an active snapshot");
++	if (startchunk == 0 && endchunk == totalchunks - 1)
++		nscankeys = 1;
++	else if (startchunk == endchunk)
++	{
++		ScanKeyInit(&toastkey[1],
++					(AttrNumber) 2,
++					BTEqualStrategyNumber, F_INT4EQ,
++					Int32GetDatum(startchunk));
++		nscankeys = 2;
++	}
++	else
++	{
++		ScanKeyInit(&toastkey[1],
++					(AttrNumber) 2,
++					BTGreaterEqualStrategyNumber, F_INT4GE,
++					Int32GetDatum(startchunk));
++		ScanKeyInit(&toastkey[2],
++					(AttrNumber) 2,
++					BTLessEqualStrategyNumber, F_INT4LE,
++					Int32GetDatum(endchunk));
++		nscankeys = 3;
++	}
++
++	/* Prepare for scan */
++	init_toast_snapshot(&SnapshotToast);
++	toastscan = systable_beginscan_ordered(toastrel, toastidxs[validIndex],
++										   &SnapshotToast, nscankeys, toastkey);
+ 
+ 	/*
+ 	 * Catalog snapshots can be returned by GetOldestSnapshot() even if not
+@@ -666,8 +664,104 @@ init_toast_snapshot(Snapshot toast_snapshot)
+ 	 * snapshot set up - most of the time there is a valid catalog snapshot.
+ 	 * So additionally insist that the current snapshot is registered or
+ 	 * active.
++	 * Read the chunks by index
++	 *
++	 * The index is on (valueid, chunkidx) so they will come in order
+ 	 */
+-	Assert(HaveRegisteredOrActiveSnapshot());
++	expectedchunk = startchunk;
++	while ((ttup = systable_getnext_ordered(toastscan, ForwardScanDirection)) != NULL)
++	{
++		int32		curchunk;
++		Pointer		chunk;
++		bool		isnull;
++		char	   *chunkdata;
++		int32		chunksize;
++		int32		expected_size;
++		int32		chcpystrt;
++		int32		chcpyend;
+ 
+-	InitToastSnapshot(*toast_snapshot, snapshot->lsn, snapshot->whenTaken);
++		/*
++		 * Have a chunk, extract the sequence number and the data
++		 */
++		curchunk = DatumGetInt32(fastgetattr(ttup, 2, toasttupDesc, &isnull));
++		Assert(!isnull);
++		chunk = DatumGetPointer(fastgetattr(ttup, 3, toasttupDesc, &isnull));
++		Assert(!isnull);
++		if (!VARATT_IS_EXTENDED(chunk))
++		{
++			chunksize = VARSIZE(chunk) - VARHDRSZ;
++			chunkdata = VARDATA(chunk);
++		}
++		else if (VARATT_IS_SHORT(chunk))
++		{
++			/* could happen due to heap_form_tuple doing its thing */
++			chunksize = VARSIZE_SHORT(chunk) - VARHDRSZ_SHORT;
++			chunkdata = VARDATA_SHORT(chunk);
++		}
++		else
++		{
++			/* should never happen */
++			elog(ERROR, "found toasted toast chunk for toast value %u in %s",
++				 valueid, RelationGetRelationName(toastrel));
++			chunksize = 0;		/* keep compiler quiet */
++			chunkdata = NULL;
++		}
++
++		/*
++		 * Some checks on the data we've found
++		 */
++		if (curchunk != expectedchunk)
++			ereport(ERROR,
++					(errcode(ERRCODE_DATA_CORRUPTED),
++					 errmsg_internal("unexpected chunk number %d (expected %d) for toast value %u in %s",
++									 curchunk, expectedchunk, valueid,
++									 RelationGetRelationName(toastrel))));
++		if (curchunk > endchunk)
++			ereport(ERROR,
++					(errcode(ERRCODE_DATA_CORRUPTED),
++					 errmsg_internal("unexpected chunk number %d (out of range %d..%d) for toast value %u in %s",
++									 curchunk,
++									 startchunk, endchunk, valueid,
++									 RelationGetRelationName(toastrel))));
++		expected_size = curchunk < totalchunks - 1 ? TOAST_MAX_CHUNK_SIZE
++			: attrsize - ((totalchunks - 1) * TOAST_MAX_CHUNK_SIZE);
++		if (chunksize != expected_size)
++			ereport(ERROR,
++					(errcode(ERRCODE_DATA_CORRUPTED),
++					 errmsg_internal("unexpected chunk size %d (expected %d) in chunk %d of %d for toast value %u in %s",
++									 chunksize, expected_size,
++									 curchunk, totalchunks, valueid,
++									 RelationGetRelationName(toastrel))));
++
++		/*
++		 * Copy the data into proper place in our result
++		 */
++		chcpystrt = 0;
++		chcpyend = chunksize - 1;
++		if (curchunk == startchunk)
++			chcpystrt = sliceoffset % TOAST_MAX_CHUNK_SIZE;
++		if (curchunk == endchunk)
++			chcpyend = (sliceoffset + slicelength - 1) % TOAST_MAX_CHUNK_SIZE;
++
++		memcpy(VARDATA(result) +
++			   (curchunk * TOAST_MAX_CHUNK_SIZE - sliceoffset) + chcpystrt,
++			   chunkdata + chcpystrt,
++			   (chcpyend - chcpystrt) + 1);
++
++		expectedchunk++;
++	}
++
++	/*
++	 * Final checks that we successfully fetched the datum
++	 */
++	if (expectedchunk != (endchunk + 1))
++		ereport(ERROR,
++				(errcode(ERRCODE_DATA_CORRUPTED),
++				 errmsg_internal("missing chunk number %d for toast value %u in %s",
++								 expectedchunk, valueid,
++								 RelationGetRelationName(toastrel))));
++
++	/* End scan and close indexes. */
++	systable_endscan_ordered(toastscan);
++	toast_close_indexes(toastidxs, num_indexes, AccessShareLock);
+ }
+diff --git a/src/backend/access/heap/heaptoast.c b/src/backend/access/heap/heaptoast.c
+index 1575a81b01..1414422946 100644
+--- a/src/backend/access/heap/heaptoast.c
++++ b/src/backend/access/heap/heaptoast.c
+@@ -24,14 +24,14 @@
+ 
+ #include "postgres.h"
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/genam.h"
+ #include "access/heapam.h"
+ #include "access/heaptoast.h"
+ #include "access/toast_helper.h"
+-#include "access/toast_internals.h"
++#include "catalog/toasting.h"
+ #include "utils/fmgroids.h"
+-
++#include "access/toasterapi.h"
+ 
+ /* ----------
+  * heap_toast_delete -
+@@ -73,6 +73,51 @@ heap_toast_delete(Relation rel, HeapTuple oldtup, bool is_speculative)
+ 	toast_delete_external(rel, toast_values, toast_isnull, is_speculative);
+ }
+ 
++/*
++ * heap_compute_data_size_without_attr
++ *   Calculate data size if attribite attno is minimal.
++ */
++static int
++heap_compute_data_size_without_attr(TupleDesc tupleDesc,
++									Datum *toast_values,
++									bool *toast_isnull, int attno)
++{
++	struct varlena tmp;
++	int			size;
++	Datum	   *pvalue = &toast_values[attno];
++	Datum		old_value = *pvalue;
++
++	*pvalue = PointerGetDatum(&tmp);
++	SET_VARSIZE(DatumGetPointer(*pvalue), sizeof(struct varlena));
++
++	size = heap_compute_data_size(tupleDesc, toast_values, toast_isnull);
++
++	*pvalue = old_value;
++
++	return size;
++}
++
++/*
++ * heap_toast_tuple_externalize
++ *  Externalize attribute attno to fit maxDataLen. Custom toaster could use
++ *  different strategies and keep part of value in toaster pointer
++ */
++static void
++heap_toast_tuple_externalize(ToastTupleContext *ttc, int attno,
++							int maxDataLen, int options)
++{
++	int	max_inline_size;
++	int	size;
++
++	size= heap_compute_data_size_without_attr(ttc->ttc_rel->rd_att,
++											  ttc->ttc_values,
++											  ttc->ttc_isnull,
++											  attno);
++
++	max_inline_size = Max(0, maxDataLen - size);
++
++	toast_tuple_externalize(ttc, attno, max_inline_size, options);
++}
+ 
+ /* ----------
+  * heap_toast_insert_or_update -
+@@ -214,7 +259,7 @@ heap_toast_insert_or_update(Relation rel, HeapTuple newtup, HeapTuple oldtup,
+ 		 */
+ 		if (toast_attr[biggest_attno].tai_size > maxDataLen &&
+ 			rel->rd_rel->reltoastrelid != InvalidOid)
+-			toast_tuple_externalize(&ttc, biggest_attno, options);
++			heap_toast_tuple_externalize(&ttc, biggest_attno, maxDataLen, options);
+ 	}
+ 
+ 	/*
+@@ -231,7 +276,7 @@ heap_toast_insert_or_update(Relation rel, HeapTuple newtup, HeapTuple oldtup,
+ 		biggest_attno = toast_tuple_find_biggest_attribute(&ttc, false, false);
+ 		if (biggest_attno < 0)
+ 			break;
+-		toast_tuple_externalize(&ttc, biggest_attno, options);
++		heap_toast_tuple_externalize(&ttc, biggest_attno, maxDataLen, options);
+ 	}
+ 
+ 	/*
+@@ -267,7 +312,7 @@ heap_toast_insert_or_update(Relation rel, HeapTuple newtup, HeapTuple oldtup,
+ 		if (biggest_attno < 0)
+ 			break;
+ 
+-		toast_tuple_externalize(&ttc, biggest_attno, options);
++		heap_toast_tuple_externalize(&ttc, biggest_attno, maxDataLen, options);
+ 	}
+ 
+ 	/*
+@@ -623,171 +668,13 @@ toast_build_flattened_tuple(TupleDesc tupleDesc,
+  * result is the varlena into which the results should be written.
+  */
+ void
+-heap_fetch_toast_slice(Relation toastrel, Oid valueid, int32 attrsize,
++heap_fetch_toast_slice(Relation toastrel, Oid valueid,
++					   struct varlena *attr, int32 attrsize,
+ 					   int32 sliceoffset, int32 slicelength,
+ 					   struct varlena *result)
+ {
+-	Relation   *toastidxs;
+-	ScanKeyData toastkey[3];
+-	TupleDesc	toasttupDesc = toastrel->rd_att;
+-	int			nscankeys;
+-	SysScanDesc toastscan;
+-	HeapTuple	ttup;
+-	int32		expectedchunk;
+-	int32		totalchunks = ((attrsize - 1) / TOAST_MAX_CHUNK_SIZE) + 1;
+-	int			startchunk;
+-	int			endchunk;
+-	int			num_indexes;
+-	int			validIndex;
+-	SnapshotData SnapshotToast;
+-
+-	/* Look for the valid index of toast relation */
+-	validIndex = toast_open_indexes(toastrel,
+-									AccessShareLock,
+-									&toastidxs,
+-									&num_indexes);
+-
+-	startchunk = sliceoffset / TOAST_MAX_CHUNK_SIZE;
+-	endchunk = (sliceoffset + slicelength - 1) / TOAST_MAX_CHUNK_SIZE;
+-	Assert(endchunk <= totalchunks);
+-
+-	/* Set up a scan key to fetch from the index. */
+-	ScanKeyInit(&toastkey[0],
+-				(AttrNumber) 1,
+-				BTEqualStrategyNumber, F_OIDEQ,
+-				ObjectIdGetDatum(valueid));
+-
+-	/*
+-	 * No additional condition if fetching all chunks. Otherwise, use an
+-	 * equality condition for one chunk, and a range condition otherwise.
+-	 */
+-	if (startchunk == 0 && endchunk == totalchunks - 1)
+-		nscankeys = 1;
+-	else if (startchunk == endchunk)
+-	{
+-		ScanKeyInit(&toastkey[1],
+-					(AttrNumber) 2,
+-					BTEqualStrategyNumber, F_INT4EQ,
+-					Int32GetDatum(startchunk));
+-		nscankeys = 2;
+-	}
+-	else
+-	{
+-		ScanKeyInit(&toastkey[1],
+-					(AttrNumber) 2,
+-					BTGreaterEqualStrategyNumber, F_INT4GE,
+-					Int32GetDatum(startchunk));
+-		ScanKeyInit(&toastkey[2],
+-					(AttrNumber) 2,
+-					BTLessEqualStrategyNumber, F_INT4LE,
+-					Int32GetDatum(endchunk));
+-		nscankeys = 3;
+-	}
+-
+-	/* Prepare for scan */
+-	init_toast_snapshot(&SnapshotToast);
+-	toastscan = systable_beginscan_ordered(toastrel, toastidxs[validIndex],
+-										   &SnapshotToast, nscankeys, toastkey);
+-
+-	/*
+-	 * Read the chunks by index
+-	 *
+-	 * The index is on (valueid, chunkidx) so they will come in order
+-	 */
+-	expectedchunk = startchunk;
+-	while ((ttup = systable_getnext_ordered(toastscan, ForwardScanDirection)) != NULL)
+-	{
+-		int32		curchunk;
+-		Pointer		chunk;
+-		bool		isnull;
+-		char	   *chunkdata;
+-		int32		chunksize;
+-		int32		expected_size;
+-		int32		chcpystrt;
+-		int32		chcpyend;
+-
+-		/*
+-		 * Have a chunk, extract the sequence number and the data
+-		 */
+-		curchunk = DatumGetInt32(fastgetattr(ttup, 2, toasttupDesc, &isnull));
+-		Assert(!isnull);
+-		chunk = DatumGetPointer(fastgetattr(ttup, 3, toasttupDesc, &isnull));
+-		Assert(!isnull);
+-		if (!VARATT_IS_EXTENDED(chunk))
+-		{
+-			chunksize = VARSIZE(chunk) - VARHDRSZ;
+-			chunkdata = VARDATA(chunk);
+-		}
+-		else if (VARATT_IS_SHORT(chunk))
+-		{
+-			/* could happen due to heap_form_tuple doing its thing */
+-			chunksize = VARSIZE_SHORT(chunk) - VARHDRSZ_SHORT;
+-			chunkdata = VARDATA_SHORT(chunk);
+-		}
+-		else
+-		{
+-			/* should never happen */
+-			elog(ERROR, "found toasted toast chunk for toast value %u in %s",
+-				 valueid, RelationGetRelationName(toastrel));
+-			chunksize = 0;		/* keep compiler quiet */
+-			chunkdata = NULL;
+-		}
+-
+-		/*
+-		 * Some checks on the data we've found
+-		 */
+-		if (curchunk != expectedchunk)
+-			ereport(ERROR,
+-					(errcode(ERRCODE_DATA_CORRUPTED),
+-					 errmsg_internal("unexpected chunk number %d (expected %d) for toast value %u in %s",
+-									 curchunk, expectedchunk, valueid,
+-									 RelationGetRelationName(toastrel))));
+-		if (curchunk > endchunk)
+-			ereport(ERROR,
+-					(errcode(ERRCODE_DATA_CORRUPTED),
+-					 errmsg_internal("unexpected chunk number %d (out of range %d..%d) for toast value %u in %s",
+-									 curchunk,
+-									 startchunk, endchunk, valueid,
+-									 RelationGetRelationName(toastrel))));
+-		expected_size = curchunk < totalchunks - 1 ? TOAST_MAX_CHUNK_SIZE
+-			: attrsize - ((totalchunks - 1) * TOAST_MAX_CHUNK_SIZE);
+-		if (chunksize != expected_size)
+-			ereport(ERROR,
+-					(errcode(ERRCODE_DATA_CORRUPTED),
+-					 errmsg_internal("unexpected chunk size %d (expected %d) in chunk %d of %d for toast value %u in %s",
+-									 chunksize, expected_size,
+-									 curchunk, totalchunks, valueid,
+-									 RelationGetRelationName(toastrel))));
+-
+-		/*
+-		 * Copy the data into proper place in our result
+-		 */
+-		chcpystrt = 0;
+-		chcpyend = chunksize - 1;
+-		if (curchunk == startchunk)
+-			chcpystrt = sliceoffset % TOAST_MAX_CHUNK_SIZE;
+-		if (curchunk == endchunk)
+-			chcpyend = (sliceoffset + slicelength - 1) % TOAST_MAX_CHUNK_SIZE;
+-
+-		memcpy(VARDATA(result) +
+-			   (curchunk * TOAST_MAX_CHUNK_SIZE - sliceoffset) + chcpystrt,
+-			   chunkdata + chcpystrt,
+-			   (chcpyend - chcpystrt) + 1);
+-
+-		expectedchunk++;
+-	}
+-
+-	/*
+-	 * Final checks that we successfully fetched the datum
+-	 */
+-	if (expectedchunk != (endchunk + 1))
+-		ereport(ERROR,
+-				(errcode(ERRCODE_DATA_CORRUPTED),
+-				 errmsg_internal("missing chunk number %d for toast value %u in %s",
+-								 expectedchunk, valueid,
+-								 RelationGetRelationName(toastrel))));
+-
+-	/* End scan and close indexes. */
+-	systable_endscan_ordered(toastscan);
+-	toast_close_indexes(toastidxs, num_indexes, AccessShareLock);
++	fetch_toast_slice( toastrel, valueid,
++					   attr, attrsize,
++					   sliceoffset, slicelength,
++					   result);
+ }
+diff --git a/src/backend/access/table/toast_helper.c b/src/backend/access/table/toast_helper.c
+index 0cc5a30f9b..76bc2096bf 100644
+--- a/src/backend/access/table/toast_helper.c
++++ b/src/backend/access/table/toast_helper.c
+@@ -14,12 +14,14 @@
+ 
+ #include "postgres.h"
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/table.h"
+ #include "access/toast_helper.h"
+ #include "access/toast_internals.h"
+ #include "catalog/pg_type_d.h"
+-
++#include "access/toasterapi.h"
++#include "catalog/pg_toaster_d.h"
++#include "access/heaptoast.h"
+ 
+ /*
+  * Prepare to TOAST a tuple.
+@@ -51,11 +53,21 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 		Form_pg_attribute att = TupleDescAttr(tupleDesc, i);
+ 		struct varlena *old_value;
+ 		struct varlena *new_value;
++		TsrRoutine *toaster;
++		Oid			toasterid;
++		bool		need_detoast = true;
+ 
+ 		ttc->ttc_attr[i].tai_colflags = 0;
+ 		ttc->ttc_attr[i].tai_oldexternal = NULL;
+ 		ttc->ttc_attr[i].tai_compression = att->attcompression;
+ 
++		toasterid = att->atttoaster;
++		toaster = OidIsValid(toasterid) ?
++			SearchTsrCache(att->atttoaster) : NULL;
++
++		ttc->ttc_attr[i].tai_toaster = toaster;
++		ttc->ttc_attr[i].tai_toasterid = toasterid;
++
+ 		if (ttc->ttc_oldvalues != NULL)
+ 		{
+ 			/*
+@@ -71,30 +83,65 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 			 * we have to delete it later.
+ 			 */
+ 			if (att->attlen == -1 && !ttc->ttc_oldisnull[i] &&
+-				VARATT_IS_EXTERNAL_ONDISK(old_value))
++				(VARATT_IS_EXTERNAL_ONDISK(old_value) || VARATT_IS_CUSTOM(old_value)))
+ 			{
+ 				if (ttc->ttc_isnull[i] ||
+-					!VARATT_IS_EXTERNAL_ONDISK(new_value) ||
+-					memcmp((char *) old_value, (char *) new_value,
+-						   VARSIZE_EXTERNAL(old_value)) != 0)
++					!(VARATT_IS_EXTERNAL_ONDISK(new_value) || VARATT_IS_CUSTOM(new_value)))
+ 				{
+ 					/*
+-					 * The old external stored value isn't needed any more
+-					 * after the update
++					 * The old external stored value isn't needed
++					 * any more after the update
+ 					 */
+ 					ttc->ttc_attr[i].tai_colflags |= TOASTCOL_NEEDS_DELETE_OLD;
+ 					ttc->ttc_flags |= TOAST_NEEDS_DELETE_OLD;
+ 				}
+-				else
++				else if (VARSIZE_EXTERNAL(old_value) == VARSIZE_EXTERNAL(new_value) &&
++						 memcmp((char *) old_value, (char *) new_value,
++								VARSIZE_EXTERNAL(old_value)) == 0)
+ 				{
+ 					/*
+-					 * This attribute isn't changed by this update so we reuse
+-					 * the original reference to the old value in the new
+-					 * tuple.
++					 * This attribute isn't changed by this update so
++					 * we reuse the original reference to the old value
++					 * in the new tuple.
+ 					 */
+ 					ttc->ttc_attr[i].tai_colflags |= TOASTCOL_IGNORE;
+ 					continue;
+ 				}
++				else if (toaster && toaster->update_toast &&
++						 VARATT_IS_CUSTOM(old_value) &&
++						 VARATT_IS_CUSTOM(new_value) &&
++						 VARATT_CUSTOM_GET_TOASTERID(old_value) == toasterid &&
++						 VARATT_CUSTOM_GET_TOASTERID(new_value) == toasterid)
++				{
++					struct varlena *new_val =
++						(struct varlena *) DatumGetPointer(toaster->update_toast(ttc->ttc_rel, toasterid,
++											  ttc->ttc_values[i],
++											  ttc->ttc_oldvalues[i],
++											  false /* speculative */));
++
++					if (new_val)
++					{
++						if (ttc->ttc_attr[i].tai_colflags & TOASTCOL_NEEDS_FREE)
++							pfree(DatumGetPointer(ttc->ttc_values[i]));
++
++						ttc->ttc_values[i] = PointerGetDatum(new_val);
++						ttc->ttc_attr[i].tai_colflags |= TOASTCOL_NEEDS_FREE;
++						ttc->ttc_flags |= (TOAST_NEEDS_CHANGE | TOAST_NEEDS_FREE);
++
++						new_value = new_val;
++					}
++
++					need_detoast = false;
++				}
++				else
++				{
++					/*
++					 * The old external stored value isn't needed
++					 * any more after the update
++					 */
++					ttc->ttc_attr[i].tai_colflags |= TOASTCOL_NEEDS_DELETE_OLD;
++					ttc->ttc_flags |= TOAST_NEEDS_DELETE_OLD;
++				}
+ 			}
+ 		}
+ 		else
+@@ -103,6 +150,30 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 			 * For INSERT simply get the new value
+ 			 */
+ 			new_value = (struct varlena *) DatumGetPointer(ttc->ttc_values[i]);
++
++			if (toaster && toaster->copy_toast && !ttc->ttc_isnull[i] &&
++				VARATT_IS_CUSTOM(new_value) &&
++				VARATT_CUSTOM_GET_TOASTERID(new_value) == toasterid)
++			{
++				struct varlena *new_val =
++					(struct varlena *) DatumGetPointer(toaster->copy_toast(ttc->ttc_rel, toasterid,
++										ttc->ttc_values[i],
++										false /* speculative */));
++
++				if (new_val)
++				{
++					if (ttc->ttc_attr[i].tai_colflags & TOASTCOL_NEEDS_FREE)
++						pfree(DatumGetPointer(ttc->ttc_values[i]));
++
++					ttc->ttc_values[i] = PointerGetDatum(new_val);
++					ttc->ttc_attr[i].tai_colflags |= TOAST_NEEDS_FREE;
++					ttc->ttc_flags |= (TOAST_NEEDS_CHANGE | TOAST_NEEDS_FREE);
++
++					new_value = new_val;
++				}
++
++				need_detoast = false;
++			}
+ 		}
+ 
+ 		/*
+@@ -124,7 +195,10 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 			 * If the table's attribute says PLAIN always, force it so.
+ 			 */
+ 			if (att->attstorage == TYPSTORAGE_PLAIN)
++			{
+ 				ttc->ttc_attr[i].tai_colflags |= TOASTCOL_IGNORE;
++				need_detoast = true;
++			}
+ 
+ 			/*
+ 			 * We took care of UPDATE above, so any external value we find
+@@ -134,7 +208,7 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 			 * PLAIN storage).  If necessary, we'll push it out as a new
+ 			 * external value below.
+ 			 */
+-			if (VARATT_IS_EXTERNAL(new_value))
++			if (VARATT_IS_EXTERNAL(new_value) && need_detoast)
+ 			{
+ 				ttc->ttc_attr[i].tai_oldexternal = new_value;
+ 				if (att->attstorage == TYPSTORAGE_PLAIN)
+@@ -157,6 +231,8 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 			 * Not a varlena attribute, plain storage always
+ 			 */
+ 			ttc->ttc_attr[i].tai_colflags |= TOASTCOL_IGNORE;
++			ttc->ttc_attr[i].tai_toaster = NULL;
++			ttc->ttc_attr[i].tai_toasterid = InvalidOid;
+ 		}
+ 	}
+ }
+@@ -194,13 +270,13 @@ toast_tuple_find_biggest_attribute(ToastTupleContext *ttc,
+ 	for (i = 0; i < numAttrs; i++)
+ 	{
+ 		Form_pg_attribute att = TupleDescAttr(tupleDesc, i);
++		Pointer		value = DatumGetPointer(ttc->ttc_values[i]);
+ 
+ 		if ((ttc->ttc_attr[i].tai_colflags & skip_colflags) != 0)
+ 			continue;
+-		if (VARATT_IS_EXTERNAL(DatumGetPointer(ttc->ttc_values[i])))
++		if (VARATT_IS_EXTERNAL(value) && !VARATT_IS_CUSTOM(value))
+ 			continue;			/* can't happen, toast_action would be PLAIN */
+-		if (for_compression &&
+-			VARATT_IS_COMPRESSED(DatumGetPointer(ttc->ttc_values[i])))
++		if (for_compression && VARATT_IS_COMPRESSED(value))
+ 			continue;
+ 		if (check_main && att->attstorage != TYPSTORAGE_MAIN)
+ 			continue;
+@@ -253,21 +329,51 @@ toast_tuple_try_compression(ToastTupleContext *ttc, int attribute)
+  * Move an attribute to external storage.
+  */
+ void
+-toast_tuple_externalize(ToastTupleContext *ttc, int attribute, int options)
++toast_tuple_externalize(ToastTupleContext *ttc, int attribute, int maxDataLen,
++						int options)
+ {
+ 	Datum	   *value = &ttc->ttc_values[attribute];
+ 	Datum		old_value = *value;
+ 	ToastAttrInfo *attr = &ttc->ttc_attr[attribute];
+ 
+ 	attr->tai_colflags |= TOASTCOL_IGNORE;
+-	*value = toast_save_datum(ttc->ttc_rel, old_value, attr->tai_oldexternal,
+-							  options);
++	*value = PointerGetDatum(
++				attr->tai_toaster->toast(ttc->ttc_rel,
++										 attr->tai_toasterid,
++										 old_value,
++										 PointerGetDatum(attr->tai_oldexternal),
++										 maxDataLen, options)
++			);
++    if (*value == old_value)
++	{
++        return;
++	}
+ 	if ((attr->tai_colflags & TOASTCOL_NEEDS_FREE) != 0)
+ 		pfree(DatumGetPointer(old_value));
+ 	attr->tai_colflags |= TOASTCOL_NEEDS_FREE;
+ 	ttc->ttc_flags |= (TOAST_NEEDS_CHANGE | TOAST_NEEDS_FREE);
+ }
+ 
++static void
++toast_delete_external_datum(Datum value, bool is_speculative)
++{
++	Oid			toasterid;
++
++	if (VARATT_IS_EXTERNAL(value))
++		toasterid = DEFAULT_TOASTER_OID;
++	else if (VARATT_IS_CUSTOM(value))
++		toasterid = VARATT_CUSTOM_GET_TOASTERID(value);
++	else
++		toasterid = InvalidOid;
++
++	if (toasterid != InvalidOid)
++	{
++		TsrRoutine *toaster = SearchTsrCache(toasterid);
++
++		toaster->deltoast(value, is_speculative);
++	}
++}
++
+ /*
+  * Perform appropriate cleanup after one tuple has been subjected to TOAST.
+  */
+@@ -305,7 +411,7 @@ toast_tuple_cleanup(ToastTupleContext *ttc)
+ 			ToastAttrInfo *attr = &ttc->ttc_attr[i];
+ 
+ 			if ((attr->tai_colflags & TOASTCOL_NEEDS_DELETE_OLD) != 0)
+-				toast_delete_datum(ttc->ttc_rel, ttc->ttc_oldvalues[i], false);
++				toast_delete_external_datum(PointerGetDatum(ttc->ttc_oldvalues[i]), false);
+ 		}
+ 	}
+ }
+@@ -324,14 +430,618 @@ toast_delete_external(Relation rel, Datum *values, bool *isnull,
+ 
+ 	for (i = 0; i < numAttrs; i++)
+ 	{
+-		if (TupleDescAttr(tupleDesc, i)->attlen == -1)
++		if (TupleDescAttr(tupleDesc, i)->attlen == -1 && !isnull[i])
++			toast_delete_external_datum(PointerGetDatum(values[i]),
++										is_speculative);
++	}
++}
++
++/* ----------
++ * toast_decompress_datum -
++ *
++ * Decompress a compressed version of a varlena datum
++ */
++struct varlena *
++toast_decompress_datum(struct varlena *attr)
++{
++	ToastCompressionId cmid;
++
++	Assert(VARATT_IS_COMPRESSED(attr));
++
++	/*
++	 * Fetch the compression method id stored in the compression header and
++	 * decompress the data using the appropriate decompression routine.
++	 */
++	cmid = TOAST_COMPRESS_METHOD(attr);
++	switch (cmid)
++	{
++		case TOAST_PGLZ_COMPRESSION_ID:
++			return pglz_decompress_datum(attr);
++		case TOAST_LZ4_COMPRESSION_ID:
++			return lz4_decompress_datum(attr);
++		default:
++			elog(ERROR, "invalid compression method id %d", cmid);
++			return NULL;		/* keep compiler quiet */
++	}
++}
++
++/* ----------
++ * toast_compress_datum -
++ *
++ *	Create a compressed version of a varlena datum
++ *
++ *	If we fail (ie, compressed result is actually bigger than original)
++ *	then return NULL.  We must not use compressed data if it'd expand
++ *	the tuple!
++ *
++ *	We use VAR{SIZE,DATA}_ANY so we can handle short varlenas here without
++ *	copying them.  But we can't handle external or compressed datums.
++ * ----------
++ */
++Datum
++toast_compress_datum(Datum value, char cmethod)
++{
++	struct varlena *tmp = NULL;
++	int32		valsize;
++	ToastCompressionId cmid = TOAST_INVALID_COMPRESSION_ID;
++
++	Assert(!VARATT_IS_EXTERNAL(DatumGetPointer(value)));
++	Assert(!VARATT_IS_COMPRESSED(DatumGetPointer(value)));
++
++	valsize = VARSIZE_ANY_EXHDR(DatumGetPointer(value));
++
++	/* If the compression method is not valid, use the current default */
++	if (!CompressionMethodIsValid(cmethod))
++		cmethod = default_toast_compression;
++
++	/*
++	 * Call appropriate compression routine for the compression method.
++	 */
++	switch (cmethod)
++	{
++		case TOAST_PGLZ_COMPRESSION:
++			tmp = pglz_compress_datum((const struct varlena *) value);
++			cmid = TOAST_PGLZ_COMPRESSION_ID;
++			break;
++		case TOAST_LZ4_COMPRESSION:
++			tmp = lz4_compress_datum((const struct varlena *) value);
++			cmid = TOAST_LZ4_COMPRESSION_ID;
++			break;
++		default:
++			elog(ERROR, "invalid compression method %c", cmethod);
++	}
++
++	if (tmp == NULL)
++		return PointerGetDatum(NULL);
++
++	/*
++	 * We recheck the actual size even if compression reports success, because
++	 * it might be satisfied with having saved as little as one byte in the
++	 * compressed data --- which could turn into a net loss once you consider
++	 * header and alignment padding.  Worst case, the compressed format might
++	 * require three padding bytes (plus header, which is included in
++	 * VARSIZE(tmp)), whereas the uncompressed format would take only one
++	 * header byte and no padding if the value is short enough.  So we insist
++	 * on a savings of more than 2 bytes to ensure we have a gain.
++	 */
++	if (VARSIZE(tmp) < valsize - 2)
++	{
++		/* successful compression */
++		Assert(cmid != TOAST_INVALID_COMPRESSION_ID);
++		TOAST_COMPRESS_SET_SIZE_AND_COMPRESS_METHOD(tmp, valsize, cmid);
++		return PointerGetDatum(tmp);
++	}
++	else
++	{
++		/* incompressible data */
++		pfree(tmp);
++		return PointerGetDatum(NULL);
++	}
++}
++
++/* ----------
++ * toast_decompress_datum_slice -
++ *
++ * Decompress the front of a compressed version of a varlena datum.
++ * offset handling happens in detoast_attr_slice.
++ * Here we just decompress a slice from the front.
++ */
++struct varlena *
++toast_decompress_datum_slice(struct varlena *attr, int32 slicelength)
++{
++	ToastCompressionId cmid;
++
++	Assert(VARATT_IS_COMPRESSED(attr));
++
++	/*
++	 * Some callers may pass a slicelength that's more than the actual
++	 * decompressed size.  If so, just decompress normally.  This avoids
++	 * possibly allocating a larger-than-necessary result object, and may be
++	 * faster and/or more robust as well.  Notably, some versions of liblz4
++	 * have been seen to give wrong results if passed an output size that is
++	 * more than the data's true decompressed size.
++	 */
++	if ((uint32) slicelength >= TOAST_COMPRESS_EXTSIZE(attr))
++		return toast_decompress_datum(attr);
++
++	/*
++	 * Fetch the compression method id stored in the compression header and
++	 * decompress the data slice using the appropriate decompression routine.
++	 */
++	cmid = TOAST_COMPRESS_METHOD(attr);
++	switch (cmid)
++	{
++		case TOAST_PGLZ_COMPRESSION_ID:
++			return pglz_decompress_datum_slice(attr, slicelength);
++		case TOAST_LZ4_COMPRESSION_ID:
++			return lz4_decompress_datum_slice(attr, slicelength);
++		default:
++			elog(ERROR, "invalid compression method id %d", cmid);
++			return NULL;		/* keep compiler quiet */
++	}
++}
++
++/* ----------
++ * detoast_external_attr -
++ *
++ *	Public entry point to get back a toasted value from
++ *	external source (possibly still in compressed format).
++ *
++ * This will return a datum that contains all the data internally, ie, not
++ * relying on external storage or memory, but it can still be compressed or
++ * have a short header.  Note some callers assume that if the input is an
++ * EXTERNAL datum, the result will be a pfree'able chunk.
++ * ----------
++ */
++struct varlena *
++detoast_external_attr(struct varlena *attr)
++{
++	struct varlena *result;
++
++	if (VARATT_IS_EXTERNAL_ONDISK(attr))
++	{
++		TsrRoutine *toaster = SearchTsrCache(DEFAULT_TOASTER_OID);
++		return (struct varlena *) DatumGetPointer(toaster->detoast(PointerGetDatum(attr), 0, -1));
++	}
++	else if (VARATT_IS_EXTERNAL_INDIRECT(attr))
++	{
++		/*
++		 * This is an indirect pointer --- dereference it
++		 */
++		struct varatt_indirect redirect;
++
++		VARATT_EXTERNAL_GET_POINTER(redirect, attr);
++		attr = (struct varlena *) redirect.pointer;
++
++		/* nested indirect Datums aren't allowed */
++		Assert(!VARATT_IS_EXTERNAL_INDIRECT(attr));
++
++		/* recurse if value is still external in some other way */
++		if (VARATT_IS_EXTERNAL(attr))
++			return detoast_external_attr(attr);
++
++		/*
++		 * Copy into the caller's memory context, in case caller tries to
++		 * pfree the result.
++		 */
++		result = (struct varlena *) palloc(VARSIZE_ANY(attr));
++		memcpy(result, attr, VARSIZE_ANY(attr));
++	}
++	else if (VARATT_IS_EXTERNAL_EXPANDED(attr))
++	{
++		/*
++		 * This is an expanded-object pointer --- get flat format
++		 */
++		ExpandedObjectHeader *eoh;
++		Size		resultsize;
++
++		eoh = DatumGetEOHP(PointerGetDatum(attr));
++		resultsize = EOH_get_flat_size(eoh);
++		result = (struct varlena *) palloc(resultsize);
++		EOH_flatten_into(eoh, (void *) result, resultsize);
++	}
++	else if (VARATT_IS_CUSTOM(attr))
++	{
++		Oid	toasterid = VARATT_CUSTOM_GET_TOASTERID(attr);
++		TsrRoutine *toaster = SearchTsrCache(toasterid);
++		return (struct varlena *) DatumGetPointer(toaster->detoast(PointerGetDatum(attr), 0, -1));
++	}
++	else
++	{
++		/*
++		 * This is a plain value inside of the main tuple - why am I called?
++		 */
++		result = attr;
++	}
++
++	return result;
++}
++
++
++/* ----------
++ * detoast_attr -
++ *
++ *	Public entry point to get back a toasted value from compression
++ *	or external storage.  The result is always non-extended varlena form.
++ *
++ * Note some callers assume that if the input is an EXTERNAL or COMPRESSED
++ * datum, the result will be a pfree'able chunk.
++ * ----------
++ */
++struct varlena *
++detoast_attr(struct varlena *attr)
++{
++	if (VARATT_IS_EXTERNAL_ONDISK(attr))
++	{
++		/*
++		 * This is an externally stored datum --- fetch it back from there
++		 */
++		TsrRoutine *toaster = SearchTsrCache(DEFAULT_TOASTER_OID);
++		attr = (struct varlena *) DatumGetPointer(toaster->detoast(PointerGetDatum(attr), 0, -1));
++
++		/* If it's compressed, decompress it */
++		if (VARATT_IS_COMPRESSED(attr))
+ 		{
+-			Datum		value = values[i];
++			struct varlena *tmp = attr;
+ 
+-			if (isnull[i])
+-				continue;
+-			else if (VARATT_IS_EXTERNAL_ONDISK(PointerGetDatum(value)))
+-				toast_delete_datum(rel, value, is_speculative);
++			attr = toast_decompress_datum(tmp);
++			pfree(tmp);
+ 		}
+ 	}
++	else if (VARATT_IS_EXTERNAL_INDIRECT(attr))
++	{
++		/*
++		 * This is an indirect pointer --- dereference it
++		 */
++		struct varatt_indirect redirect;
++
++		VARATT_EXTERNAL_GET_POINTER(redirect, attr);
++		attr = (struct varlena *) redirect.pointer;
++
++		/* nested indirect Datums aren't allowed */
++		Assert(!VARATT_IS_EXTERNAL_INDIRECT(attr));
++
++		/* recurse in case value is still extended in some other way */
++		attr = detoast_attr(attr);
++
++		/* if it isn't, we'd better copy it */
++		if (attr == (struct varlena *) redirect.pointer)
++		{
++			struct varlena *result;
++
++			result = (struct varlena *) palloc(VARSIZE_ANY(attr));
++			memcpy(result, attr, VARSIZE_ANY(attr));
++			attr = result;
++		}
++	}
++	else if (VARATT_IS_EXTERNAL_EXPANDED(attr))
++	{
++		/*
++		 * This is an expanded-object pointer --- get flat format
++		 */
++		attr = detoast_external_attr(attr);
++		/* flatteners are not allowed to produce compressed/short output */
++		Assert(!VARATT_IS_EXTENDED(attr));
++	}
++	else if (VARATT_IS_COMPRESSED(attr))
++	{
++		/*
++		 * This is a compressed value inside of the main tuple
++		 */
++		attr = toast_decompress_datum(attr);
++	}
++	else if (VARATT_IS_CUSTOM(attr))
++	{
++		Oid	toasterid = VARATT_CUSTOM_GET_TOASTERID(attr);
++		TsrRoutine *toaster = SearchTsrCache(toasterid);
++		attr = (struct varlena *) DatumGetPointer(toaster->detoast(PointerGetDatum(attr), 0, -1));
++	}
++	else if (VARATT_IS_SHORT(attr))
++	{
++		/*
++		 * This is a short-header varlena --- convert to 4-byte header format
++		 */
++		Size		data_size = VARSIZE_SHORT(attr) - VARHDRSZ_SHORT;
++		Size		new_size = data_size + VARHDRSZ;
++		struct varlena *new_attr;
++
++		new_attr = (struct varlena *) palloc(new_size);
++		SET_VARSIZE(new_attr, new_size);
++		memcpy(VARDATA(new_attr), VARDATA_SHORT(attr), data_size);
++		attr = new_attr;
++	}
++
++	return attr;
++}
++
++
++/* ----------
++ * detoast_attr_slice -
++ *
++ *		Public entry point to get back part of a toasted value
++ *		from compression or external storage.
++ *
++ * sliceoffset is where to start (zero or more)
++ * If slicelength < 0, return everything beyond sliceoffset
++ * ----------
++ */
++struct varlena *
++detoast_attr_slice(struct varlena *attr,
++				   int32 sliceoffset, int32 slicelength)
++{
++	struct varlena *preslice;
++	struct varlena *result;
++	char	   *attrdata;
++	int32		slicelimit;
++	int32		attrsize;
++
++	if (sliceoffset < 0)
++		elog(ERROR, "invalid sliceoffset: %d", sliceoffset);
++
++	/*
++	 * Compute slicelimit = offset + length, or -1 if we must fetch all of the
++	 * value.  In case of integer overflow, we must fetch all.
++	 */
++	if (slicelength < 0)
++		slicelimit = -1;
++	else if (pg_add_s32_overflow(sliceoffset, slicelength, &slicelimit))
++		slicelength = slicelimit = -1;
++
++	if (VARATT_IS_EXTERNAL_ONDISK(attr))
++	{
++		struct varatt_external toast_pointer;
++		TsrRoutine *toaster = SearchTsrCache(DEFAULT_TOASTER_OID);
++
++		VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
++
++		/* fast path for non-compressed external datums */
++		if (!VARATT_EXTERNAL_IS_COMPRESSED(toast_pointer))
++		{
++			return (struct varlena *) DatumGetPointer(toaster->detoast(PointerGetDatum(attr), sliceoffset, slicelength));
++		}
++
++		/*
++		 * For compressed values, we need to fetch enough slices to decompress
++		 * at least the requested part (when a prefix is requested).
++		 * Otherwise, just fetch all slices.
++		 */
++		if (slicelimit >= 0)
++		{
++			int32		max_size = VARATT_EXTERNAL_GET_EXTSIZE(toast_pointer);
++
++			/*
++			 * Determine maximum amount of compressed data needed for a prefix
++			 * of a given length (after decompression).
++			 *
++			 * At least for now, if it's LZ4 data, we'll have to fetch the
++			 * whole thing, because there doesn't seem to be an API call to
++			 * determine how much compressed data we need to be sure of being
++			 * able to decompress the required slice.
++			 */
++			if (VARATT_EXTERNAL_GET_COMPRESS_METHOD(toast_pointer) ==
++				TOAST_PGLZ_COMPRESSION_ID)
++				max_size = pglz_maximum_compressed_size(slicelimit, max_size);
++
++			/*
++			 * Fetch enough compressed slices (compressed marker will get set
++			 * automatically).
++			 */
++
++			preslice = (struct varlena *) DatumGetPointer(toaster->detoast(PointerGetDatum(attr), 0, max_size));
++		}
++		else
++		{
++			struct varatt_external toast_pointer;
++			VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
++
++			preslice = (struct varlena *) DatumGetPointer(toaster->detoast(PointerGetDatum(attr), 0, -1));
++		}
++	}
++	else if (VARATT_IS_EXTERNAL_INDIRECT(attr))
++	{
++		struct varatt_indirect redirect;
++
++		VARATT_EXTERNAL_GET_POINTER(redirect, attr);
++
++		/* nested indirect Datums aren't allowed */
++		Assert(!VARATT_IS_EXTERNAL_INDIRECT(redirect.pointer));
++
++		return detoast_attr_slice(redirect.pointer,
++								  sliceoffset, slicelength);
++	}
++	else if (VARATT_IS_EXTERNAL_EXPANDED(attr))
++	{
++		/* pass it off to detoast_external_attr to flatten */
++		preslice = detoast_external_attr(attr);
++	}
++	else if (VARATT_IS_CUSTOM(attr))
++	{
++		Oid	toasterid = VARATT_CUSTOM_GET_TOASTERID(attr);
++		TsrRoutine *toaster = SearchTsrCache(toasterid);
++		return (struct varlena *) DatumGetPointer(toaster->detoast(PointerGetDatum(attr), sliceoffset, slicelength));
++	}
++
++	else
++		preslice = attr;
++
++	Assert(!VARATT_IS_EXTERNAL(preslice));
++
++	if (VARATT_IS_COMPRESSED(preslice))
++	{
++		struct varlena *tmp = preslice;
++
++		/* Decompress enough to encompass the slice and the offset */
++		if (slicelimit >= 0)
++			preslice = toast_decompress_datum_slice(tmp, slicelimit);
++		else
++			preslice = toast_decompress_datum(tmp);
++
++		if (tmp != attr)
++			pfree(tmp);
++	}
++
++	if (VARATT_IS_SHORT(preslice))
++	{
++		attrdata = VARDATA_SHORT(preslice);
++		attrsize = VARSIZE_SHORT(preslice) - VARHDRSZ_SHORT;
++	}
++	else
++	{
++		attrdata = VARDATA(preslice);
++		attrsize = VARSIZE(preslice) - VARHDRSZ;
++	}
++
++	/* slicing of datum for compressed cases and plain value */
++
++	if (sliceoffset >= attrsize)
++	{
++		sliceoffset = 0;
++		slicelength = 0;
++	}
++	else if (slicelength < 0 || slicelimit > attrsize)
++		slicelength = attrsize - sliceoffset;
++
++	result = (struct varlena *) palloc(slicelength + VARHDRSZ);
++	SET_VARSIZE(result, slicelength + VARHDRSZ);
++
++	memcpy(VARDATA(result), attrdata + sliceoffset, slicelength);
++
++	if (preslice != attr)
++		pfree(preslice);
++
++	return result;
+ }
++
++/* ----------
++ * toast_raw_datum_size -
++ *
++ *	Return the raw (detoasted) size of a varlena datum
++ *	(including the VARHDRSZ header)
++ * ----------
++ */
++Size
++toast_raw_datum_size(Datum value)
++{
++	struct varlena *attr = (struct varlena *) DatumGetPointer(value);
++	Size		result;
++
++	if (VARATT_IS_EXTERNAL_ONDISK(attr))
++	{
++		/* va_rawsize is the size of the original datum -- including header */
++		struct varatt_external toast_pointer;
++
++		VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
++		result = toast_pointer.va_rawsize;
++	}
++	else if (VARATT_IS_EXTERNAL_INDIRECT(attr))
++	{
++		struct varatt_indirect toast_pointer;
++
++		VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
++
++		/* nested indirect Datums aren't allowed */
++		Assert(!VARATT_IS_EXTERNAL_INDIRECT(toast_pointer.pointer));
++
++		return toast_raw_datum_size(PointerGetDatum(toast_pointer.pointer));
++	}
++	else if (VARATT_IS_EXTERNAL_EXPANDED(attr))
++	{
++		result = EOH_get_flat_size(DatumGetEOHP(value));
++	}
++	else if (VARATT_IS_COMPRESSED(attr))
++	{
++		/* here, va_rawsize is just the payload size */
++		result = VARDATA_COMPRESSED_GET_EXTSIZE(attr) + VARHDRSZ;
++	}
++	else if (VARATT_IS_CUSTOM(attr))
++	{
++		/*
++		 * Custom toaster raw size of data
++		 */
++		result = VARATT_CUSTOM_GET_DATA_RAW_SIZE(value);
++	}
++	else if (VARATT_IS_SHORT(attr))
++	{
++		/*
++		 * we have to normalize the header length to VARHDRSZ or else the
++		 * callers of this function will be confused.
++		 */
++		result = VARSIZE_SHORT(attr) - VARHDRSZ_SHORT + VARHDRSZ;
++	}
++	else
++	{
++		/* plain untoasted datum */
++		result = VARSIZE(attr);
++	}
++	return result;
++}
++
++/* ----------
++ * toast_datum_size
++ *
++ *	Return the physical storage size (possibly compressed) of a varlena datum
++ * ----------
++ */
++Size
++toast_datum_size(Datum value)
++{
++	struct varlena *attr = (struct varlena *) DatumGetPointer(value);
++	Size		result;
++
++	if (VARATT_IS_EXTERNAL_ONDISK(attr))
++	{
++		/*
++		 * Attribute is stored externally - return the extsize whether
++		 * compressed or not.  We do not count the size of the toast pointer
++		 * ... should we?
++		 */
++		struct varatt_external toast_pointer;
++
++		VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
++		result = VARATT_EXTERNAL_GET_EXTSIZE(toast_pointer);
++	}
++	else if (VARATT_IS_EXTERNAL_INDIRECT(attr))
++	{
++		struct varatt_indirect toast_pointer;
++
++		VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr);
++
++		/* nested indirect Datums aren't allowed */
++		Assert(!VARATT_IS_EXTERNAL_INDIRECT(attr));
++
++		return toast_datum_size(PointerGetDatum(toast_pointer.pointer));
++	}
++	else if (VARATT_IS_EXTERNAL_EXPANDED(attr))
++	{
++		result = EOH_get_flat_size(DatumGetEOHP(value));
++	}
++	else if (VARATT_IS_CUSTOM(attr))
++	{
++		result = VARATT_CUSTOM_GET_DATA_SIZE(attr);
++	}
++	else if (VARATT_IS_SHORT(attr))
++	{
++		result = VARSIZE_SHORT(attr);
++	}
++	else
++	{
++		/*
++		 * Attribute is stored inline either compressed or not, just calculate
++		 * the size of the datum in either case.
++		 */
++		result = VARSIZE(attr);
++	}
++	return result;
++}
++
++void
++fetch_toast_slice(Relation toastrel, Oid valueid,
++					   struct varlena *attr, int32 attrsize,
++					   int32 sliceoffset, int32 slicelength,
++					   struct varlena *result)
++{
++	toast_fetch_toast_slice( toastrel, valueid,
++					   attr, attrsize,
++					   sliceoffset, slicelength,
++					   result);
++}
+\ No newline at end of file
+diff --git a/src/backend/access/toast/Makefile b/src/backend/access/toast/Makefile
+new file mode 100644
+index 0000000000..ef5103ecfb
+--- /dev/null
++++ b/src/backend/access/toast/Makefile
+@@ -0,0 +1,18 @@
++#-------------------------------------------------------------------------
++#
++# Makefile--
++#    Makefile for access/toast
++#
++# IDENTIFICATION
++#    src/backend/access/toast/heap/Makefile
++#
++#-------------------------------------------------------------------------
++
++subdir = src/backend/access/toast
++top_builddir = ../../../..
++include $(top_builddir)/src/Makefile.global
++
++OBJS = \
++	generic_toaster.o
++
++include $(top_srcdir)/src/backend/common.mk
+diff --git a/src/backend/access/toast/README.toastapi b/src/backend/access/toast/README.toastapi
+new file mode 100644
+index 0000000000..8e28201836
+--- /dev/null
++++ b/src/backend/access/toast/README.toastapi
+@@ -0,0 +1,432 @@
++Pluggable TOAST
++
++I. What is Pluggable TOAST
++
++TOAST is slicing and storing an oversized value externally to Tuple.
++Currently TOAST is a part of Heap AM (Core). Not extensible, has
++same strategy for all datatypes, and not effective for structured
++data (json) or data required special workflow (bytea).
++
++Pluggable TOAST propose storing a value outside Tuple, with means
++and storage depending on a specific entity incapsulating all storage
++mechanics and hiding it from Table AM which calls it - thi entity we
++are calling Toaster. Advantages over standard standard TOAST - detached
++from Heap AM, has extensible TOAST API allowing plugging in custom
++Toasters.
++
++In short:
++How TOAST Works
++- When tuple size exceeds some internal limit Heap decides to TOAST
++  large attributes
++- Attribute stored in TOAST relation and replaced with Toast Pointer
++- 4 strategies depending on storage type
++- TOAST does not know anything about data being TOASTed
++
++How Pluggable TOAST Works
++- Attribute is replaced with Custom Toast Pointer created by specific
++  Toaster
++- TOAST and storage details are hidden from AM behind the Toaster
++- Toaster can use any knowledge of data structure and workflow
++- Same data could be TOASTed with different Toasters
++
++II. SQL Syntax and System Catalog
++
++Pluggable TOAST introduces new entity into system catalog - PG_TOASTER
++table where all Toasters reside:
++
++select * from PG_TOASTER;
++  oid  |    tsrname    |       tsrhandler
++-------+---------------+-------------------------
++  9864 | deftoaster    | default_toaster_handler
++(1 rows)
++
++Where tsrname is the name of the Toaster used in SQL queries and
++tsrhandler is Toaster handler function defined by developer.
++
++Pluggable TOAST extends SQL syntax:
++1) For CREATE TABLE -
++CREATE TABLE t ( c <type> STORAGE external TOASTER <t1> );
++2) ALTER TABLE ALTER COLUMN
++ALTER TABLE t ALTER COLUMN c SET TOASTER <t1>;
++where <t1> is toaster name registered in PG_TOASTER table.
++Please note that for custom Toasters STORAGE must be explicitly stated
++as EXTERNAL.
++Default toaster has toaster name "deftoaster", and it is applied
++implicitly if not stated otherwise. But if you want to use it
++explicitly it is done as with custom Toasters:
++
++ALTER TABLE t ALTER COLUMN c SET TOASTER deftoaster;
++
++III. SQL Syntax Example
++
++SQL definition of new Toaster Extension:
++
++CREATE FUNCTION custom_toaster_handler(internal)
++RETURNS toaster_handler
++AS 'MODULE_PATHNAME'
++LANGUAGE C;
++
++CREATE TOASTER custom_toaster HANDLER custom_toaster_handler;
++
++SQL –  install custom Toaster:
++
++CREATE EXTENSION custom_toaster;
++select * from pg_toaster;
++  oid  |    tsrname     |       tsrhandler
++-------+----------------+-------------------------
++  9864 | deftoaster     | default_toaster_handler
++ 32772 | custom_toaster | custom_toaster_handler
++
++Usage example:
++
++CREATE TABLE tst1 (
++    c1 text STORAGE plain,
++    c2 text STORAGE external TOASTER custom_toaster,
++    id int4
++);
++ALTER TABLE tst1 ALTER COLUMN c1 SET TOASTER custom_toaster;
++=# \d+ tst1
++ Column |  Type   | Collation | Nullable | Default | Storage  |  Toaster       |...
++--------+---------+-----------+----------+---------+----------+----------------+...
++ c1     | text    |           |          |         | plain    | deftoaster     |...
++ c2     | text    |           |          |         | external | custom_toaster |...
++ id     | integer |           |          |         | plain    |                |...
++Access method: heap
++
++=# \d pg_attribute
++               Table "pg_catalog.pg_attribute"
++     Column     |   Type    | Collation | Nullable | Default
++----------------+-----------+-----------+----------+---------
++ attrelid       | oid       |           | not null |
++ attname        | name      |           | not null |
++...
++ attstorage     | "char"    |           | not null |
++ atttoaster     | oid       |           | not null |
++ attcompression | "char"    |           | not null |
++...
++
++
++IV. Dummy Toaster
++
++For the sake of developers eager to develop their own Custom
++Toasters we provide DUMMY TOASTER extension which is simple
++Toaster that does nothing with the data passed to it except
++checking data length and emitting error message if data size
++exceeds hardcoded limit of 1024 bytes.
++
++Usage example:
++
++CREATE EXTENSION dummy_toaster;
++
++select * from PG_TOASTER;
++  oid  |    tsrname    |       tsrhandler
++-------+---------------+-------------------------
++  9864 | deftoaster    | default_toaster_handler
++ 16386 | dummy_toaster | dummy_toaster_handler
++(2 rows)
++
++CREATE TABLE tst_failed (
++	t text TOASTER dummy_toaster TOASTER dummy_toaster
++);
++ERROR:  multiple TOASTER clauses not allowed
++CREATE TABLE tst1 (
++	f text STORAGE plain,
++	t text STORAGE external TOASTER dummy_toaster,
++	l int
++);
++SELECT  setseed(0);
++ setseed
++---------
++
++(1 row)
++
++INSERT INTO tst1
++	SELECT repeat('a', 2000)::text as f, t.t as t, length(t.t) as l FROM
++		(SELECT
++			repeat(random()::text, (20+30*random())::int) as t
++		 FROM
++			generate_series(1, 32) as  i) as t;
++SELECT length(t), l, length(t) = l FROM tst1 ORDER BY 1, 3;
++ length |  l  | ?column?
++--------+-----+----------
++    391 | 391 | t
++    414 | 414 | t
++    437 | 437 | t
++    442 | 442 | t
++    448 | 448 | t
++    450 | 450 | t
++    540 | 540 | t
++    540 | 540 | t
++    551 | 551 | t
++    558 | 558 | t
++    594 | 594 | t
++    612 | 612 | t
++    630 | 630 | t
++    646 | 646 | t
++    648 | 648 | t
++    648 | 648 | t
++    665 | 665 | t
++    666 | 666 | t
++    684 | 684 | t
++    702 | 702 | t
++    738 | 738 | t
++    738 | 738 | t
++    741 | 741 | t
++    756 | 756 | t
++    756 | 756 | t
++    774 | 774 | t
++    792 | 792 | t
++    798 | 798 | t
++    833 | 833 | t
++    836 | 836 | t
++    855 | 855 | t
++    882 | 882 | t
++(32 rows)
++
++SELECT attnum, attname, atttypid, attstorage, tsrname
++	FROM pg_attribute, pg_toaster t
++	WHERE attrelid = 'tst1'::regclass and attnum>0 and t.oid = atttoaster
++	ORDER BY attnum;
++ attnum | attname | atttypid | attstorage |    tsrname
++--------+---------+----------+------------+---------------
++      1 | f       |       25 | p          | deftoaster
++      2 | t       |       25 | e          | dummy_toaster
++(2 rows)
++
++CREATE TABLE tst2 (
++	t text
++);
++SELECT attnum, attname, atttypid, attstorage, tsrname
++	FROM pg_attribute, pg_toaster t
++	WHERE attrelid = 'tst2'::regclass and attnum>0 and t.oid = atttoaster
++	ORDER BY attnum;
++ attnum | attname | atttypid | attstorage |  tsrname
++--------+---------+----------+------------+------------
++      1 | t       |       25 | x          | deftoaster
++(1 row)
++
++
++V. Source Changes
++
++Changed sources:
++src/include/access/toasterapi.h
++src/backend/access/index/toasterapi.c
++src/include/catalog/pg_toaster.h
++src/include/access/detoast.h
++src/backend/access/common/detoast.c
++src/include/postgres.h
++src/backend/access/common/toast_internals.c
++src/backend/access/heap/heaptoast.c
++
++contrib/dummy_toaster/dummy_toaster.c
++
++1) src/include/access/toasterapi.h
++Definition of TOAST API macros, set of methods to implement and
++TsrRoutine (analogous to Table AM Routine) structure, to pass
++Toaster's methods to caller.
++Method set consists of:
++	toast_init 	- function used to initialize TOAST,
++        i.e. create TOAST table and other preventive actions;
++	toast 		- (!) mandatory function, TOAST incoming value
++        (Datum) implementation;
++	update_toast 	- update existing TOASTed value. Generic
++        (default) TOAST does not implement Update, it can only
++        do full detoast, mark old TOAST tuple as dead, and toast
++        and store an updated value;
++	copy_toast 	- create copy of the TOASTed value;
++	detoast 	- (!) mandatory function, detoast value or it's
++        slice of given length;
++	deltoast 	- delete TOASTed value from TOAST table;
++	get_vtable 	- returns virtual functions table - structure
++        containing pointers to functions extending pre-defined
++        function set;
++	toastervalidate - (!) mandatory function, validates Toaster
++        for given data;
++
++Please note: functions highlighted with "(!)" are mandatory and
++must be implemented. Other functions are optional.
++
++Toaster search methods used for lookup also defined here
++GetTsrRoutine - calls Toaster handler and returs it for further use
++GetTsrRoutineByOid - used in search and validate methods
++SearchTsrCache - searches cached Toaster routines by Toaster OID
++    and returns one if found (fast lookup)
++validateToaster - used in tablecmds.c to validate Toaster OID
++Implemented in
++2) src/backend/access/index/toasterapi.c
++
++3) src/include/catalog/pg_toaster.h
++Definition of system catalog pg_toaster table. All TOASTers reside here.
++TOASTers are available via Toaster OID (from C) or Toaster name (from SQL).
++
++4) src/include/access/detoast.h
++Headers for higher-lever Detoast functions used in Heap AM, from where
++Toaster methods are called. Specific to internals of Heap AM, not affected
++by TOAST API.
++Implemented in
++5) src/backend/access/common/detoast.c
++
++6) src/include/postgres.h
++Here resides definition of TOAST Pointer structures, old (External)
++and new (Custom).
++Custom TOAST Pointer uses 16 bit alignment, and contains fields mandatory
++for Toaster lookup (Toaster OID), Executor checks (va_rawsize), and tail with
++variable length for custom data (va_toasterdata) with it's length
++(va_toasterdatalen). Variable part of Custom TOAST pointer could contain any
++other data, structures and so on, required by Toaster implementation.
++
++New structure definition:
++typedef struct varatt_custom
++{
++	uint16			va_toasterdatalen;/* total size of toast pointer, < BLCKSZ */
++	uint32align16	va_rawsize;		/* Original data size (includes header) */
++	uint32align16	va_toasterid;	/* Toaster ID, actually Oid */
++	char		va_toasterdata[FLEXIBLE_ARRAY_MEMBER];	/* Custom toaster data */
++}			varatt_custom;
++
++For comparision, old (External) TOAST Pointer:
++typedef struct varatt_external
++{
++	int32		va_rawsize;		/* Original data size (includes header) */
++	uint32		va_extinfo;		/* External saved size (without header) and
++								 * compression method */
++	Oid			va_valueid;		/* Unique ID of value within TOAST table */
++	Oid			va_toastrelid;	/* RelID of TOAST table containing it */
++}			varatt_external;
++is not aligned.
++
++TOAST pointer is a sub-structure of varlena with Vartag byte (varattrib_1b_e):
++
++/* TOAST pointers are a subset of varattrib_1b with an identifying tag byte */
++typedef struct
++{
++	uint8		va_header;		/* Always 0x80 or 0x01 */
++	uint8		va_tag;			/* Type of datum */
++	char		va_data[FLEXIBLE_ARRAY_MEMBER]; /* Type-specific data */
++} varattrib_1b_e;
++
++When casting from varlena structure Custom TOAST pointer is recognized from
++External by value of field "va_tag":
++
++typedef enum vartag_external
++{
++	VARTAG_INDIRECT = 1,
++	VARTAG_EXPANDED_RO = 2,
++	VARTAG_EXPANDED_RW = 3,
++	VARTAG_CUSTOM = 4, /* New tag for CUSTOM pointers */
++	VARTAG_ONDISK = 18,
++} vartag_external;
++
++So, like External TOAST pointers Custom ones have the same set of macros
++to use in development:
++
++#define VARHDRSZ_EXTERNAL		offsetof(varattrib_1b_e, va_data)
++#define VARHDRSZ_CUSTOM			offsetof(varattrib_1b_e, va_data)
++#define VARATT_CUSTOM_GET_TOASTPOINTER(PTR) \
++	((varatt_custom *) VARDATA_EXTERNAL(PTR))
++
++#define VARATT_CUSTOM_GET_TOASTERID(PTR) \
++	(get_uint32align16(&VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_toasterid))
++
++#define VARATT_CUSTOM_SET_TOASTERID(PTR, V) \
++	(set_uint32align16(&VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_toasterid, (V)))
++
++#define VARATT_CUSTOM_GET_DATA_RAW_SIZE(PTR) \
++	(get_uint32align16(&VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_rawsize))
++
++#define VARATT_CUSTOM_SET_DATA_RAW_SIZE(PTR, V) \
++	(set_uint32align16(&VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_rawsize, (V)))
++
++#define VARATT_CUSTOM_GET_DATA_SIZE(PTR) \
++	((int32) VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_toasterdatalen)
++
++#define VARATT_CUSTOM_SET_DATA_SIZE(PTR, V) \
++	(VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_toasterdatalen = (V))
++
++#define VARATT_CUSTOM_GET_DATA(PTR) \
++	(VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_toasterdata)
++
++#define VARATT_CUSTOM_SIZE(datalen) \
++	((Size) VARHDRSZ_EXTERNAL + offsetof(varatt_custom, va_toasterdata) + (datalen))
++
++#define VARSIZE_CUSTOM(PTR)	VARATT_CUSTOM_SIZE(VARATT_CUSTOM_GET_DATA_SIZE(PTR))
++
++
++5) src/backend/access/common/toast_internals.c
++Here are internal functions currently used by Toasters, implementing storing
++and fetching data. Current Toasters implementations use Heap AM, but due to
++all storage mechanics is hidden from TAM that calls Toaster any Toaster could
++implement different storage techniques, with different AMs, and could even
++implement independent storage. The examples of different storage implementations
++within existing AM are Default Toaster implementation without usage of indexes
++and large objects toaster to store LOBs without limitations of pg_largeobject
++functionality.
++
++7) src/backend/access/heap/heaptoast.c
++Heap-specific definitions for external and compressed storage of variable size
++attributes. Insert, update and fetch. heap_toast_insert_or_update method contains
++Heap AM TOAST data storage strategies, deciding if TOAST will be used to store
++external and extended data according to overall Tuple size.
++Strategies explanation (from comments):
++>>>
++ Compress and/or save external until data fits into target length
++
++	1: Inline compress attributes with attstorage EXTENDED, and store very
++	   large attributes with attstorage EXTENDED or EXTERNAL external
++	   immediately
++	2: Store attributes with attstorage EXTENDED or EXTERNAL external
++	3: Inline compress attributes with attstorage MAIN
++	4: Store attributes with attstorage MAIN external
++
++ Look for attributes with attstorage EXTENDED to compress.  Also find
++ large attributes with attstorage EXTENDED or EXTERNAL, and store them
++ external.
++
++ Attempt to compress it inline, if it has attstorage EXTENDED
++ otherwise has attstorage EXTERNAL, ignore on subsequent compression
++ passes
++
++ If this value is by itself more than maxDataLen (after compression
++ if any), push it out to the toast table immediately, if possible.
++ This avoids uselessly compressing other fields in the common case
++ where we have one long field and several short ones.
++
++ Second we look for attributes of attstorage EXTENDED or EXTERNAL that
++ are still inline, and make them external.  But skip this if there's no
++ toast table to push them to.
++
++ Round 3 - this time we take attributes with storage MAIN into
++ compression
++
++ Finally we store attributes of type MAIN externally.  At this point we
++ increase the target tuple size, so that MAIN attributes aren't stored
++ externally unless really necessary.
++<<<
++
++VI. Tests
++
++Functional Tests
++
++Regular regression tests are fully suitable for testing Default (Generic)
++Toaster, no special tests are needed because it replaces standard TOAST mechanics.
++
++Performance Tests
++
++To test TOAST API overhead over master (current) TOAST implementation the
++following test was used:
++
++        /* CREATE TABLE test_toast_p (id int, jb jsonb); */
++        select pg_column_size(jb ) into t_size FROM test_toast_p WHERE id = k;
++		StartTime := clock_timestamp();
++        /* One of the three following queries was ised in separate cycle, to
++         * test INSERT, UPDATE and SELECT operations execution time, on master
++         * and patched versions */
++        INSERT into test_toast_p values (k,  repeat('a', i*j));
++        UPDATE test_toast_p set jb = repeat('b', pg_column_size(jb)+1) where id=k;
++        PERFORM jb from test_toast_p where id=k;
++
++        EndTime := clock_timestamp();
++        Delta := 1000 * ( extract(epoch from EndTime) - extract(epoch from StartTime) );
++
++Tests shew that TOAST API does not have any overhead in means of performance over
++standard implementation.
+\ No newline at end of file
+diff --git a/src/backend/access/toast/generic_toaster.c b/src/backend/access/toast/generic_toaster.c
+new file mode 100644
+index 0000000000..b09580f090
+--- /dev/null
++++ b/src/backend/access/toast/generic_toaster.c
+@@ -0,0 +1,150 @@
++/*----------------------------------------------------------------------
++ *
++ * generic_toaster.c
++ *		Default (generic) toaster used by Toast tables by default
++ *
++ * Portions Copyright (c) 1996-2022, PostgreSQL Global Development Group
++ * Portions Copyright (c) 1994, Regents of the University of California
++ *
++ * IDENTIFICATION
++ * 	src/backend/access/toast/generic_toaster.c
++ *
++ * NOTES
++ *	  Generic toaster is used by Toast mechanics by default. Existing
++ *	  Toast functions are routed via new API
++ *	  generic_toaster.c is higher-level implementation, where lower-level
++ *	  functions are implemented in toast_internals.c
++ *
++ *----------------------------------------------------------------------
++ */
++
++#include "postgres.h"
++#include "access/heapam.h"
++#include "access/heaptoast.h"
++#include "access/toasterapi.h"
++#include "access/toast_internals.h"
++#include "catalog/pg_am.h"
++#include "catalog/pg_toaster.h"
++#include "catalog/pg_type.h"
++#include "utils/fmgrprotos.h"
++#include "access/toasterapi.h"
++#include "fmgr.h"
++#include "access/htup_details.h"
++#include "utils/builtins.h"
++#include "utils/syscache.h"
++#include "access/xact.h"
++#include "catalog/heap.h"
++#include "catalog/index.h"
++#include "catalog/namespace.h"
++#include "catalog/pg_namespace.h"
++#include "catalog/pg_opclass.h"
++#include "catalog/pg_type.h"
++#include "catalog/toasting.h"
++#include "miscadmin.h"
++#include "nodes/makefuncs.h"
++#include "storage/lock.h"
++#include "utils/rel.h"
++#include "access/relation.h"
++#include "access/table.h"
++#include "access/heapam.h"
++#include "access/genam.h"
++#include "access/toast_helper.h"
++#include "utils/fmgroids.h"
++#include "access/generic_toaster.h"
++
++/*
++ * Callback function signatures --- see toaster.sgml for more info.
++ */
++
++/*
++ * Init function. Creates Toast table for Toasted data storage
++ * Default Toast mechanics uses heap storage mechanics
++ */
++static void
++generic_toast_init(Relation rel, Oid toastoid, Oid toastindexoid, Datum reloptions, LOCKMODE lockmode,
++				 bool check, Oid OIDOldToast)
++{
++	(void) create_toast_table(rel, toastoid, toastindexoid, reloptions, lockmode,
++							  check, OIDOldToast);
++}
++
++
++/*
++ * Generic Toast function. Uses table created in Init function for data storage
++ */
++static Datum
++generic_toast(Relation toast_rel, Oid toasterid, Datum value, Datum oldvalue,
++			 int max_inline_size, int options)
++{
++	Datum result;
++
++	Assert(toast_rel != NULL);
++
++	result = toast_save_datum(toast_rel, value,
++							  (struct varlena *) DatumGetPointer(oldvalue),
++							  options);
++	return result;
++}
++
++/*
++ * Generic Detoast function. Retrieves stored Toasted data, can be used to retrieve
++ * toast slices
++ */
++static Datum
++generic_detoast(Datum toast_ptr, int offset, int length)
++{
++	struct varlena *result = 0;
++	struct varlena *tvalue = (struct varlena*)DatumGetPointer(toast_ptr);
++	struct varatt_external toast_pointer;
++
++	VARATT_EXTERNAL_GET_POINTER(toast_pointer, tvalue);
++	if(offset == 0
++	   && (length < 0 || length >= VARATT_EXTERNAL_GET_EXTSIZE(toast_pointer)))
++	{
++		result = toast_fetch_datum(tvalue);
++	}
++	else
++	{
++		result = toast_fetch_datum_slice(tvalue,
++										 offset, length);
++	}
++
++	return PointerGetDatum(result);
++}
++
++/*
++ * Generic Delete toast data function. Searches for given Toast datum and deletes it
++ * (marks as dead)
++ */
++static void
++generic_delete_toast(Datum value, bool is_speculative)
++{
++	toast_delete_datum(value, is_speculative);
++}
++
++/*
++ * Generic Validate function. Always returns true
++ */
++static bool
++generic_validate (Oid typeoid, char storage, char compression,
++				 Oid amoid, bool false_ok)
++{
++	return true;
++}
++
++Datum
++default_toaster_handler(PG_FUNCTION_ARGS)
++{
++	TsrRoutine *tsrroutine = makeNode(TsrRoutine);
++
++	tsrroutine->init = generic_toast_init;
++	tsrroutine->toast = generic_toast;
++	tsrroutine->detoast = generic_detoast;
++	tsrroutine->deltoast = generic_delete_toast;
++	tsrroutine->update_toast = NULL;
++	tsrroutine->copy_toast = NULL;
++	tsrroutine->get_vtable = NULL;
++	tsrroutine->toastervalidate = generic_validate;
++
++	PG_RETURN_POINTER(tsrroutine);
++}
+diff --git a/src/backend/catalog/Makefile b/src/backend/catalog/Makefile
+index 270c6efd81..33f8dd436d 100644
+--- a/src/backend/catalog/Makefile
++++ b/src/backend/catalog/Makefile
+@@ -44,7 +44,6 @@ OBJS = \
+ 	pg_range.o \
+ 	pg_shdepend.o \
+ 	pg_subscription.o \
+-	pg_toaster.o \
+ 	pg_type.o \
+ 	storage.o \
+ 	toasting.o
+diff --git a/src/backend/catalog/pg_toaster.c b/src/backend/catalog/pg_toaster.c
+deleted file mode 100644
+index feda249782..0000000000
+--- a/src/backend/catalog/pg_toaster.c
++++ /dev/null
+@@ -1,43 +0,0 @@
+-/*-------------------------------------------------------------------------
+- *
+- * pg_toaster.c
+- *		PG_Toaster functions
+- *
+- * Portions Copyright (c) 1996-2021, PostgreSQL Global Development Group
+- * Portions Copyright (c) 1994, Regents of the University of California
+- *
+- * IDENTIFICATION
+- *		src/backend/catalog/pg_toaster.c
+- *
+- *-------------------------------------------------------------------------
+- */
+-
+-#include "postgres.h"
+-
+-#include "access/genam.h"
+-#include "access/heapam.h"
+-#include "access/htup_details.h"
+-#include "access/toasterapi.h"
+-#include "access/xact.h"
+-#include "catalog/indexing.h"
+-#include "catalog/pg_toaster.h"
+-#include "catalog/pg_type.h"
+-#include "miscadmin.h"
+-#include "nodes/makefuncs.h"
+-#include "storage/lmgr.h"
+-#include "utils/array.h"
+-#include "utils/builtins.h"
+-#include "utils/fmgroids.h"
+-#include "utils/lsyscache.h"
+-#include "utils/pg_lsn.h"
+-#include "utils/rel.h"
+-#include "utils/syscache.h"
+-
+-Datum
+-default_toaster_handler(PG_FUNCTION_ARGS)
+-{
+-	TsrRoutine	*tsr = makeNode(TsrRoutine);
+-
+-	PG_RETURN_POINTER(tsr);
+-}
+-
+diff --git a/src/backend/catalog/toasting.c b/src/backend/catalog/toasting.c
+index 9bc10729b0..bc2fc9b483 100644
+--- a/src/backend/catalog/toasting.c
++++ b/src/backend/catalog/toasting.c
+@@ -15,6 +15,7 @@
+ #include "postgres.h"
+ 
+ #include "access/heapam.h"
++#include "access/toasterapi.h"
+ #include "access/toast_compression.h"
+ #include "access/xact.h"
+ #include "catalog/binary_upgrade.h"
+@@ -34,13 +35,11 @@
+ #include "utils/builtins.h"
+ #include "utils/rel.h"
+ #include "utils/syscache.h"
++#include "utils/snapmgr.h"
+ 
+ static void CheckAndCreateToastTable(Oid relOid, Datum reloptions,
+ 									 LOCKMODE lockmode, bool check,
+ 									 Oid OIDOldToast);
+-static bool create_toast_table(Relation rel, Oid toastOid, Oid toastIndexOid,
+-							   Datum reloptions, LOCKMODE lockmode, bool check,
+-							   Oid OIDOldToast);
+ static bool needs_toast_table(Relation rel);
+ 
+ 
+@@ -81,12 +80,36 @@ CheckAndCreateToastTable(Oid relOid, Datum reloptions, LOCKMODE lockmode,
+ 						 bool check, Oid OIDOldToast)
+ {
+ 	Relation	rel;
++	int			i;
++	TupleDesc	tupDesc;
++	List	   *tsrOids = NIL;
+ 
+ 	rel = table_open(relOid, lockmode);
+ 
+-	/* create_toast_table does all the work */
+-	(void) create_toast_table(rel, InvalidOid, InvalidOid, reloptions, lockmode,
+-							  check, OIDOldToast);
++	tupDesc = RelationGetDescr(rel);
++
++	/*
++	 * Create toaster data storage (heap table for generic toaster), once per
++	 * table for each toster.
++	 */
++	for(i = 0; i < tupDesc->natts; i++)
++	{
++		FormData_pg_attribute   *attr = TupleDescAttr(tupDesc, i);
++		TsrRoutine				*tsr;
++
++		if (attr->attisdropped || !OidIsValid(attr->atttoaster))
++			continue;
++
++		/* such toaster is already created its storage */
++		if (list_member_oid(tsrOids, attr->atttoaster))
++			continue;
++
++		tsr = SearchTsrCache(attr->atttoaster);
++
++		tsr->init(rel, InvalidOid, InvalidOid, reloptions, lockmode, check, OIDOldToast);
++
++		tsrOids = lappend_oid(tsrOids, attr->atttoaster);
++	}
+ 
+ 	table_close(rel, NoLock);
+ }
+@@ -100,6 +123,8 @@ void
+ BootstrapToastTable(char *relName, Oid toastOid, Oid toastIndexOid)
+ {
+ 	Relation	rel;
++	TupleDesc	tupDesc;
++	List	   *tsrOids = NIL;
+ 
+ 	rel = table_openrv(makeRangeVar(NULL, relName, -1), AccessExclusiveLock);
+ 
+@@ -109,23 +134,48 @@ BootstrapToastTable(char *relName, Oid toastOid, Oid toastIndexOid)
+ 			 relName);
+ 
+ 	/* create_toast_table does all the work */
++	tupDesc = RelationGetDescr(rel);
++	for(int i = 0; i < tupDesc->natts; i++)
++	{
++		FormData_pg_attribute   *attr = TupleDescAttr(tupDesc, i);
++		TsrRoutine				*tsr;
++
++		if (attr->attisdropped || !OidIsValid(attr->atttoaster))
++			continue;
++
++		/* such toaster is already created its storage */
++		if (list_member_oid(tsrOids, attr->atttoaster))
++			continue;
++
++		tsr = SearchTsrCache(attr->atttoaster);
++
++		if (!tsr)
++			elog(ERROR, "\"%s\" does not require a toast table", relName);
++		else
++			tsr->init(rel, toastOid, toastIndexOid, (Datum) 0,
++								AccessExclusiveLock, false, InvalidOid);
++
++		tsrOids = lappend_oid(tsrOids, attr->atttoaster);
++	}
++
++/*
+ 	if (!create_toast_table(rel, toastOid, toastIndexOid, (Datum) 0,
+ 							AccessExclusiveLock, false, InvalidOid))
+ 		elog(ERROR, "\"%s\" does not require a toast table",
+ 			 relName);
+-
++*/
+ 	table_close(rel, NoLock);
+ }
+ 
+ 
+ /*
+- * create_toast_table --- internal workhorse
++ * create_toast_table --- do main work
+  *
+  * rel is already opened and locked
+  * toastOid and toastIndexOid are normally InvalidOid, but during
+  * bootstrap they can be nonzero to specify hand-assigned OIDs
+  */
+-static bool
++bool
+ create_toast_table(Relation rel, Oid toastOid, Oid toastIndexOid,
+ 				   Datum reloptions, LOCKMODE lockmode, bool check,
+ 				   Oid OIDOldToast)
+@@ -413,3 +463,146 @@ needs_toast_table(Relation rel)
+ 	/* Otherwise, let the AM decide. */
+ 	return table_relation_needs_toast_table(rel);
+ }
++
++/* ----------
++ * toast_get_valid_index
++ *
++ *	Get OID of valid index associated to given toast relation. A toast
++ *	relation can have only one valid index at the same time.
++ */
++Oid
++toast_get_valid_index(Oid toastoid, LOCKMODE lock)
++{
++	int			num_indexes;
++	int			validIndex;
++	Oid			validIndexOid;
++	Relation   *toastidxs;
++	Relation	toastrel;
++
++	/* Open the toast relation */
++	toastrel = table_open(toastoid, lock);
++
++	/* Look for the valid index of the toast relation */
++	validIndex = toast_open_indexes(toastrel,
++									lock,
++									&toastidxs,
++									&num_indexes);
++	validIndexOid = RelationGetRelid(toastidxs[validIndex]);
++
++	/* Close the toast relation and all its indexes */
++	toast_close_indexes(toastidxs, num_indexes, NoLock);
++	table_close(toastrel, NoLock);
++
++	return validIndexOid;
++}
++
++/* ----------
++ * toast_open_indexes
++ *
++ *	Get an array of the indexes associated to the given toast relation
++ *	and return as well the position of the valid index used by the toast
++ *	relation in this array. It is the responsibility of the caller of this
++ *	function to close the indexes as well as free them.
++ */
++int
++toast_open_indexes(Relation toastrel,
++				   LOCKMODE lock,
++				   Relation **toastidxs,
++				   int *num_indexes)
++{
++	int			i = 0;
++	int			res = 0;
++	bool		found = false;
++	List	   *indexlist;
++	ListCell   *lc;
++
++	/* Get index list of the toast relation */
++	indexlist = RelationGetIndexList(toastrel);
++	Assert(indexlist != NIL);
++
++	*num_indexes = list_length(indexlist);
++
++	/* Open all the index relations */
++	*toastidxs = (Relation *) palloc(*num_indexes * sizeof(Relation));
++	foreach(lc, indexlist)
++		(*toastidxs)[i++] = index_open(lfirst_oid(lc), lock);
++
++	/* Fetch the first valid index in list */
++	for (i = 0; i < *num_indexes; i++)
++	{
++		Relation	toastidx = (*toastidxs)[i];
++
++		if (toastidx->rd_index->indisvalid)
++		{
++			res = i;
++			found = true;
++			break;
++		}
++	}
++
++	/*
++	 * Free index list, not necessary anymore as relations are opened and a
++	 * valid index has been found.
++	 */
++	list_free(indexlist);
++
++	/*
++	 * The toast relation should have one valid index, so something is going
++	 * wrong if there is nothing.
++	 */
++	if (!found)
++		elog(ERROR, "no valid index found for toast relation with Oid %u",
++			 RelationGetRelid(toastrel));
++
++	return res;
++}
++
++/* ----------
++ * toast_close_indexes
++ *
++ *	Close an array of indexes for a toast relation and free it. This should
++ *	be called for a set of indexes opened previously with toast_open_indexes.
++ */
++void
++toast_close_indexes(Relation *toastidxs, int num_indexes, LOCKMODE lock)
++{
++	int			i;
++
++	/* Close relations and clean up things */
++	for (i = 0; i < num_indexes; i++)
++		index_close(toastidxs[i], lock);
++	pfree(toastidxs);
++}
++
++
++/* ----------
++ * init_toast_snapshot
++ *
++ *	Initialize an appropriate TOAST snapshot.  We must use an MVCC snapshot
++ *	to initialize the TOAST snapshot; since we don't know which one to use,
++ *	just use the oldest one.  This is safe: at worst, we will get a "snapshot
++ *	too old" error that might have been avoided otherwise.
++ */
++void
++init_toast_snapshot(Snapshot toast_snapshot)
++{
++	Snapshot	snapshot = GetOldestSnapshot();
++
++	/*
++	 * GetOldestSnapshot returns NULL if the session has no active snapshots.
++	 * We can get that if, for example, a procedure fetches a toasted value
++	 * into a local variable, commits, and then tries to detoast the value.
++	 * Such coding is unsafe, because once we commit there is nothing to
++	 * prevent the toast data from being deleted.  Detoasting *must* happen in
++	 * the same transaction that originally fetched the toast pointer.  Hence,
++	 * rather than trying to band-aid over the problem, throw an error.  (This
++	 * is not very much protection, because in many scenarios the procedure
++	 * would have already created a new transaction snapshot, preventing us
++	 * from detecting the problem.  But it's better than nothing, and for sure
++	 * we shouldn't expend code on masking the problem more.)
++	 */
++	if (snapshot == NULL)
++		elog(ERROR, "cannot fetch toast data without an active snapshot");
++
++	InitToastSnapshot(*toast_snapshot, snapshot->lsn, snapshot->whenTaken);
++}
+diff --git a/src/backend/commands/analyze.c b/src/backend/commands/analyze.c
+index a7966fff83..6cdb110e81 100644
+--- a/src/backend/commands/analyze.c
++++ b/src/backend/commands/analyze.c
+@@ -16,7 +16,7 @@
+ 
+ #include <math.h>
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/genam.h"
+ #include "access/multixact.h"
+ #include "access/relation.h"
+@@ -67,7 +67,7 @@
+ #include "utils/spccache.h"
+ #include "utils/syscache.h"
+ #include "utils/timestamp.h"
+-
++#include "access/toast_helper.h"
+ 
+ /* Per-index data for ANALYZE */
+ typedef struct AnlIndexData
+diff --git a/src/backend/commands/cluster.c b/src/backend/commands/cluster.c
+index dc35b02910..11405edfba 100644
+--- a/src/backend/commands/cluster.c
++++ b/src/backend/commands/cluster.c
+@@ -57,6 +57,7 @@
+ #include "utils/snapmgr.h"
+ #include "utils/syscache.h"
+ #include "utils/tuplesort.h"
++#include "catalog/toasting.h"
+ 
+ /*
+  * This struct is used to pass around the information on tables to be
+diff --git a/src/backend/executor/tstoreReceiver.c b/src/backend/executor/tstoreReceiver.c
+index 0a19904b1f..532e22a91a 100644
+--- a/src/backend/executor/tstoreReceiver.c
++++ b/src/backend/executor/tstoreReceiver.c
+@@ -22,10 +22,10 @@
+ 
+ #include "postgres.h"
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/tupconvert.h"
+ #include "executor/tstoreReceiver.h"
+-
++#include "access/toast_helper.h"
+ 
+ typedef struct
+ {
+diff --git a/src/backend/parser/gram.y b/src/backend/parser/gram.y
+index fbb8b00a03..fa5ce9bd65 100644
+--- a/src/backend/parser/gram.y
++++ b/src/backend/parser/gram.y
+@@ -5889,7 +5889,7 @@ am_type:
+ /*****************************************************************************
+  *
+  *		QUERY:
+- *				CREATE TOASTER name HANDLER	handler_name
++ *				CREATE TOASTER name HANDLER	handler_name 
+  *
+  *****************************************************************************/
+ 
+diff --git a/src/backend/replication/logical/reorderbuffer.c b/src/backend/replication/logical/reorderbuffer.c
+index 88a37fde72..545336e88a 100644
+--- a/src/backend/replication/logical/reorderbuffer.c
++++ b/src/backend/replication/logical/reorderbuffer.c
+@@ -84,7 +84,7 @@
+ #include <unistd.h>
+ #include <sys/stat.h>
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/heapam.h"
+ #include "access/rewriteheap.h"
+ #include "access/transam.h"
+diff --git a/src/backend/statistics/extended_stats.c b/src/backend/statistics/extended_stats.c
+index d2aa8d0ca3..eab7003b90 100644
+--- a/src/backend/statistics/extended_stats.c
++++ b/src/backend/statistics/extended_stats.c
+@@ -16,7 +16,7 @@
+  */
+ #include "postgres.h"
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/genam.h"
+ #include "access/htup_details.h"
+ #include "access/table.h"
+@@ -48,6 +48,7 @@
+ #include "utils/selfuncs.h"
+ #include "utils/syscache.h"
+ #include "utils/typcache.h"
++#include "access/toast_helper.h"
+ 
+ /*
+  * To avoid consuming too much memory during analysis and/or too much space
+diff --git a/src/backend/storage/large_object/inv_api.c b/src/backend/storage/large_object/inv_api.c
+index d204482a61..b9ad0bbe13 100644
+--- a/src/backend/storage/large_object/inv_api.c
++++ b/src/backend/storage/large_object/inv_api.c
+@@ -32,7 +32,7 @@
+ 
+ #include <limits.h>
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/genam.h"
+ #include "access/htup_details.h"
+ #include "access/sysattr.h"
+@@ -50,6 +50,7 @@
+ #include "utils/fmgroids.h"
+ #include "utils/rel.h"
+ #include "utils/snapmgr.h"
++#include "access/toast_helper.h"
+ 
+ 
+ /*
+diff --git a/src/backend/utils/adt/array_typanalyze.c b/src/backend/utils/adt/array_typanalyze.c
+index 1964cedd93..363029124c 100644
+--- a/src/backend/utils/adt/array_typanalyze.c
++++ b/src/backend/utils/adt/array_typanalyze.c
+@@ -14,14 +14,14 @@
+  */
+ #include "postgres.h"
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "commands/vacuum.h"
+ #include "utils/array.h"
+ #include "utils/builtins.h"
+ #include "utils/datum.h"
+ #include "utils/lsyscache.h"
+ #include "utils/typcache.h"
+-
++#include "access/toast_helper.h"
+ 
+ /*
+  * To avoid consuming too much memory, IO and CPU load during analysis, and/or
+diff --git a/src/backend/utils/adt/datum.c b/src/backend/utils/adt/datum.c
+index 7070da1762..86696f70b9 100644
+--- a/src/backend/utils/adt/datum.c
++++ b/src/backend/utils/adt/datum.c
+@@ -42,13 +42,13 @@
+ 
+ #include "postgres.h"
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "common/hashfn.h"
+ #include "fmgr.h"
+ #include "utils/builtins.h"
+ #include "utils/datum.h"
+ #include "utils/expandeddatum.h"
+-
++#include "access/toast_helper.h"
+ 
+ /*-------------------------------------------------------------------------
+  * datumGetSize
+diff --git a/src/backend/utils/adt/expandedrecord.c b/src/backend/utils/adt/expandedrecord.c
+index 3b3e0a9106..a75ce7a040 100644
+--- a/src/backend/utils/adt/expandedrecord.c
++++ b/src/backend/utils/adt/expandedrecord.c
+@@ -18,7 +18,7 @@
+  */
+ #include "postgres.h"
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/heaptoast.h"
+ #include "access/htup_details.h"
+ #include "catalog/heap.h"
+@@ -28,6 +28,7 @@
+ #include "utils/expandedrecord.h"
+ #include "utils/memutils.h"
+ #include "utils/typcache.h"
++#include "access/toast_helper.h"
+ 
+ 
+ /* "Methods" required for an expanded object */
+diff --git a/src/backend/utils/adt/rowtypes.c b/src/backend/utils/adt/rowtypes.c
+index db843a0fbf..bbcff4080f 100644
+--- a/src/backend/utils/adt/rowtypes.c
++++ b/src/backend/utils/adt/rowtypes.c
+@@ -16,7 +16,7 @@
+ 
+ #include <ctype.h>
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/htup_details.h"
+ #include "catalog/pg_type.h"
+ #include "common/hashfn.h"
+@@ -27,7 +27,7 @@
+ #include "utils/datum.h"
+ #include "utils/lsyscache.h"
+ #include "utils/typcache.h"
+-
++#include "access/toast_helper.h"
+ 
+ /*
+  * structure to cache metadata needed for record I/O
+diff --git a/src/backend/utils/adt/varchar.c b/src/backend/utils/adt/varchar.c
+index bbeb0a2653..52d82a0209 100644
+--- a/src/backend/utils/adt/varchar.c
++++ b/src/backend/utils/adt/varchar.c
+@@ -14,7 +14,7 @@
+  */
+ #include "postgres.h"
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "catalog/pg_collation.h"
+ #include "catalog/pg_type.h"
+ #include "common/hashfn.h"
+@@ -27,6 +27,7 @@
+ #include "utils/lsyscache.h"
+ #include "utils/pg_locale.h"
+ #include "utils/varlena.h"
++#include "access/toast_helper.h"
+ 
+ /* common code for bpchartypmodin and varchartypmodin */
+ static int32
+diff --git a/src/backend/utils/adt/varlena.c b/src/backend/utils/adt/varlena.c
+index 919138eaf3..89a6b14d85 100644
+--- a/src/backend/utils/adt/varlena.c
++++ b/src/backend/utils/adt/varlena.c
+@@ -17,7 +17,7 @@
+ #include <ctype.h>
+ #include <limits.h>
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/toast_compression.h"
+ #include "catalog/pg_collation.h"
+ #include "catalog/pg_type.h"
+@@ -39,6 +39,7 @@
+ #include "utils/pg_locale.h"
+ #include "utils/sortsupport.h"
+ #include "utils/varlena.h"
++#include "access/toast_helper.h"
+ 
+ 
+ /* GUC variable */
+diff --git a/src/backend/utils/fmgr/fmgr.c b/src/backend/utils/fmgr/fmgr.c
+index a9dd068095..235b7ebc18 100644
+--- a/src/backend/utils/fmgr/fmgr.c
++++ b/src/backend/utils/fmgr/fmgr.c
+@@ -15,7 +15,7 @@
+ 
+ #include "postgres.h"
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "catalog/pg_language.h"
+ #include "catalog/pg_proc.h"
+ #include "catalog/pg_type.h"
+@@ -31,6 +31,7 @@
+ #include "utils/guc.h"
+ #include "utils/lsyscache.h"
+ #include "utils/syscache.h"
++#include "access/toast_helper.h"
+ 
+ /*
+  * Hooks for function calls
+diff --git a/src/bin/psql/command.c b/src/bin/psql/command.c
+index d7b2e2ec3c..0de1db329e 100644
+--- a/src/bin/psql/command.c
++++ b/src/bin/psql/command.c
+@@ -1971,7 +1971,7 @@ exec_command_lo(PsqlScanState scan_state, bool active_branch, const char *cmd)
+ 		}
+ 
+ 		else if (strcmp(cmd + 3, "list") == 0)
+-			success = do_lo_list();
++				success = do_lo_list();
+ 
+ 		else if (strcmp(cmd + 3, "unlink") == 0)
+ 		{
+diff --git a/src/bin/psql/large_obj.c b/src/bin/psql/large_obj.c
+index ef1c2ad2b9..b0959d7f1e 100644
+--- a/src/bin/psql/large_obj.c
++++ b/src/bin/psql/large_obj.c
+@@ -275,28 +275,15 @@ do_lo_list(void)
+ 	char		buf[1024];
+ 	printQueryOpt myopt = pset.popt;
+ 
+-	if (pset.sversion >= 90000)
+-	{
+-		snprintf(buf, sizeof(buf),
+-				 "SELECT oid as \"%s\",\n"
+-				 "  pg_catalog.pg_get_userbyid(lomowner) as \"%s\",\n"
+-				 "  pg_catalog.obj_description(oid, 'pg_largeobject') as \"%s\"\n"
+-				 "  FROM pg_catalog.pg_largeobject_metadata "
+-				 "  ORDER BY oid",
+-				 gettext_noop("ID"),
+-				 gettext_noop("Owner"),
+-				 gettext_noop("Description"));
+-	}
+-	else
+-	{
+-		snprintf(buf, sizeof(buf),
+-				 "SELECT loid as \"%s\",\n"
+-				 "  pg_catalog.obj_description(loid, 'pg_largeobject') as \"%s\"\n"
+-				 "FROM (SELECT DISTINCT loid FROM pg_catalog.pg_largeobject) x\n"
+-				 "ORDER BY 1",
+-				 gettext_noop("ID"),
+-				 gettext_noop("Description"));
+-	}
++	snprintf(buf, sizeof(buf),
++			 "SELECT oid as \"%s\",\n"
++			 "  pg_catalog.pg_get_userbyid(lomowner) as \"%s\",\n"
++			 "  pg_catalog.obj_description(oid, 'pg_largeobject') as \"%s\"\n"
++			 "  FROM pg_catalog.pg_largeobject_metadata "
++			 "  ORDER BY oid",
++			 gettext_noop("ID"),
++			 gettext_noop("Owner"),
++			 gettext_noop("Description"));
+ 
+ 	res = PSQLexec(buf);
+ 	if (!res)
+diff --git a/src/bin/psql/large_obj.h b/src/bin/psql/large_obj.h
+index 5f80539267..d0e8e7aee6 100644
+--- a/src/bin/psql/large_obj.h
++++ b/src/bin/psql/large_obj.h
+@@ -11,6 +11,6 @@
+ bool		do_lo_export(const char *loid_arg, const char *filename_arg);
+ bool		do_lo_import(const char *filename_arg, const char *comment_arg);
+ bool		do_lo_unlink(const char *loid_arg);
+-bool		do_lo_list(void);
++bool        do_lo_list(void);
+ 
+ #endif							/* LARGE_OBJ_H */
+diff --git a/src/include/access/detoast.h b/src/include/access/detoast.h
+index b1d8ea09dd..8a9a2d00a7 100644
+--- a/src/include/access/detoast.h
++++ b/src/include/access/detoast.h
+@@ -19,6 +19,7 @@
+  * that assumes the datum contents are aligned.  Introducing an explicit
+  * intermediate "varattrib_1b_e *" variable seems to fix it.
+  */
++/*
+ #define VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr) \
+ do { \
+ 	varattrib_1b_e *attre = (varattrib_1b_e *) (attr); \
+@@ -27,56 +28,21 @@ do { \
+ 	memcpy(&(toast_pointer), VARDATA_EXTERNAL(attre), sizeof(toast_pointer)); \
+ } while (0)
+ 
+-/* Size of an EXTERNAL datum that contains a standard TOAST pointer */
+-#define TOAST_POINTER_SIZE (VARHDRSZ_EXTERNAL + sizeof(varatt_external))
+ 
+-/* Size of an EXTERNAL datum that contains an indirection pointer */
+-#define INDIRECT_POINTER_SIZE (VARHDRSZ_EXTERNAL + sizeof(varatt_indirect))
+-
+-/* ----------
+- * detoast_external_attr() -
+- *
+- *		Fetches an external stored attribute from the toast
+- *		relation. Does NOT decompress it, if stored external
+- *		in compressed format.
+- * ----------
+- */
+-extern struct varlena *detoast_external_attr(struct varlena *attr);
++#define TOAST_POINTER_SIZE (VARHDRSZ_EXTERNAL + sizeof(varatt_external))
+ 
+-/* ----------
+- * detoast_attr() -
+- *
+- *		Fully detoasts one attribute, fetching and/or decompressing
+- *		it as needed.
+- * ----------
+- */
+-extern struct varlena *detoast_attr(struct varlena *attr);
+ 
+-/* ----------
+- * detoast_attr_slice() -
+- *
+- *		Fetches only the specified portion of an attribute.
+- *		(Handles all cases for attribute storage)
+- * ----------
+- */
+-extern struct varlena *detoast_attr_slice(struct varlena *attr,
+-										  int32 sliceoffset,
+-										  int32 slicelength);
++#define INDIRECT_POINTER_SIZE (VARHDRSZ_EXTERNAL + sizeof(varatt_indirect))
+ 
+-/* ----------
+- * toast_raw_datum_size -
+- *
+- *	Return the raw (detoasted) size of a varlena datum
+- * ----------
+- */
+-extern Size toast_raw_datum_size(Datum value);
++#define VARATT_TOASTER_GET_POINTER(toast_pointer, attr) \
++do { \
++	varattrib_1b_e *attre = (varattrib_1b_e *) (attr); \
++	Assert(VARATT_IS_TOASTER(attre)); \
++	Assert(VARSIZE_TOASTER(attre) == sizeof(toast_pointer) + VARHDRSZ_EXTERNAL); \
++	memcpy(&(toast_pointer), VARDATA_TOASTER(attre), sizeof(toast_pointer)); \
++} while (0)
+ 
+-/* ----------
+- * toast_datum_size -
+- *
+- *	Return the storage size of a varlena datum
+- * ----------
+- */
+-extern Size toast_datum_size(Datum value);
+ 
++#define TOASTER_POINTER_SIZE (VARHDRSZ_EXTERNAL + sizeof(varatt_custom))
++*/
+ #endif							/* DETOAST_H */
+diff --git a/src/include/access/generic_toaster.h b/src/include/access/generic_toaster.h
+new file mode 100644
+index 0000000000..48a3cc1d5a
+--- /dev/null
++++ b/src/include/access/generic_toaster.h
+@@ -0,0 +1,43 @@
++#ifndef GENERIC_TOASTER_H
++#define GENERIC_TOASTER_H
++#include "postgres.h"
++#include "fmgr.h"
++#include "access/toasterapi.h"
++#include "access/toasterapi.h"
++#include "access/heaptoast.h"
++#include "access/htup_details.h"
++#include "catalog/pg_toaster.h"
++#include "utils/builtins.h"
++#include "utils/syscache.h"
++#include "access/toast_compression.h"
++#include "access/xact.h"
++#include "catalog/binary_upgrade.h"
++#include "catalog/catalog.h"
++#include "catalog/dependency.h"
++#include "catalog/heap.h"
++#include "catalog/index.h"
++#include "catalog/namespace.h"
++#include "catalog/pg_am.h"
++#include "catalog/pg_namespace.h"
++#include "catalog/pg_opclass.h"
++#include "catalog/pg_type.h"
++#include "catalog/toasting.h"
++#include "miscadmin.h"
++#include "nodes/makefuncs.h"
++#include "storage/lock.h"
++#include "utils/rel.h"
++#include "access/relation.h"
++#include "access/table.h"
++#include "access/toast_internals.h"
++#include "access/heapam.h"
++#include "access/genam.h"
++#include "access/heapam.h"
++#include "access/heaptoast.h"
++#include "access/toast_helper.h"
++#include "utils/fmgroids.h"
++
++HeapTuple
++heap_toast_insert_or_update(Relation rel, HeapTuple newtup, HeapTuple oldtup,
++							int options);
++
++#endif
+diff --git a/src/include/access/heaptoast.h b/src/include/access/heaptoast.h
+index a75699054a..e4e10125c1 100644
+--- a/src/include/access/heaptoast.h
++++ b/src/include/access/heaptoast.h
+@@ -143,6 +143,7 @@ extern HeapTuple toast_build_flattened_tuple(TupleDesc tupleDesc,
+  * ----------
+  */
+ extern void heap_fetch_toast_slice(Relation toastrel, Oid valueid,
++								   struct varlena *attr,
+ 								   int32 attrsize, int32 sliceoffset,
+ 								   int32 slicelength, struct varlena *result);
+ 
+diff --git a/src/include/access/tableam.h b/src/include/access/tableam.h
+index 9df4e7cb0a..71f6e46af9 100644
+--- a/src/include/access/tableam.h
++++ b/src/include/access/tableam.h
+@@ -725,6 +725,7 @@ typedef struct TableAmRoutine
+ 	 * for more details.
+ 	 */
+ 	void		(*relation_fetch_toast_slice) (Relation toastrel, Oid valueid,
++											   struct varlena *attr,
+ 											   int32 attrsize,
+ 											   int32 sliceoffset,
+ 											   int32 slicelength,
+@@ -1887,10 +1888,12 @@ table_relation_toast_am(Relation rel)
+  */
+ static inline void
+ table_relation_fetch_toast_slice(Relation toastrel, Oid valueid,
++								 struct varlena *attr,
+ 								 int32 attrsize, int32 sliceoffset,
+ 								 int32 slicelength, struct varlena *result)
+ {
+ 	toastrel->rd_tableam->relation_fetch_toast_slice(toastrel, valueid,
++													 attr,
+ 													 attrsize,
+ 													 sliceoffset, slicelength,
+ 													 result);
+diff --git a/src/include/access/toast_helper.h b/src/include/access/toast_helper.h
+index 1e2aaf3303..73c15d875a 100644
+--- a/src/include/access/toast_helper.h
++++ b/src/include/access/toast_helper.h
+@@ -15,6 +15,13 @@
+ #define TOAST_HELPER_H
+ 
+ #include "utils/rel.h"
++#include "access/toasterapi.h"
++#include "access/toast_internals.h"
++#include "access/table.h"
++#include "access/tableam.h"
++#include "common/int.h"
++#include "common/pg_lzcompress.h"
++#include "utils/expandeddatum.h"
+ 
+ /*
+  * Information about one column of a tuple being toasted.
+@@ -33,6 +40,8 @@ typedef struct
+ 	int32		tai_size;
+ 	uint8		tai_colflags;
+ 	char		tai_compression;
++	TsrRoutine *tai_toaster;
++	Oid			tai_toasterid;
+ } ToastAttrInfo;
+ 
+ /*
+@@ -107,10 +116,67 @@ extern int	toast_tuple_find_biggest_attribute(ToastTupleContext *ttc,
+ 											   bool check_main);
+ extern void toast_tuple_try_compression(ToastTupleContext *ttc, int attribute);
+ extern void toast_tuple_externalize(ToastTupleContext *ttc, int attribute,
+-									int options);
++									int maxDataLen, int options);
+ extern void toast_tuple_cleanup(ToastTupleContext *ttc);
+ 
+ extern void toast_delete_external(Relation rel, Datum *values, bool *isnull,
+ 								  bool is_speculative);
+ 
++extern Datum toast_compress_datum(Datum value, char cmethod);
++extern struct varlena *toast_decompress_datum(struct varlena *attr);
++extern struct varlena *toast_decompress_datum_slice(struct varlena *attr, int32 slicelength);
++
++/* ----------
++ * detoast_external_attr() -
++ *
++ *		Fetches an external stored attribute from the toast
++ *		relation. Does NOT decompress it, if stored external
++ *		in compressed format.
++ * ----------
++ */
++extern struct varlena *detoast_external_attr(struct varlena *attr);
++
++/* ----------
++ * detoast_attr() -
++ *
++ *		Fully detoasts one attribute, fetching and/or decompressing
++ *		it as needed.
++ * ----------
++ */
++extern struct varlena *detoast_attr(struct varlena *attr);
++
++/* ----------
++ * detoast_attr_slice() -
++ *
++ *		Fetches only the specified portion of an attribute.
++ *		(Handles all cases for attribute storage)
++ * ----------
++ */
++extern struct varlena *detoast_attr_slice(struct varlena *attr,
++										  int32 sliceoffset,
++										  int32 slicelength);
++
++
++/* ----------
++ * toast_raw_datum_size -
++ *
++ *	Return the raw (detoasted) size of a varlena datum
++ * ----------
++ */
++extern Size toast_raw_datum_size(Datum value);
++
++/* ----------
++ * toast_datum_size -
++ *
++ *	Return the storage size of a varlena datum
++ * ----------
++ */
++extern Size toast_datum_size(Datum value);
++
++extern void
++fetch_toast_slice(Relation toastrel, Oid valueid, 
++					   struct varlena *attr, int32 attrsize,
++					   int32 sliceoffset, int32 slicelength,
++					   struct varlena *result);
++
+ #endif
+diff --git a/src/include/access/toast_internals.h b/src/include/access/toast_internals.h
+index 85e7dc0fc5..8b8c030bc8 100644
+--- a/src/include/access/toast_internals.h
++++ b/src/include/access/toast_internals.h
+@@ -16,7 +16,13 @@
+ #include "storage/lockdefs.h"
+ #include "utils/relcache.h"
+ #include "utils/snapshot.h"
+-
++#include "utils/rel.h"
++#include "access/toasterapi.h"
++#include "access/table.h"
++#include "access/tableam.h"
++#include "common/int.h"
++#include "common/pg_lzcompress.h"
++#include "utils/expandeddatum.h"
+ /*
+  *	The information at the start of the compressed toast data.
+  */
+@@ -45,19 +51,25 @@ typedef struct toast_compress_header
+ 			(len) | ((uint32) (cm_method) << VARLENA_EXTSIZE_BITS); \
+ 	} while (0)
+ 
+-extern Datum toast_compress_datum(Datum value, char cmethod);
+-extern Oid	toast_get_valid_index(Oid toastoid, LOCKMODE lock);
++/* extern Datum toast_compress_datum(Datum value, char cmethod); */
+ 
+-extern void toast_delete_datum(Relation rel, Datum value, bool is_speculative);
++extern void toast_delete_datum(Datum value, bool is_speculative);
+ extern Datum toast_save_datum(Relation rel, Datum value,
+ 							  struct varlena *oldexternal, int options);
+ 
+-extern int	toast_open_indexes(Relation toastrel,
+-							   LOCKMODE lock,
+-							   Relation **toastidxs,
+-							   int *num_indexes);
+-extern void toast_close_indexes(Relation *toastidxs, int num_indexes,
+-								LOCKMODE lock);
+-extern void init_toast_snapshot(Snapshot toast_snapshot);
++extern struct varlena *toast_fetch_datum(struct varlena *attr);
++extern struct varlena *toast_fetch_datum_slice(struct varlena *attr,
++											   int32 sliceoffset,
++											   int32 slicelength);
++
++extern void
++toast_fetch_toast_slice(Relation toastrel, Oid valueid, 
++					   struct varlena *attr, int32 attrsize,
++					   int32 sliceoffset, int32 slicelength,
++					   struct varlena *result);
+ 
++/*
++extern Size toast_datum_size(Datum value);
++extern Size toast_raw_datum_size(Datum value);
++*/
+ #endif							/* TOAST_INTERNALS_H */
+diff --git a/src/include/access/toasterapi.h b/src/include/access/toasterapi.h
+index 6f9b48eaa5..2b993c82de 100644
+--- a/src/include/access/toasterapi.h
++++ b/src/include/access/toasterapi.h
+@@ -14,12 +14,44 @@
+ 
+ #include "access/genam.h"
+ 
++/*
++ * Macro to fetch the possibly-unaligned contents of an EXTERNAL datum
++ * into a local "struct varatt_external" toast pointer.  This should be
++ * just a memcpy, but some versions of gcc seem to produce broken code
++ * that assumes the datum contents are aligned.  Introducing an explicit
++ * intermediate "varattrib_1b_e *" variable seems to fix it.
++ */
++#define VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr) \
++do { \
++	varattrib_1b_e *attre = (varattrib_1b_e *) (attr); \
++	Assert(VARATT_IS_EXTERNAL(attre)); \
++	Assert(VARSIZE_EXTERNAL(attre) == sizeof(toast_pointer) + VARHDRSZ_EXTERNAL); \
++	memcpy(&(toast_pointer), VARDATA_EXTERNAL(attre), sizeof(toast_pointer)); \
++} while (0)
++
++/* Size of an EXTERNAL datum that contains a standard TOAST pointer */
++#define TOAST_POINTER_SIZE (VARHDRSZ_EXTERNAL + sizeof(varatt_external))
++
++/* Size of an EXTERNAL datum that contains an indirection pointer */
++#define INDIRECT_POINTER_SIZE (VARHDRSZ_EXTERNAL + sizeof(varatt_indirect))
++
++#define VARATT_TOASTER_GET_POINTER(toast_pointer, attr) \
++do { \
++	varattrib_1b_e *attre = (varattrib_1b_e *) (attr); \
++	Assert(VARATT_IS_TOASTER(attre)); \
++	Assert(VARSIZE_TOASTER(attre) == sizeof(toast_pointer) + VARHDRSZ_EXTERNAL); \
++	memcpy(&(toast_pointer), VARDATA_TOASTER(attre), sizeof(toast_pointer)); \
++} while (0)
++
++/* Size of an EXTERNAL datum that contains a custom TOAST pointer */
++#define TOASTER_POINTER_SIZE (VARHDRSZ_EXTERNAL + sizeof(varatt_custom))
++
+ /*
+  * Callback function signatures --- see indexam.sgml for more info.
+  */
+ 
+ /* Create toast storage */
+-typedef void (*toast_init)(Relation rel, Datum reloptions, LOCKMODE lockmode,
++typedef void (*toast_init)(Relation rel, Oid toastoid, Oid toastindexoid, Datum reloptions, LOCKMODE lockmode,
+ 						   bool check, Oid OIDOldToast);
+ 
+ /* Toast function */
+@@ -44,8 +76,7 @@ typedef Datum (*copy_toast_function) (Relation toast_rel,
+ 												int options);
+ 
+ /* Detoast function */
+-typedef Datum (*detoast_function) (Relation toast_rel,
+-											 Datum toast_ptr,
++typedef Datum (*detoast_function) (Datum toast_ptr,
+ 											 int offset, int length);
+ 
+ /* Delete toast function */
+diff --git a/src/include/access/tupmacs.h b/src/include/access/tupmacs.h
+index 8b24cd3658..b9a31ea566 100644
+--- a/src/include/access/tupmacs.h
++++ b/src/include/access/tupmacs.h
+@@ -85,7 +85,7 @@ fetch_att(const void *T, bool attbyval, int attlen)
+  */
+ #define att_align_datum(cur_offset, attalign, attlen, attdatum) \
+ ( \
+-	((attlen) == -1 && VARATT_IS_SHORT(DatumGetPointer(attdatum))) ? \
++	((attlen) == -1 && (!VARATT_IS_CUSTOM(DatumGetPointer(attdatum)) && VARATT_IS_SHORT(DatumGetPointer(attdatum)))) ? \
+ 	(uintptr_t) (cur_offset) : \
+ 	att_align_nominal(cur_offset, attalign) \
+ )
+diff --git a/src/include/catalog/pg_toaster.h b/src/include/catalog/pg_toaster.h
+index a64d4c2513..58a12f517c 100644
+--- a/src/include/catalog/pg_toaster.h
++++ b/src/include/catalog/pg_toaster.h
+@@ -20,6 +20,7 @@
+ 
+ #include "catalog/genbki.h"
+ #include "catalog/pg_toaster_d.h"
++#include "utils/relcache.h"
+ 
+ /* ----------------
+  *		pg_toaster definition.  cpp turns this into
+diff --git a/src/include/catalog/toasting.h b/src/include/catalog/toasting.h
+index 51e3ba7b69..5a2d6f7a08 100644
+--- a/src/include/catalog/toasting.h
++++ b/src/include/catalog/toasting.h
+@@ -2,7 +2,7 @@
+  *
+  * toasting.h
+  *	  This file provides some definitions to support creation of toast tables
+- *
++ *	  and access to
+  *
+  * Portions Copyright (c) 1996-2022, PostgreSQL Global Development Group
+  * Portions Copyright (c) 1994, Regents of the University of California
+@@ -15,6 +15,7 @@
+ #define TOASTING_H
+ 
+ #include "storage/lock.h"
++#include "utils/snapmgr.h"
+ 
+ /*
+  * toasting.c prototypes
+@@ -27,4 +28,18 @@ extern void AlterTableCreateToastTable(Oid relOid, Datum reloptions,
+ extern void BootstrapToastTable(char *relName,
+ 								Oid toastOid, Oid toastIndexOid);
+ 
++/* generic toaster access */
++extern bool create_toast_table(Relation rel, Oid toastOid, Oid toastIndexOid,
++							   Datum reloptions, LOCKMODE lockmode, bool check,
++							   Oid OIDOldToast);
++
++extern Oid	toast_get_valid_index(Oid toastoid, LOCKMODE lock);
++extern int	toast_open_indexes(Relation toastrel,
++							   LOCKMODE lock,
++							   Relation **toastidxs,
++							   int *num_indexes);
++extern void toast_close_indexes(Relation *toastidxs, int num_indexes,
++								LOCKMODE lock);
++extern void init_toast_snapshot(Snapshot toast_snapshot);
++
+ #endif							/* TOASTING_H */
+diff --git a/src/include/postgres.h b/src/include/postgres.h
+index 1e8e8a5708..5c7af74101 100644
+--- a/src/include/postgres.h
++++ b/src/include/postgres.h
+@@ -159,6 +159,7 @@ typedef enum vartag_external
+ 	((tag) == VARTAG_INDIRECT ? sizeof(varatt_indirect) : \
+ 	 VARTAG_IS_EXPANDED(tag) ? sizeof(varatt_expanded) : \
+ 	 (tag) == VARTAG_ONDISK ? sizeof(varatt_external) : \
++	 (tag) == VARTAG_CUSTOM ? offsetof(varatt_custom, va_toasterdata)	: \
+ 	 TrapMacro(true, "unrecognized TOAST vartag"))
+ 
+ /*
+diff --git a/src/pl/plpgsql/src/pl_exec.c b/src/pl/plpgsql/src/pl_exec.c
+index 7bd2a9fff1..ce663b0308 100644
+--- a/src/pl/plpgsql/src/pl_exec.c
++++ b/src/pl/plpgsql/src/pl_exec.c
+@@ -17,7 +17,7 @@
+ 
+ #include <ctype.h>
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/htup_details.h"
+ #include "access/transam.h"
+ #include "access/tupconvert.h"
+@@ -51,6 +51,7 @@
+ #include "utils/snapmgr.h"
+ #include "utils/syscache.h"
+ #include "utils/typcache.h"
++#include "access/toast_helper.h"
+ 
+ /*
+  * All plpgsql function executions within a single transaction share the same
+diff --git a/src/test/regress/regress.c b/src/test/regress/regress.c
+index b88d70b6fc..15388580f0 100644
+--- a/src/test/regress/regress.c
++++ b/src/test/regress/regress.c
+@@ -19,7 +19,7 @@
+ #include <math.h>
+ #include <signal.h>
+ 
+-#include "access/detoast.h"
++#include "access/toasterapi.h"
+ #include "access/htup_details.h"
+ #include "access/transam.h"
+ #include "access/xact.h"
+@@ -45,6 +45,7 @@
+ #include "utils/memutils.h"
+ #include "utils/rel.h"
+ #include "utils/typcache.h"
++#include "access/toast_helper.h"
+ 
+ #define EXPECT_TRUE(expr)	\
+ 	do { \
+-- 
+2.43.0
+

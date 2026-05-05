@@ -1,0 +1,2943 @@
+From 9fb0b797c261058e29e8e65f3c0f4e8c1f48035a Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Wed, 8 Jun 2022 16:12:47 +0300
+Subject: [PATCH 114/127] Add JSON_TRANSFORM()
+
+---
+ src/backend/catalog/system_functions.sql     |   9 +
+ src/backend/executor/execExpr.c              |  95 +++
+ src/backend/executor/execExprInterp.c        | 116 +++
+ src/backend/nodes/makefuncs.c                |  26 +
+ src/backend/nodes/nodeFuncs.c                | 106 +++
+ src/backend/parser/gram.y                    | 209 +++++-
+ src/backend/parser/parse_collate.c           |  18 +
+ src/backend/parser/parse_expr.c              | 243 +++++-
+ src/backend/utils/adt/jsonpath_exec.c        | 733 ++++++++++++++++++-
+ src/backend/utils/adt/ruleutils.c            |  74 ++
+ src/backend/utils/misc/queryjumble.c         |  30 +
+ src/include/catalog/pg_proc.dat              |   4 +
+ src/include/executor/execExpr.h              |  30 +
+ src/include/nodes/makefuncs.h                |   7 +
+ src/include/nodes/parsenodes.h               |  29 +
+ src/include/nodes/primnodes.h                |  41 ++
+ src/include/parser/kwlist.h                  |   6 +
+ src/include/utils/jsonpath.h                 |   7 +
+ src/test/regress/expected/jsonb_jsonpath.out | 121 +++
+ src/test/regress/expected/jsonb_sqljson.out  | 295 ++++++++
+ src/test/regress/sql/jsonb_jsonpath.sql      |  23 +
+ src/test/regress/sql/jsonb_sqljson.sql       |  84 +++
+ 22 files changed, 2239 insertions(+), 67 deletions(-)
+
+diff --git a/src/backend/catalog/system_functions.sql b/src/backend/catalog/system_functions.sql
+index 73da687d5d..85c5a08371 100644
+--- a/src/backend/catalog/system_functions.sql
++++ b/src/backend/catalog/system_functions.sql
+@@ -579,6 +579,15 @@ LANGUAGE INTERNAL
+ STRICT STABLE PARALLEL SAFE
+ AS 'jsonb_path_query_first_tz';
+ 
++CREATE OR REPLACE FUNCTION
++  jsonb_path_set(target jsonb, path jsonpath, newval jsonb,
++                 vars jsonb DEFAULT '{}',
++                 silent boolean DEFAULT false)
++RETURNS jsonb
++LANGUAGE INTERNAL
++IMMUTABLE PARALLEL SAFE
++AS 'jsonb_path_set';
++
+ -- default normalization form is NFC, per SQL standard
+ CREATE OR REPLACE FUNCTION
+   "normalize"(text, text DEFAULT 'NFC')
+diff --git a/src/backend/executor/execExpr.c b/src/backend/executor/execExpr.c
+index c8d7145fe3..5ee3cfe291 100644
+--- a/src/backend/executor/execExpr.c
++++ b/src/backend/executor/execExpr.c
+@@ -2668,6 +2668,101 @@ ExecInitExprRec(Expr *node, ExprState *state,
+ 				break;
+ 			}
+ 
++		case T_JsonTransformExpr:
++			{
++				JsonTransformExpr *jexpr = castNode(JsonTransformExpr, node);
++				ListCell   *argexprlc;
++				ListCell   *argnamelc;
++				ListCell   *oplc;
++				int			i = 0;
++
++				scratch.opcode = EEOP_JSONTRANSFORM;
++				scratch.d.jsontransform.jsexpr = jexpr;
++
++				scratch.d.jsontransform.formatted_expr =
++					palloc(sizeof(*scratch.d.jsontransform.formatted_expr));
++
++				ExecInitExprRec((Expr *) jexpr->formatted_expr, state,
++								&scratch.d.jsontransform.formatted_expr->value,
++								&scratch.d.jsontransform.formatted_expr->isnull);
++
++				scratch.d.jsontransform.ops =
++					palloc(sizeof(*scratch.d.jsontransform.ops) * list_length(jexpr->ops));
++
++				foreach(oplc, jexpr->ops)
++				{
++					JsonTransformOp *op = lfirst_node(JsonTransformOp, oplc);
++
++					if (op->expr)
++					{
++						ExecInitExprRec((Expr *) op->expr, state,
++										&scratch.d.jsontransform.ops[i].expr.value,
++										&scratch.d.jsontransform.ops[i].expr.isnull);
++
++						scratch.d.jsontransform.ops[i].expr_typid = exprType(op->expr);
++						scratch.d.jsontransform.ops[i].expr_typmod = exprTypmod(op->expr);
++					}
++					else
++					{
++						memset(&scratch.d.jsontransform.ops[i], 0,
++							   sizeof(scratch.d.jsontransform.ops[i]));
++						scratch.d.jsontransform.ops[i].expr.isnull = true;
++					}
++
++					ExecInitExprRec((Expr *) op->pathspec, state,
++									&scratch.d.jsontransform.ops[i].pathspec.value,
++									&scratch.d.jsontransform.ops[i].pathspec.isnull);
++
++					i++;
++				}
++
++				scratch.d.jsontransform.res_expr =
++					palloc(sizeof(*scratch.d.jsontransform.res_expr));
++
++				scratch.d.jsontransform.result_expr = jexpr->result_coercion
++					? ExecInitExprWithCaseValue((Expr *) jexpr->result_coercion->expr,
++												state->parent,
++												&scratch.d.jsontransform.res_expr->value,
++												&scratch.d.jsontransform.res_expr->isnull)
++					: NULL;
++
++				if (jexpr->result_coercion && jexpr->result_coercion->via_io)
++				{
++					Oid			typinput;
++
++					/* lookup the result type's input function */
++					getTypeInputInfo(jexpr->returning->typid, &typinput,
++									 &scratch.d.jsontransform.input.typioparam);
++					fmgr_info(typinput, &scratch.d.jsontransform.input.func);
++				}
++
++				scratch.d.jsontransform.args = NIL;
++
++				forboth(argexprlc, jexpr->passing_values,
++						argnamelc, jexpr->passing_names)
++				{
++					Expr	   *argexpr = (Expr *) lfirst(argexprlc);
++					String	   *argname = lfirst_node(String, argnamelc);
++					JsonPathVariableEvalContext *var = palloc(sizeof(*var));
++
++					var->name = pstrdup(argname->sval);
++					var->typid = exprType((Node *) argexpr);
++					var->typmod = exprTypmod((Node *) argexpr);
++					var->estate = ExecInitExpr(argexpr, state->parent);
++					var->econtext = NULL;
++					var->mcxt = NULL;
++					var->evaluated = false;
++					var->value = (Datum) 0;
++					var->isnull = true;
++
++					scratch.d.jsontransform.args =
++						lappend(scratch.d.jsontransform.args, var);
++				}
++
++				ExprEvalPushStep(state, &scratch);
++				break;
++			}
++
+ 		default:
+ 			elog(ERROR, "unrecognized node type: %d",
+ 				 (int) nodeTag(node));
+diff --git a/src/backend/executor/execExprInterp.c b/src/backend/executor/execExprInterp.c
+index 723770fda0..a74a36d3de 100644
+--- a/src/backend/executor/execExprInterp.c
++++ b/src/backend/executor/execExprInterp.c
+@@ -491,6 +491,7 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
+ 		&&CASE_EEOP_JSON_CONSTRUCTOR,
+ 		&&CASE_EEOP_IS_JSON,
+ 		&&CASE_EEOP_JSONEXPR,
++		&&CASE_EEOP_JSONTRANSFORM,
+ 		&&CASE_EEOP_AGG_STRICT_DESERIALIZE,
+ 		&&CASE_EEOP_AGG_DESERIALIZE,
+ 		&&CASE_EEOP_AGG_STRICT_INPUT_CHECK_ARGS,
+@@ -1824,6 +1825,13 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
+ 			EEO_NEXT();
+ 		}
+ 
++		EEO_CASE(EEOP_JSONTRANSFORM)
++		{
++			/* too complex for an inline implementation */
++			ExecEvalJsonTransform(state, op, econtext);
++			EEO_NEXT();
++		}
++
+ 		EEO_CASE(EEOP_LAST)
+ 		{
+ 			/* unreachable */
+@@ -5143,3 +5151,111 @@ ExecEvalJson(ExprState *state, ExprEvalStep *op, ExprContext *econtext)
+ 
+ 	*op->resvalue = res;
+ }
++
++/*
++ * Evaluate a coercion of a JSON item to the target type.
++ */
++static Datum
++ExecEvalJsonTransformCoercion(ExprEvalStep *op, ExprContext *econtext,
++							  Datum res, bool *isNull)
++{
++	JsonTransformExpr *jexpr = op->d.jsontransform.jsexpr;
++	JsonCoercion *coercion = jexpr->result_coercion;
++
++	if (coercion)
++	{
++		if (coercion->via_io)
++		{
++			/* strip quotes and call typinput function */
++			char	   *str = *isNull ? NULL : JsonbUnquote(DatumGetJsonbP(res));
++
++			return InputFunctionCall(&op->d.jsontransform.input.func, str,
++									 op->d.jsontransform.input.typioparam,
++									 jexpr->returning->typmod);
++		}
++
++		if (coercion->via_populate)
++			return json_populate_type(res, JSONBOID,
++									  jexpr->returning->typid,
++									  jexpr->returning->typmod,
++									  &op->d.jsontransform.cache,
++									  econtext->ecxt_per_query_memory,
++									  isNull);
++	}
++
++	if (op->d.jsontransform.result_expr)
++	{
++		op->d.jsontransform.res_expr->value = res;
++		op->d.jsontransform.res_expr->isnull = *isNull;
++
++		res = ExecEvalExpr(op->d.jsontransform.result_expr, econtext, isNull);
++	}
++
++	return res;
++}
++
++void
++ExecEvalJsonTransform(ExprState *state, ExprEvalStep *op, ExprContext *econtext)
++{
++	JsonTransformExpr *jexpr = op->d.jsontransform.jsexpr;
++	Datum		res = (Datum) 0;
++	ListCell   *lc;
++	int			i = 0;
++
++	*op->resnull = true;		/* until we get a result */
++	*op->resvalue = (Datum) 0;
++
++	if (op->d.jsontransform.formatted_expr->isnull)
++		goto check_null;
++
++	res = op->d.jsontransform.formatted_expr->value;
++
++	/* reset JSON path variable contexts */
++	foreach(lc, op->d.jsontransform.args)
++	{
++		JsonPathVariableEvalContext *var = lfirst(lc);
++
++		var->econtext = econtext;
++		var->evaluated = false;
++	}
++
++	foreach(lc, jexpr->ops)
++	{
++		JsonPath *path;
++		JsonTransformOp *oper = lfirst_node(JsonTransformOp, lc);
++
++		if (op->d.jsontransform.ops[i].pathspec.isnull)
++			goto check_null;
++
++		if (oper->on_null == JSTB_ERROR &&
++			op->d.jsontransform.ops[i].expr.isnull)
++			ereport(ERROR,
++					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++					 errmsg("JSON_TRANSFORM called with NULL input")));
++
++		path = DatumGetJsonPathP(op->d.jsontransform.ops[i].pathspec.value);
++		res = JsonPathTransform(res, path,
++								op->d.jsontransform.ops[i].expr.value,
++								op->d.jsontransform.ops[i].expr.isnull,
++								op->d.jsontransform.ops[i].expr_typid,
++								op->d.jsontransform.ops[i].expr_typmod,
++								op->d.jsontransform.args,
++								oper->op_type, oper->on_existing,
++								oper->on_missing, oper->on_null);
++
++		*op->resnull = res == (Datum) 0;
++
++		if (*op->resnull)
++			goto check_null;
++
++		i++;
++	}
++
++	*op->resvalue = ExecEvalJsonTransformCoercion(op, econtext, res, op->resnull);
++	return;
++
++check_null:
++	/* execute domain checks for NULLs */
++	(void) ExecEvalJsonTransformCoercion(op, econtext, res, op->resnull);
++	Assert(*op->resnull);
++}
+diff --git a/src/backend/nodes/makefuncs.c b/src/backend/nodes/makefuncs.c
+index 9133494ba0..4b73af6370 100644
+--- a/src/backend/nodes/makefuncs.c
++++ b/src/backend/nodes/makefuncs.c
+@@ -941,3 +941,29 @@ makeJsonIsPredicate(Node *expr, JsonFormat *format, JsonValueType item_type,
+ 
+ 	return (Node *) n;
+ }
++
++/*
++ * makeJsonTransformOp -
++ *	  creates a JsonTransformOp node
++ */
++Node *
++makeJsonTransformOp(JsonTransformOpType op_type,
++					Node *pathspec, Node *expr,
++					JsonTransformBehavior on_existing,
++					JsonTransformBehavior on_missing,
++					JsonTransformBehavior on_null,
++					int location)
++{
++	JsonTransformOp *n = makeNode(JsonTransformOp);
++
++	n->pathspec = pathspec;
++	n->expr = expr;
++	n->op_type = op_type;
++	n->on_existing = on_existing;
++	n->on_missing = on_missing;
++	n->on_null = on_null;
++	n->location = location;
++
++	return (Node *) n;
++}
++
+diff --git a/src/backend/nodes/nodeFuncs.c b/src/backend/nodes/nodeFuncs.c
+index 4cb1744da6..6efa18d68f 100644
+--- a/src/backend/nodes/nodeFuncs.c
++++ b/src/backend/nodes/nodeFuncs.c
+@@ -269,6 +269,9 @@ exprType(const Node *expr)
+ 		case T_JsonCoercion:
+ 			type = exprType(((const JsonCoercion *) expr)->expr);
+ 			break;
++		case T_JsonTransformExpr:
++			type = ((const JsonTransformExpr *) expr)->returning->typid;
++			break;
+ 		default:
+ 			elog(ERROR, "unrecognized node type: %d", (int) nodeTag(expr));
+ 			type = InvalidOid;	/* keep compiler quiet */
+@@ -509,6 +512,8 @@ exprTypmod(const Node *expr)
+ 			return ((JsonExpr *) expr)->returning->typmod;
+ 		case T_JsonCoercion:
+ 			return exprTypmod(((const JsonCoercion *) expr)->expr);
++		case T_JsonTransformExpr:
++			return ((JsonTransformExpr *) expr)->returning->typmod;
+ 		default:
+ 			break;
+ 	}
+@@ -1016,6 +1021,21 @@ exprCollation(const Node *expr)
+ 					coll = InvalidOid;
+ 			}
+ 			break;
++		case T_JsonTransformExpr:
++			{
++				JsonTransformExpr   *jexpr = (JsonTransformExpr *) expr;
++				JsonCoercion *coercion = jexpr->result_coercion;
++
++				if (!coercion)
++					coll = InvalidOid;
++				else if (coercion->expr)
++					coll = exprCollation(coercion->expr);
++				else if (coercion->via_io || coercion->via_populate)
++					coll = coercion->collation;
++				else
++					coll = InvalidOid;
++			}
++			break;
+ 		default:
+ 			elog(ERROR, "unrecognized node type: %d", (int) nodeTag(expr));
+ 			coll = InvalidOid;	/* keep compiler quiet */
+@@ -1261,6 +1281,31 @@ exprSetCollation(Node *expr, Oid collation)
+ 					Assert(!OidIsValid(collation));
+ 			}
+ 			break;
++		case T_JsonTransformExpr:
++			{
++				JsonTransformExpr *jexpr = (JsonTransformExpr *) expr;
++				JsonCoercion *coercion = jexpr->result_coercion;
++
++				if (!coercion)
++					Assert(!OidIsValid(collation));
++				else if (coercion->expr)
++					exprSetCollation(coercion->expr, collation);
++				else if (coercion->via_io || coercion->via_populate)
++					coercion->collation = collation;
++				else
++					Assert(!OidIsValid(collation));
++			}
++			break;
++		case T_JsonTransformOp:
++			{
++				JsonTransformOp *jtop = (JsonTransformOp *) expr;
++
++				if (jtop->expr)
++					exprSetCollation(jtop->expr, collation);
++				else
++					Assert(!OidIsValid(collation));
++			}
++			break;
+ 		default:
+ 			elog(ERROR, "unrecognized node type: %d", (int) nodeTag(expr));
+ 			break;
+@@ -1725,6 +1770,15 @@ exprLocation(const Node *expr)
+ 								  exprLocation(jsexpr->formatted_expr));
+ 			}
+ 			break;
++		case T_JsonTransformExpr:
++			{
++				const JsonTransformExpr *jsexpr = (const JsonTransformExpr *) expr;
++
++				/* consider both function name and leftmost arg */
++				loc = leftmostLoc(jsexpr->location,
++								  exprLocation(jsexpr->formatted_expr));
++			}
++			break;
+ 		default:
+ 			/* for any other node type it's just unknown... */
+ 			loc = -1;
+@@ -2543,6 +2597,31 @@ expression_tree_walker(Node *node,
+ 					return true;
+ 			}
+ 			break;
++		case T_JsonTransformExpr:
++			{
++				JsonTransformExpr *jexpr = (JsonTransformExpr *) node;
++
++				if (walker(jexpr->formatted_expr, context))
++					return true;
++				if (walker(jexpr->result_coercion, context))
++					return true;
++				if (walker(jexpr->passing_values, context))
++					return true;
++				/* we assume walker doesn't care about passing_names */
++				if (walker(jexpr->ops, context))
++					return true;
++			}
++			break;
++		case T_JsonTransformOp:
++			{
++				JsonTransformOp *jtop = (JsonTransformOp *) node;
++
++				if (walker(jtop->pathspec, context))
++					return true;
++				if (walker(jtop->expr, context))
++					return true;
++			}
++			break;
+ 		default:
+ 			elog(ERROR, "unrecognized node type: %d",
+ 				 (int) nodeTag(node));
+@@ -3610,6 +3689,33 @@ expression_tree_mutator(Node *node,
+ 				return (Node *) newnode;
+ 			}
+ 			break;
++		case T_JsonTransformExpr:
++			{
++				JsonTransformExpr *jexpr = (JsonTransformExpr *) node;
++				JsonTransformExpr *newnode;
++
++				FLATCOPY(newnode, jexpr, JsonTransformExpr);
++				MUTATE(newnode->formatted_expr, jexpr->formatted_expr, Node *);
++				MUTATE(newnode->result_coercion, jexpr->result_coercion, JsonCoercion *);
++				MUTATE(newnode->passing_values, jexpr->passing_values, List *);
++				/* assume mutator does not care about passing_names */
++				MUTATE(newnode->ops, jexpr->ops, List *);
++
++				return (Node *) newnode;
++			}
++			break;
++		case T_JsonTransformOp:
++			{
++				JsonTransformOp *jexpr = (JsonTransformOp *) node;
++				JsonTransformOp *newnode;
++
++				FLATCOPY(newnode, jexpr, JsonTransformOp);
++				MUTATE(newnode->pathspec, jexpr->pathspec, Node *);
++				MUTATE(newnode->expr, jexpr->expr, Node *);
++
++				return (Node *) newnode;
++			}
++			break;
+ 		default:
+ 			elog(ERROR, "unrecognized node type: %d",
+ 				 (int) nodeTag(node));
+diff --git a/src/backend/parser/gram.y b/src/backend/parser/gram.y
+index fa5ce9bd65..9052c24f70 100644
+--- a/src/backend/parser/gram.y
++++ b/src/backend/parser/gram.y
+@@ -288,6 +288,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 		JsonBehavior *on_empty;
+ 		JsonBehavior *on_error;
+ 	}			on_behavior;
++	JsonTransformBehavior jstbehavior;
+ 	JsonQuotes	js_quotes;
+ }
+ 
+@@ -681,6 +682,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 					json_object_aggregate_constructor
+ 					json_array_aggregate_constructor
+ 					json_path_specification
++					json_path_specification_const
+ 					json_table
+ 					json_table_column_definition
+ 					json_table_ordinality_column_definition
+@@ -700,6 +702,9 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 					json_table_plan_cross
+ 					json_table_plan_primary
+ 					json_table_default_plan
++					json_transform_expr
++					json_transform_op
++					json_transform_keep_op
+ 
+ %type <list>		json_name_and_value_list
+ 					json_value_expr_list
+@@ -708,6 +713,8 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 					json_passing_clause_opt
+ 					json_table_columns_clause
+ 					json_table_column_definition_list
++					json_transform_op_list
++					json_transform_keep_op_list
+ 
+ %type <str>			json_table_path_name
+ 					json_as_path_name_clause_opt
+@@ -739,6 +746,11 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 					json_table_error_behavior
+ 					json_table_error_clause_opt
+ 
++%type <jstbehavior>	json_transform_missing_behavior
++					json_transform_missing_behavior_opt
++					json_transform_existing_behavior
++					json_transform_null_behavior_opt
++
+ %type <on_behavior> json_value_on_behavior_clause_opt
+ 					json_query_on_behavior_clause_opt
+ 
+@@ -775,7 +787,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 
+ /* ordinary key words in alphabetical order */
+ %token <keyword> ABORT_P ABSENT ABSOLUTE_P ACCESS ACTION ADD_P ADMIN AFTER
+-	AGGREGATE ALL ALSO ALTER ALWAYS ANALYSE ANALYZE AND ANY ARRAY AS ASC
++	AGGREGATE ALL ALSO ALTER ALWAYS ANALYSE ANALYZE AND ANY APPEND ARRAY AS ASC
+ 	ASENSITIVE ASSERTION ASSIGNMENT ASYMMETRIC ATOMIC AT ATTACH ATTRIBUTE AUTHORIZATION
+ 
+ 	BACKWARD BEFORE BEGIN_P BETWEEN BIGINT BINARY BIT
+@@ -796,8 +808,8 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 	DOUBLE_P DROP
+ 
+ 	EACH ELSE EMPTY_P ENABLE_P ENCODING ENCRYPTED END_P ENUM_P ERROR_P ESCAPE
+-	EVENT EXCEPT EXCLUDE EXCLUDING EXCLUSIVE EXECUTE EXISTS EXPLAIN EXPRESSION
+-	EXTENSION EXTERNAL EXTRACT
++	EVENT EXCEPT EXCLUDE EXCLUDING EXCLUSIVE EXECUTE EXISTING EXISTS
++	EXPLAIN EXPRESSION EXTENSION EXTERNAL EXTRACT
+ 
+ 	FALSE_P FAMILY FETCH FILTER FINALIZE FIRST_P FLOAT_P FOLLOWING FOR
+ 	FORCE FOREIGN FORMAT FORWARD FREEZE FROM FULL FUNCTION FUNCTIONS
+@@ -806,13 +818,13 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 
+ 	HANDLER HAVING HEADER_P HOLD HOUR_P
+ 
+-	IDENTITY_P IF_P ILIKE IMMEDIATE IMMUTABLE IMPLICIT_P IMPORT_P IN_P INCLUDE
++	IDENTITY_P IGNORE IF_P ILIKE IMMEDIATE IMMUTABLE IMPLICIT_P IMPORT_P IN_P INCLUDE
+ 	INCLUDING INCREMENT INDEX INDEXES INHERIT INHERITS INITIALLY INLINE_P
+ 	INNER_P INOUT INPUT_P INSENSITIVE INSERT INSTEAD INT_P INTEGER
+ 	INTERSECT INTERVAL INTO INVOKER IS ISNULL ISOLATION
+ 
+ 	JOIN JSON JSON_ARRAY JSON_ARRAYAGG JSON_EXISTS JSON_OBJECT JSON_OBJECTAGG
+-	JSON_QUERY JSON_SCALAR JSON_SERIALIZE JSON_TABLE JSON_VALUE
++	JSON_QUERY JSON_SCALAR JSON_SERIALIZE JSON_TABLE JSON_TRANSFORM JSON_VALUE
+ 
+ 	KEY KEYS KEEP
+ 
+@@ -821,7 +833,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 	LOCALTIME LOCALTIMESTAMP LOCATION LOCK_P LOCKED LOGGED
+ 
+ 	MAPPING MATCH MATCHED MATERIALIZED MAXVALUE MERGE METHOD
+-	MINUTE_P MINVALUE MODE MONTH_P MOVE
++	MINUTE_P MINVALUE MISSING MODE MONTH_P MOVE
+ 
+ 	NAME_P NAMES NATIONAL NATURAL NCHAR NESTED NEW NEXT NFC NFD NFKC NFKD NO
+ 	NONE NORMALIZE NORMALIZED
+@@ -840,7 +852,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
+ 	QUOTE QUOTES
+ 
+ 	RANGE READ REAL REASSIGN RECHECK RECURSIVE REF REFERENCES REFERENCING
+-	REFRESH REINDEX RELATIVE_P RELEASE RENAME REPEATABLE REPLACE REPLICA
++	REFRESH REINDEX RELATIVE_P RELEASE REMOVE RENAME REPEATABLE REPLACE REPLICA
+ 	RESET RESTART RESTRICT RETURN RETURNING RETURNS REVOKE RIGHT ROLE ROLLBACK ROLLUP
+ 	ROUTINE ROUTINES ROW ROWS RULE
+ 
+@@ -16477,6 +16489,7 @@ json_func_expr:
+ 			| json_parse_expr
+ 			| json_scalar_expr
+ 			| json_serialize_expr
++			| json_transform_expr
+ 		;
+ 
+ json_parse_expr:
+@@ -16560,6 +16573,10 @@ json_path_specification:
+ 			a_expr									{ $$ = $1; }
+ 		;
+ 
++json_path_specification_const:
++			Sconst									{ $$ = makeStringConst($1, @1); }
++		;
++
+ json_as_path_name_clause_opt:
+ 			 AS json_table_path_name				{ $$ = $2; }
+ 			 | /* EMPTY */							{ $$ = NULL; }
+@@ -17276,6 +17293,172 @@ json_array_aggregate_order_by_clause_opt:
+ 			| /* EMPTY */							{ $$ = NIL; }
+ 		;
+ 
++json_transform_expr:
++			JSON_TRANSFORM '('
++				json_context_item ','
++				json_transform_op_list
++				json_output_clause_opt
++				json_passing_clause_opt
++			')'
++				{
++					JsonTransform *n = makeNode(JsonTransform);
++					n->expr = (JsonValueExpr *) $3;
++					n->ops = $5;
++					n->output = (JsonOutput *) $6;
++					n->passing = $7;
++					n->location = @1;
++					$$ = (Node *) n;
++				}
++		;
++
++json_transform_op_list:
++			json_transform_op								{ $$ = list_make1($1); }
++			| json_transform_op_list ',' json_transform_op	{ $$ = lappend($1, $3); }
++		;
++
++json_transform_op:
++			REMOVE json_path_specification_const
++					json_transform_missing_behavior_opt
++				{
++					$$ = makeJsonTransformOp(JSTO_REMOVE, $2, NULL,
++											 JSTB_DEFAULT, $3, JSTB_DEFAULT, @1);
++				}
++
++			| INSERT json_path_specification_const '=' json_value_expr
++					json_transform_existing_behavior
++					json_transform_null_behavior_opt
++				{
++					$$ = makeJsonTransformOp(JSTO_INSERT, $2, $4,
++											 $5, JSTB_DEFAULT, $6, @1);
++				}
++
++			| INSERT json_path_specification_const '=' json_value_expr
++					json_transform_null_behavior_opt
++				{
++					$$ = makeJsonTransformOp(JSTO_INSERT, $2, $4,
++											 JSTB_DEFAULT, JSTB_DEFAULT, $5, @1);
++				}
++
++			| REPLACE json_path_specification_const '=' json_value_expr
++					json_transform_missing_behavior
++					json_transform_null_behavior_opt
++				{
++					$$ = makeJsonTransformOp(JSTO_REPLACE, $2, $4,
++											 JSTB_DEFAULT, $5, $6, @1);
++				}
++
++			| REPLACE json_path_specification_const '=' json_value_expr
++					json_transform_null_behavior_opt
++				{
++					$$ = makeJsonTransformOp(JSTO_REPLACE, $2, $4,
++											 JSTB_DEFAULT, JSTB_DEFAULT, $5, @1);
++				}
++
++			| APPEND json_path_specification_const '=' json_value_expr
++					json_transform_missing_behavior
++					json_transform_null_behavior_opt
++				{
++					$$ = makeJsonTransformOp(JSTO_APPEND, $2, $4,
++											 JSTB_DEFAULT, $5, $6, @1);
++				}
++
++			| APPEND json_path_specification_const '=' json_value_expr
++					json_transform_null_behavior_opt
++				{
++					$$ = makeJsonTransformOp(JSTO_APPEND, $2, $4,
++											 JSTB_DEFAULT, JSTB_DEFAULT, $5, @1);
++				}
++
++			| SET json_path_specification_const '=' json_value_expr
++					json_transform_existing_behavior
++					json_transform_missing_behavior
++					json_transform_null_behavior_opt
++				{
++					$$ = makeJsonTransformOp(JSTO_SET, $2, $4,
++											 $5, $6, $7, @1);
++				}
++
++			| SET json_path_specification_const '=' json_value_expr
++					json_transform_existing_behavior
++					json_transform_null_behavior_opt
++				{
++					$$ = makeJsonTransformOp(JSTO_SET, $2, $4,
++											 $5, JSTB_DEFAULT, $6, @1);
++				}
++
++			| SET json_path_specification_const '=' json_value_expr
++					json_transform_missing_behavior
++					json_transform_null_behavior_opt
++				{
++					$$ = makeJsonTransformOp(JSTO_SET, $2, $4,
++											 JSTB_DEFAULT, $5, $6, @1);
++				}
++
++			| SET json_path_specification_const '=' json_value_expr
++					json_transform_null_behavior_opt
++				{
++					$$ = makeJsonTransformOp(JSTO_SET, $2, $4,
++											 JSTB_DEFAULT, JSTB_DEFAULT, $5, @1);
++				}
++
++			| RENAME json_path_specification_const WITH Sconst
++					json_transform_missing_behavior_opt
++				{
++					Node *key_name = (Node *) makeJsonValueExpr(
++						(Expr *) makeStringConst($4, @4),
++						makeJsonFormat(JS_FORMAT_DEFAULT, JS_ENC_DEFAULT, -1));
++
++					$$ = makeJsonTransformOp(JSTO_RENAME, $2, key_name,
++											 JSTB_DEFAULT, $5, JSTB_DEFAULT, @1);
++				}
++/*
++			| KEEP json_transform_keep_op_list
++				{
++					JsonTransformOp *n = makeNode(JsonTransformOp);
++
++					$$ = (Node *) n;
++				} */
++		;
++
++json_transform_keep_op:
++			json_path_specification_const json_transform_missing_behavior_opt
++				{
++					$$ = makeJsonTransformOp(JSTO_KEEP, $1, NULL, JSTB_DEFAULT, $2, JSTB_DEFAULT);
++				}
++		;
++
++json_transform_keep_op_list:
++			json_transform_keep_op
++				{ $$ = list_make1($1); }
++			| json_transform_keep_op_list ',' json_transform_keep_op
++				{ $$ = lappend($1, $3); }
++		;
++
++json_transform_missing_behavior:
++			CREATE    ON MISSING		{ $$ = JSTB_CREATE; }
++			| IGNORE  ON MISSING		{ $$ = JSTB_IGNORE; }
++			| ERROR_P ON MISSING		{ $$ = JSTB_ERROR; }
++		;
++
++json_transform_missing_behavior_opt:
++			/* EMPTY */					{ $$ = JSTB_DEFAULT; }
++			| json_transform_missing_behavior
++		;
++
++json_transform_existing_behavior:
++			REPLACE   ON EXISTING		{ $$ = JSTB_REPLACE; }
++			| IGNORE  ON EXISTING		{ $$ = JSTB_IGNORE; }
++			| ERROR_P ON EXISTING		{ $$ = JSTB_ERROR; }
++		;
++
++json_transform_null_behavior_opt:
++			/* EMPTY */					{ $$ = JSTB_DEFAULT; }
++			| NULL_P  ON NULL_P			{ $$ = JSTB_NULL; }
++			| ERROR_P ON NULL_P			{ $$ = JSTB_ERROR; }
++			| IGNORE  ON NULL_P			{ $$ = JSTB_IGNORE; }
++			| REMOVE  ON NULL_P			{ $$ = JSTB_REMOVE; }
++		;
++
+ /*****************************************************************************
+  *
+  *	target list for SELECT
+@@ -17737,6 +17920,7 @@ unreserved_keyword:
+ 			| ALSO
+ 			| ALTER
+ 			| ALWAYS
++			| APPEND
+ 			| ASENSITIVE
+ 			| ASSERTION
+ 			| ASSIGNMENT
+@@ -17816,6 +18000,7 @@ unreserved_keyword:
+ 			| EXCLUDING
+ 			| EXCLUSIVE
+ 			| EXECUTE
++			| EXISTING
+ 			| EXPLAIN
+ 			| EXPRESSION
+ 			| EXTENSION
+@@ -17840,6 +18025,7 @@ unreserved_keyword:
+ 			| HOUR_P
+ 			| IDENTITY_P
+ 			| IF_P
++			| IGNORE
+ 			| IMMEDIATE
+ 			| IMMUTABLE
+ 			| IMPLICIT_P
+@@ -17883,6 +18069,7 @@ unreserved_keyword:
+ 			| METHOD
+ 			| MINUTE_P
+ 			| MINVALUE
++			| MISSING
+ 			| MODE
+ 			| MONTH_P
+ 			| MOVE
+@@ -17951,6 +18138,7 @@ unreserved_keyword:
+ 			| REINDEX
+ 			| RELATIVE_P
+ 			| RELEASE
++			| REMOVE
+ 			| RENAME
+ 			| REPEATABLE
+ 			| REPLACE
+@@ -18091,6 +18279,7 @@ col_name_keyword:
+ 			| JSON_SCALAR
+ 			| JSON_SERIALIZE
+ 			| JSON_TABLE
++			| JSON_TRANSFORM
+ 			| JSON_VALUE
+ 			| LEAST
+ 			| NATIONAL
+@@ -18276,6 +18465,7 @@ bare_label_keyword:
+ 			| ANALYZE
+ 			| AND
+ 			| ANY
++			| APPEND
+ 			| ASC
+ 			| ASENSITIVE
+ 			| ASSERTION
+@@ -18389,6 +18579,7 @@ bare_label_keyword:
+ 			| EXCLUDING
+ 			| EXCLUSIVE
+ 			| EXECUTE
++			| EXISTING
+ 			| EXISTS
+ 			| EXPLAIN
+ 			| EXPRESSION
+@@ -18420,6 +18611,7 @@ bare_label_keyword:
+ 			| HOLD
+ 			| IDENTITY_P
+ 			| IF_P
++			| IGNORE
+ 			| ILIKE
+ 			| IMMEDIATE
+ 			| IMMUTABLE
+@@ -18458,6 +18650,7 @@ bare_label_keyword:
+ 			| JSON_SCALAR
+ 			| JSON_SERIALIZE
+ 			| JSON_TABLE
++			| JSON_TRANSFORM
+ 			| JSON_VALUE
+ 			| KEEP
+ 			| KEY
+@@ -18490,6 +18683,7 @@ bare_label_keyword:
+ 			| MERGE
+ 			| METHOD
+ 			| MINVALUE
++			| MISSING
+ 			| MODE
+ 			| MOVE
+ 			| NAME_P
+@@ -18575,6 +18769,7 @@ bare_label_keyword:
+ 			| REINDEX
+ 			| RELATIVE_P
+ 			| RELEASE
++			| REMOVE
+ 			| RENAME
+ 			| REPEATABLE
+ 			| REPLACE
+diff --git a/src/backend/parser/parse_collate.c b/src/backend/parser/parse_collate.c
+index e90af4c477..77d38ebbeb 100644
+--- a/src/backend/parser/parse_collate.c
++++ b/src/backend/parser/parse_collate.c
+@@ -698,6 +698,24 @@ assign_collations_walker(Node *node, assign_collations_context *context)
+ 						 * marked with collations in parse_expr.c.
+ 						 */
+ 						break;
++					case T_JsonTransformExpr:
++						{
++							JsonTransformExpr *jte = (JsonTransformExpr *) node;
++							ListCell   *lc;
++
++							/*
++							 * Context item and PASSING arguments are already
++							 * marked with collations in parse_expr.c.
++							 */
++							foreach(lc, jte->ops)
++							{
++								JsonTransformOp *jtop = lfirst_node(JsonTransformOp, lc);
++
++								assign_expr_collations(context->pstate,
++													   jtop->expr);
++							}
++						}
++						break;
+ 					default:
+ 
+ 						/*
+diff --git a/src/backend/parser/parse_expr.c b/src/backend/parser/parse_expr.c
+index 9f567f4bf4..81612917c8 100644
+--- a/src/backend/parser/parse_expr.c
++++ b/src/backend/parser/parse_expr.c
+@@ -92,6 +92,7 @@ static Node *transformJsonParseExpr(ParseState *pstate, JsonParseExpr *expr);
+ static Node *transformJsonScalarExpr(ParseState *pstate, JsonScalarExpr *expr);
+ static Node *transformJsonSerializeExpr(ParseState *pstate,
+ 										JsonSerializeExpr *expr);
++static Node *transformJsonTransform(ParseState *pstate, JsonTransform *jst);
+ static Node *make_row_comparison_op(ParseState *pstate, List *opname,
+ 									List *largs, List *rargs, int location);
+ static Node *make_row_distinct_op(ParseState *pstate, List *opname,
+@@ -363,6 +364,10 @@ transformExprRecurse(ParseState *pstate, Node *expr)
+ 			result = transformJsonSerializeExpr(pstate, (JsonSerializeExpr *) expr);
+ 			break;
+ 
++		case T_JsonTransform:
++			result = transformJsonTransform(pstate, (JsonTransform *) expr);
++			break;
++
+ 		default:
+ 			/* should not reach here */
+ 			elog(ERROR, "unrecognized node type: %d", (int) nodeTag(expr));
+@@ -4195,55 +4200,69 @@ coerceJsonExpr(ParseState *pstate, Node *expr, const JsonReturning *returning)
+ }
+ 
+ /*
+- * Transform a JSON output clause of JSON_VALUE and JSON_QUERY.
++ * Transform a JSON output clause of JSON_VALUE, JSON_QUERY and JSON_TRANSFORM.
+  */
+-static void
+-transformJsonFuncExprOutput(ParseState *pstate, JsonFuncExpr *func,
+-							JsonExpr *jsexpr)
++static JsonReturning *
++transformJsonExprOutput(ParseState *pstate, Node *formatted_expr,
++						bool is_json_value, const JsonOutput *output,
++						JsonFormat *format,
++						JsonCoercion **result_coercion)
+ {
+-	Node	   *expr = jsexpr->formatted_expr;
+-
+-	jsexpr->returning = transformJsonOutput(pstate, func->output, false);
++	JsonReturning *returning = transformJsonOutput(pstate, output, false);
+ 
+ 	/* JSON_VALUE returns text by default */
+-	if (func->op == JSON_VALUE_OP && !OidIsValid(jsexpr->returning->typid))
++	if (is_json_value && !OidIsValid(returning->typid))
+ 	{
+-		jsexpr->returning->typid = TEXTOID;
+-		jsexpr->returning->typmod = -1;
++		returning->typid = TEXTOID;
++		returning->typmod = -1;
+ 	}
+ 
+-	if (OidIsValid(jsexpr->returning->typid))
++	if (OidIsValid(returning->typid))
+ 	{
+ 		JsonReturning ret;
+ 
+-		if (func->op == JSON_VALUE_OP &&
+-			jsexpr->returning->typid != JSONOID &&
+-			jsexpr->returning->typid != JSONBOID)
++		if (is_json_value &&
++			returning->typid != JSONOID &&
++			returning->typid != JSONBOID)
+ 		{
+ 			/* Forced coercion via I/O for JSON_VALUE for non-JSON types */
+-			jsexpr->result_coercion = makeNode(JsonCoercion);
+-			jsexpr->result_coercion->expr = NULL;
+-			jsexpr->result_coercion->via_io = true;
+-			return;
++			*result_coercion = makeNode(JsonCoercion);
++			(*result_coercion)->expr = NULL;
++			(*result_coercion)->via_io = true;
++			return returning;
+ 		}
+ 
+-		assignDefaultJsonReturningType(jsexpr->formatted_expr, jsexpr->format, &ret);
++		assignDefaultJsonReturningType(formatted_expr, format, &ret);
+ 
+-		if (ret.typid != jsexpr->returning->typid ||
+-			ret.typmod != jsexpr->returning->typmod)
++		if (ret.typid != returning->typid ||
++			ret.typmod != returning->typmod)
+ 		{
+-			Node	   *placeholder = makeCaseTestExpr(expr);
++			Node	   *placeholder = makeCaseTestExpr(formatted_expr);
+ 
+ 			Assert(((CaseTestExpr *) placeholder)->typeId == ret.typid);
+ 			Assert(((CaseTestExpr *) placeholder)->typeMod == ret.typmod);
+ 
+-			jsexpr->result_coercion = coerceJsonExpr(pstate, placeholder,
+-													 jsexpr->returning);
++			*result_coercion = coerceJsonExpr(pstate, placeholder, returning);
+ 		}
+ 	}
+ 	else
+-		assignDefaultJsonReturningType(jsexpr->formatted_expr, jsexpr->format,
+-									   jsexpr->returning);
++		assignDefaultJsonReturningType(formatted_expr, format, returning);
++
++	return returning;
++}
++
++/*
++ * Transform a JSON output clause of JSON_VALUE and JSON_QUERY.
++ */
++static void
++transformJsonFuncExprOutput(ParseState *pstate, JsonFuncExpr *func,
++							JsonExpr *jsexpr)
++{
++	jsexpr->returning =
++		transformJsonExprOutput(pstate, jsexpr->formatted_expr,
++								func->op == JSON_VALUE_OP,
++								func->output, jsexpr->format,
++								&jsexpr->result_coercion);
+ }
+ 
+ /*
+@@ -4595,3 +4614,175 @@ transformJsonSerializeExpr(ParseState *pstate, JsonSerializeExpr *expr)
+ 	return makeJsonConstructorExpr(pstate, JSCTOR_JSON_SERIALIZE, list_make1(arg),
+ 								   NULL, returning, false, false, expr->location);
+ }
++
++static Node *
++transformJsonTransformOp(ParseState *pstate, JsonTransformOp *jto,
++						 JsonFormatType default_format)
++{
++	JsonTransformOp *op = makeNode(JsonTransformOp);
++	Node	   *pathspec = transformExprRecurse(pstate, jto->pathspec);
++	int			on_null_mask = (1 << JSTB_IGNORE) | (1 << JSTB_ERROR) | (1 << JSTB_NULL);
++	int			on_existing_mask = (1 << JSTB_IGNORE) | (1 << JSTB_ERROR);
++	int			on_missing_mask = (1 << JSTB_IGNORE) | (1 << JSTB_ERROR);
++	int			on_missing_default = JSTB_IGNORE;
++	int			on_existing_default = JSTB_IGNORE;
++
++	op->location = jto->location;
++	op->op_type = jto->op_type;
++
++	op->on_existing = jto->on_existing;
++	op->on_missing = jto->on_missing;
++	op->on_null = jto->on_null;
++
++	switch (op->op_type)
++	{
++		case JSTO_REMOVE:
++			on_existing_mask |= (1 << JSTB_REMOVE);
++			op->on_existing = JSTB_REMOVE;
++
++			on_null_mask |= (1 << JSTB_REMOVE);
++			op->on_null = JSTB_REMOVE;
++			break;
++
++		case JSTO_RENAME:
++			op->on_existing = JSTB_RENAME;
++			on_existing_mask |= (1 << JSTB_RENAME);
++			break;
++
++		case JSTO_INSERT:
++			op->on_missing = JSTB_CREATE;
++			on_missing_mask |= (1 << JSTB_CREATE);
++
++			on_existing_mask |= (1 << JSTB_REPLACE);
++			on_existing_default = JSTB_ERROR;
++
++			on_null_mask |= (1 << JSTB_REMOVE);
++			break;
++
++		case JSTO_REPLACE:
++			on_missing_mask |= (1 << JSTB_CREATE);
++
++			on_existing_mask |= (1 << JSTB_REPLACE);
++			on_existing_default = JSTB_REPLACE;
++			break;
++
++		case JSTO_SET:
++			on_missing_mask |= (1 << JSTB_CREATE);
++			on_missing_default = JSTB_CREATE;
++
++			on_existing_mask |= (1 << JSTB_REPLACE);
++			on_existing_default = JSTB_REPLACE;
++
++			on_null_mask |= (1 << JSTB_REMOVE);
++			break;
++
++		case JSTO_APPEND:
++			on_missing_mask |= (1 << JSTB_CREATE);
++			on_missing_default = JSTB_ERROR;
++			break;
++
++		case JSTO_KEEP:
++			break;
++	}
++
++	if (op->on_missing == JSTB_DEFAULT)
++		op->on_missing = on_missing_default;
++
++	if (op->on_existing == JSTB_DEFAULT)
++		op->on_existing = on_existing_default;
++
++	if (op->on_null == JSTB_DEFAULT)
++		op->on_null = JSTB_NULL;
++
++	if (!((1 << op->on_null) & on_null_mask))
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++				 errmsg("invalid ON NULL behavior in JSON_TRANSFORM()"),
++				 parser_errposition(pstate, exprLocation((Node *) jto))));
++
++	if (!((1 << op->on_missing) & on_missing_mask))
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++				 errmsg("invalid ON MISSING behavior in JSON_TRANSFORM()"),
++				 parser_errposition(pstate, exprLocation((Node *) jto))));
++
++	if (!((1 << op->on_existing) & on_existing_mask))
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++				 errmsg("invalid ON EXISTING behavior in JSON_TRANSFORM()"),
++				 parser_errposition(pstate, exprLocation((Node *) jto))));
++
++	op->pathspec =
++		coerce_to_target_type(pstate, pathspec, exprType(pathspec),
++							  JSONPATHOID, -1,
++							  COERCION_EXPLICIT, COERCE_IMPLICIT_CAST,
++							  exprLocation(pathspec));
++
++	if (!op->pathspec)
++		ereport(ERROR,
++				(errcode(ERRCODE_DATATYPE_MISMATCH),
++				 errmsg("JSON path expression must be type %s, not type %s",
++						"jsonpath", format_type_be(exprType(pathspec))),
++				 parser_errposition(pstate, exprLocation(pathspec))));
++
++	if (jto->expr)
++	{
++		op->expr = transformJsonValueExprExt(pstate, castNode(JsonValueExpr, jto->expr),
++											default_format, true, InvalidOid);
++		assign_expr_collations(pstate, op->expr);
++	}
++	else
++		op->expr = NULL;
++
++	return (Node *) op;
++}
++
++/*
++ * Transform a JSON_TRANSFORM() expression.
++ */
++static Node *
++transformJsonTransform(ParseState *pstate, JsonTransform *jst)
++{
++	JsonTransformExpr *expr = makeNode(JsonTransformExpr);
++	JsonFormatType format;
++	ListCell   *lc;
++	Oid			expr_typid;
++
++	expr->formatted_expr = transformJsonValueExpr(pstate, jst->expr);
++	expr->result_coercion = NULL;
++	expr->format = jst->expr->format;
++	expr->location = jst->location;
++
++	assign_expr_collations(pstate, expr->formatted_expr);
++
++	expr_typid = exprType(expr->formatted_expr);
++
++	if (expr_typid != JSONBOID)
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("%s() is not yet implemented for the json type", "JSON_TRANSFORM"),
++				 errhint("Try casting the argument to jsonb"),
++				 parser_errposition(pstate, jst->location)));
++
++	/* format is determined by context item type */
++	format = expr_typid == JSONBOID ? JS_FORMAT_JSONB : JS_FORMAT_JSON;
++
++	/* transform and coerce to json[b] passing arguments */
++	transformJsonPassingArgs(pstate, format, jst->passing,
++							 &expr->passing_values,
++							 &expr->passing_names);
++
++	foreach(lc, jst->ops)
++	{
++		JsonTransformOp *op = lfirst_node(JsonTransformOp, lc);
++
++		expr->ops = lappend(expr->ops,
++							transformJsonTransformOp(pstate, op, format));
++	}
++
++	expr->returning = transformJsonExprOutput(pstate, expr->formatted_expr, false,
++											  jst->output, expr->format,
++											  &expr->result_coercion);
++
++	return (Node *) expr;
++}
+diff --git a/src/backend/utils/adt/jsonpath_exec.c b/src/backend/utils/adt/jsonpath_exec.c
+index 6478129884..ae43b593b6 100644
+--- a/src/backend/utils/adt/jsonpath_exec.c
++++ b/src/backend/utils/adt/jsonpath_exec.c
+@@ -116,6 +116,15 @@ typedef struct JsonPathExecContext
+ 	bool		throwErrors;	/* with "false" all suppressible errors are
+ 								 * suppressed */
+ 	bool		useTz;
++	struct
++	{
++		JsonbValue *value;		/* new value, if any */
++		JsonTransformOpType op;	/* operation */
++		JsonTransformBehavior onExisting;
++		JsonTransformBehavior onMissing;
++		JsonTransformBehavior onNull;
++		bool		missing;
++	}			update;			/* used for updates only */;
+ } JsonPathExecContext;
+ 
+ /* Context for LIKE_REGEX execution. */
+@@ -238,6 +247,14 @@ static JsonPathExecResult executeJsonPath(JsonPath *path, void *vars,
+ 										  JsonPathVarCallback getVar,
+ 										  Jsonb *json, bool throwErrors,
+ 										  JsonValueList *result, bool useTz);
++static JsonbValue *executeJsonPathUpdate(JsonPath *path, void *vars,
++										 JsonPathVarCallback getVar,
++										 Jsonb *json, JsonbValue *new_value,
++										 JsonTransformOpType op,
++										 JsonTransformBehavior onExisting,
++										 JsonTransformBehavior onMissing,
++										 JsonTransformBehavior onNull,
++										 bool throwErrors, bool useTz);
+ static JsonPathExecResult executeItem(JsonPathExecContext *cxt,
+ 									  JsonPathItem *jsp, JsonbValue *jb, JsonValueList *found);
+ static JsonPathExecResult executeItemOptUnwrapTarget(JsonPathExecContext *cxt,
+@@ -595,6 +612,55 @@ jsonb_path_query_first_tz(PG_FUNCTION_ARGS)
+ 	return jsonb_path_query_first_internal(fcinfo, true);
+ }
+ 
++
++/*
++ * jsonb_path_set
++ *		Replaces jsonpath in the given jsonb document and returns
++ *		updated jsonb as result.
++ */
++static Datum
++jsonb_path_set_internal(FunctionCallInfo fcinfo, bool tz)
++{
++	Jsonb	   *jb;
++	JsonPath   *jp;
++	Jsonb	   *jb_new;
++	Jsonb	   *vars;
++	bool		silent;
++	JsonbValue	jbv_new;
++	JsonbValue *res;
++
++	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
++		PG_RETURN_NULL();
++
++	jsonbInitIterators();
++
++	jb = PG_GETARG_JSONB_P(0);
++	jp = PG_GETARG_JSONPATH_P(1);
++	jb_new = PG_ARGISNULL(2) ? NULL : PG_GETARG_JSONB_P(2);
++	vars = PG_ARGISNULL(3) ? NULL : PG_GETARG_JSONB_P(3);
++	silent = !PG_ARGISNULL(4) && PG_GETARG_BOOL(4);
++
++	if (jb_new && !JsonbExtractScalar(JsonRoot(jb_new), &jbv_new))
++		JsonValueInitBinary(&jbv_new, JsonRoot(jb_new));
++
++	res = executeJsonPathUpdate(jp, vars, getJsonPathVariableFromJsonb,
++								jb, jb_new ? &jbv_new : NULL,
++								jb_new ? JSTO_SET : JSTO_REMOVE,
++								JSTB_REPLACE, JSTB_CREATE, JSTB_REMOVE,
++								!silent, tz);
++
++	if (!res)
++		PG_RETURN_NULL();
++
++	PG_RETURN_JSONB_VALUE_P(res);
++}
++
++Datum
++jsonb_path_set(PG_FUNCTION_ARGS)
++{
++	return jsonb_path_set_internal(fcinfo, false);
++}
++
+ /********************Execute functions for JsonPath**************************/
+ 
+ /*
+@@ -645,6 +711,8 @@ executeJsonPath(JsonPath *path, void *vars, JsonPathVarCallback getVar,
+ 	cxt.throwErrors = throwErrors;
+ 	cxt.useTz = useTz;
+ 
++	memset(&cxt.update, 0, sizeof(cxt.update));
++
+ 	if (jspStrictAbsenseOfErrors(&cxt) && !result)
+ 	{
+ 		/*
+@@ -668,6 +736,605 @@ executeJsonPath(JsonPath *path, void *vars, JsonPathVarCallback getVar,
+ 	return res;
+ }
+ 
++static JsonbValue *
++executeItemUpdate(JsonPathExecContext *cxt, JsonPathItem *jsp,
++				  JsonbParseState **ps, JsonbValue *key, JsonbValue *jb,
++				  bool unwrap, bool autowrapped);
++
++
++static JsonbValue *
++pushJsonbKeyValue(JsonbParseState **ps, JsonbValue *key, JsonbValue *value)
++{
++	Assert(value);
++
++	if (key)
++	{
++		Assert(*ps);
++		pushJsonbValue(ps, WJB_KEY, key);
++		pushJsonbValue(ps, WJB_VALUE, value);
++	}
++	else
++	{
++		if (!*ps)
++		{
++			if (IsAJsonbScalar(value))
++				return pushScalarJsonbValue(ps, value, false, false);
++			else
++				return copyJsonbValue(value);	/* XXX */
++		}
++
++		pushJsonbValue(ps, WJB_ELEM, value);
++	}
++
++	return NULL;
++}
++
++static JsonbValue *
++replaceOldValue(JsonPathExecContext *cxt, JsonbParseState **ps,
++				JsonbValue *key, JsonbValue *old_value)
++{
++	JsonbValue jbv_null;
++	JsonbValue *new_value = cxt->update.value;
++
++	if (!new_value)
++	{
++		Assert(cxt->update.onNull != JSTB_ERROR);
++
++		if (cxt->update.onNull == JSTB_IGNORE)
++		{
++			if (!old_value)
++				return NULL;
++
++			new_value = old_value;
++		}
++		else if (cxt->update.onNull == JSTB_NULL)
++		{
++			jbv_null.type = jbvNull;
++			new_value = &jbv_null;
++		}
++		else
++		{
++			Assert(cxt->update.onNull == JSTB_REMOVE);
++			return NULL;
++		}
++	}
++
++	return pushJsonbKeyValue(ps, key, new_value);
++}
++
++static JsonbValue *
++executeUpdateAction(JsonPathExecContext *cxt, JsonbParseState **ps,
++					JsonbValue *key, JsonbValue *old_val, bool autowrapped)
++{
++	if (old_val)
++	{
++		cxt->update.missing = false;
++
++		if (cxt->update.op == JSTO_APPEND)
++		{
++			JsonbIterator *it;
++			JsonbIteratorToken tok;
++			JsonbValue jbv;
++
++			if (JsonbType(old_val) != jbvArray)
++				ereport(ERROR,
++					(errcode(ERRCODE_INVALID_PARAMETER_VALUE), /* XXX */
++					 errmsg("argument of %s APPEND is not an array", "JSON_TRANSFORM()")));
++
++			if (!cxt->update.value && cxt->update.onNull == JSTB_IGNORE)
++				return pushJsonbKeyValue(ps, key, old_val);
++
++			if (key)
++				pushJsonbValue(ps, WJB_KEY, key);
++
++			pushJsonbValue(ps, WJB_BEGIN_ARRAY, NULL);
++
++			Assert(old_val->type == jbvBinary);
++
++			it = JsonbIteratorInit(old_val->val.binary.data);
++
++			tok = JsonbIteratorNext(&it, &jbv, true);
++			Assert(tok == WJB_BEGIN_ARRAY);
++
++			while ((tok = JsonbIteratorNext(&it, &jbv, true)) == WJB_ELEM)
++				pushJsonbValue(ps, WJB_ELEM, &jbv);
++
++			Assert(tok == WJB_END_ARRAY);
++			tok = JsonbIteratorNext(&it, &jbv, true);
++			Assert(tok == WJB_DONE);
++
++			replaceOldValue(cxt, ps, NULL, NULL);
++
++			return pushJsonbValue(ps, WJB_END_ARRAY, NULL);
++		}
++
++		if (cxt->update.op == JSTO_INSERT && !key && !autowrapped)
++		{
++			replaceOldValue(cxt, ps, NULL, NULL);
++			return pushJsonbKeyValue(ps, NULL, old_val);
++		}
++
++		if (cxt->update.onExisting == JSTB_ERROR)
++			ereport(ERROR,
++					(errcode(ERRCODE_INVALID_PARAMETER_VALUE), /* XXX */
++					 errmsg("existing value in %s", "JSON_TRANSFORM()")));
++
++		if (cxt->update.onExisting == JSTB_IGNORE)
++			return pushJsonbKeyValue(ps, key, old_val);
++
++		if (cxt->update.onExisting == JSTB_REMOVE)
++		{
++			if (!*ps)
++				ereport(ERROR,
++						(errcode(ERRCODE_INVALID_PARAMETER_VALUE), /* XXX */
++						 errmsg("cannor remove root value in %s", "JSON_TRANSFORM()")));
++
++			return NULL;
++		}
++
++		if (cxt->update.onExisting == JSTB_RENAME)
++		{
++			if (!key || autowrapped)
++				ereport(ERROR,
++					(errcode(ERRCODE_INVALID_PARAMETER_VALUE), /* XXX */
++					 errmsg("invalid path in RENAME operation of %s",
++							"JSON_TRANSFORM()")));
++
++			if (!cxt->update.value ||
++				cxt->update.value->type != jbvString)
++				ereport(ERROR,
++					(errcode(ERRCODE_INVALID_PARAMETER_VALUE), /* XXX */
++					 errmsg("invalid key name value in RENAME operation of %s",
++							"JSON_TRANSFORM()")));
++
++			return pushJsonbKeyValue(ps, cxt->update.value, old_val);
++		}
++
++		Assert(cxt->update.onExisting == JSTB_REPLACE);
++
++		return replaceOldValue(cxt, ps, key, old_val);
++	}
++	else
++	{
++		if (cxt->update.onMissing == JSTB_ERROR)
++			ereport(ERROR,
++					(errcode(ERRCODE_INVALID_PARAMETER_VALUE), /* XXX */
++					 errmsg("missing value in %s", "JSON_TRANSFORM()")));
++
++		/* TODO create path ??? */
++		if (cxt->update.onMissing == JSTB_CREATE)
++		{
++			if (cxt->update.op == JSTO_APPEND)
++			{
++				if (!cxt->update.value &&
++					cxt->update.onNull == JSTB_IGNORE)
++					return NULL;
++
++				/* create singleton array */
++				if (key)
++					pushJsonbValue(ps, WJB_KEY, key);
++
++				pushJsonbValue(ps, WJB_BEGIN_ARRAY, NULL);
++				replaceOldValue(cxt, ps, NULL, NULL);
++				return pushJsonbValue(ps, WJB_END_ARRAY, NULL);
++			}
++
++			return replaceOldValue(cxt, ps, key, NULL);
++		}
++
++		Assert(cxt->update.onMissing == JSTB_IGNORE);
++
++		return NULL;
++	}
++}
++
++typedef struct JsonPathArrayRange
++{
++	int32		lo;
++	int32		hi;
++} JsonPathArrayRange;
++
++static bool
++checkIndexInRanges(int32 index, JsonPathArrayRange *ranges, int nranges)
++{
++	for (int i = 0; i < nranges; i++)
++		if (index >= ranges[i].lo && index <= ranges[i].hi)
++			return true;
++
++	return false;
++}
++
++static JsonbValue *
++executeItemUpdateArray(JsonPathExecContext *cxt, JsonPathItem *jsp,
++					   JsonbParseState **ps, JsonbValue *key,
++					   JsonbValue *jb, bool unwrapElements,
++					   JsonPathArrayRange *ranges, int nranges,
++					   int32 max_index)
++{
++	JsonbIterator *it;
++	JsonbIteratorToken tok;
++	JsonbValue	jbv;
++	int32		index = 0;
++
++	if (jb->type != jbvBinary)
++	{
++		Assert(jb->type != jbvArray);
++		elog(ERROR, "invalid jsonb array value type: %d", jb->type);
++	}
++
++	it = JsonbIteratorInit(jb->val.binary.data);
++
++	tok = JsonbIteratorNext(&it, &jbv, true);
++	Assert(tok == WJB_BEGIN_ARRAY);
++
++	if (key)
++		pushJsonbValue(ps, WJB_KEY, key);
++
++	pushJsonbValue(ps, WJB_BEGIN_ARRAY, NULL);
++
++	while ((tok = JsonbIteratorNext(&it, &jbv, true)) == WJB_ELEM)
++	{
++		if (!ranges || checkIndexInRanges(index, ranges, nranges))
++			executeItemUpdate(cxt, jsp, ps, NULL, &jbv, unwrapElements, false);
++		else
++			pushJsonbKeyValue(ps, NULL, &jbv);
++
++		index++;
++	}
++
++	if (!jsp && cxt->update.onMissing == JSTB_CREATE &&
++		(cxt->update.value || cxt->update.onNull == JSTB_NULL))
++	{
++		jbv.type = jbvNull;
++
++		for (; index <= max_index; index++)
++		{
++			if (checkIndexInRanges(index, ranges, nranges))
++				executeUpdateAction(cxt, ps, NULL, NULL, false);
++			else
++				pushJsonbKeyValue(ps, NULL, &jbv);
++		}
++	}
++
++	Assert(tok == WJB_END_ARRAY);
++	tok = JsonbIteratorNext(&it, &jbv, true);
++	Assert(tok == WJB_DONE);
++
++	return pushJsonbValue(ps, WJB_END_ARRAY, NULL);
++}
++
++static JsonPathExecResult
++getArrayRange(JsonPathExecContext *cxt, JsonPathItem *jsp, int i,
++			  JsonbValue *jb, int32 size, JsonPathArrayRange *range)
++{
++	JsonPathExecResult res;
++	JsonPathItem from;
++	JsonPathItem to;
++	bool		is_range = jspGetArraySubscript(jsp, &from, &to, i);
++
++	res = getArrayIndex(cxt, &from, jb, &range->lo);
++
++	if (jperIsError(res))
++		return res;
++
++	if (is_range)
++	{
++		res = getArrayIndex(cxt, &to, jb, &range->hi);
++
++		if (jperIsError(res))
++			return res;
++	}
++	else
++		range->hi = range->lo;
++
++	if (!jspIgnoreStructuralErrors(cxt) &&
++		(range->lo < 0 ||
++		 range->hi > range->lo ||
++		 range->hi >= size))
++		RETURN_ERROR(ereport(ERROR,
++							 (errcode(ERRCODE_INVALID_SQL_JSON_SUBSCRIPT),
++							  errmsg("jsonpath array subscript is out of bounds"))));
++
++	if (range->lo < 0)
++		range->lo = 0;
++
++	if (size >= 0 && range->hi >= size)
++		range->hi = size - 1;
++
++	return jperOk;
++}
++
++#define jspNextItem(jsp, buf) (jspGetNext(jsp, buf) ? (buf) : NULL)
++
++/*
++ * Main jsonpath executor updadte function: walks on jsonpath
++ * structure, finds relevant parts of jsonb and evaluates updates
++ * actions over them.  When 'unwrap' is true current SQL/JSON item is
++ * unwrapped if it is an array.
++ */
++static JsonbValue *
++executeItemUpdate(JsonPathExecContext *cxt, JsonPathItem *jsp,
++				  JsonbParseState **ps, JsonbValue *key,
++				  JsonbValue *jb, bool unwrap, bool autowrapped)
++{
++	JsonPathItem next;
++
++	check_stack_depth();
++	CHECK_FOR_INTERRUPTS();
++
++	if (!jsp)
++		return executeUpdateAction(cxt, ps, key, jb, autowrapped);
++
++	switch (jsp->type)
++	{
++		case jpiKey:
++		case jpiAnyKey:
++			if (JsonbType(jb) == jbvObject)
++			{
++				JsonbIterator *it;
++				JsonbIteratorToken tok;
++				JsonbValue	jbv_key;
++				JsonbValue	jbv_val;
++				JsonPathItem *jsp_next = jspNextItem(jsp, &next);
++				bool		key_found = false;
++				int			key_len;
++				char	   *key_str =
++					jsp->type == jpiKey ? jspGetString(jsp, &key_len) : NULL;
++
++				Assert(jb->type == jbvBinary &&
++					   JsonContainerIsObject(jb->val.binary.data));
++
++				it = JsonbIteratorInit(jb->val.binary.data);
++
++				tok = JsonbIteratorNext(&it, &jbv_val, true);
++				Assert(tok == WJB_BEGIN_OBJECT);
++
++				if (key)
++					pushJsonbValue(ps, WJB_KEY, key);
++
++				pushJsonbValue(ps, WJB_BEGIN_OBJECT, NULL);
++
++				while ((tok = JsonbIteratorNext(&it, &jbv_key, true)) == WJB_KEY)
++				{
++					Assert(jbv_key.type == jbvString);
++
++					tok = JsonbIteratorNext(&it, &jbv_val, true);
++					Assert(tok == WJB_VALUE);
++
++					if (!key_found)
++					{
++						int			cmp = key_str ?
++							lengthCompareJsonbString(jbv_key.val.string.val,
++													 jbv_key.val.string.len,
++													 key_str, key_len) : 0;
++
++						if (!cmp)
++						{
++							if (key_str)
++								key_found = true;	/* XXX json: replace last key */
++
++							(void) executeItemUpdate(cxt, jsp_next, ps,
++													 &jbv_key, &jbv_val,
++													 jspAutoUnwrap(cxt),
++													 false);
++
++							continue;
++						}
++						else if (cmp > 0)
++						{
++							/* key_found = true; XXX key order */
++						}
++					}
++
++					pushJsonbKeyValue(ps, &jbv_key, &jbv_val);
++				}
++
++				/* missing key is the last in the path */
++				if (key_str && !key_found && !jsp_next)
++				{
++					jbv_key.type = jbvString;
++					jbv_key.val.string.val = key_str;
++					jbv_key.val.string.len = key_len;
++
++					(void) executeUpdateAction(cxt, ps, &jbv_key, NULL, false);
++				}
++
++				Assert(tok == WJB_END_OBJECT);
++				tok = JsonbIteratorNext(&it, &jbv_val, true);
++				Assert(tok == WJB_DONE);
++
++				return pushJsonbValue(ps, WJB_END_OBJECT, NULL);
++			}
++
++			if (unwrap && JsonbType(jb) == jbvArray)
++				return executeItemUpdateArray(cxt, jsp, ps, key, jb,
++											  false, NULL, 0, -1);
++
++			if (!jspIgnoreStructuralErrors(cxt))
++				ereport(ERROR,
++						(errcode(ERRCODE_SQL_JSON_MEMBER_NOT_FOUND),
++						 errmsg("jsonpath member accessor can only be applied to an object")));
++			break;
++
++		case jpiAnyArray:
++			if (JsonbType(jb) == jbvArray)
++				return executeItemUpdateArray(cxt, jspNextItem(jsp, &next),
++											  ps, key, jb, jspAutoUnwrap(cxt),
++											  NULL, 0, -1);
++
++			if (jspAutoWrap(cxt))
++				return executeItemUpdate(cxt, jspNextItem(jsp, &next),
++										 ps, key, jb, jspAutoUnwrap(cxt), true);
++
++			if (!jspIgnoreStructuralErrors(cxt))
++				ereport(ERROR,
++						(errcode(ERRCODE_SQL_JSON_ARRAY_NOT_FOUND),
++						 errmsg("jsonpath array accessor can only be applied to an array")));
++
++			break;
++
++		case jpiIndexArray:
++			if (JsonbType(jb) == jbvArray || jspAutoWrap(cxt))
++			{
++				int			innermostArraySize = cxt->innermostArraySize;
++				int			size = JsonbArraySize(jb);
++				bool		singleton = size < 0;
++				JsonPathArrayRange *ranges;
++				int			nranges = 0;
++				int			max_index = -1;
++
++				if (singleton)
++					size = 1;
++
++				cxt->innermostArraySize = size; /* for LAST evaluation */
++
++				ranges = palloc(sizeof(*ranges) * jsp->content.array.nelems);
++
++				if (!singleton && cxt->update.onMissing == JSTB_CREATE)
++					size = -1;
++
++				for (int i = 0; i < jsp->content.array.nelems; i++)
++				{
++					JsonPathExecResult res = getArrayRange(cxt, jsp, i, jb, size,
++														   &ranges[nranges]);
++
++					if (jperIsError(res))
++						break;	/* FIXME */
++
++					/* fill only non-empty ranges */
++					if (ranges[nranges].lo <= ranges[nranges].hi)
++					{
++						if (max_index < ranges[nranges].hi)
++							max_index = ranges[nranges].hi;
++
++						nranges++;
++					}
++				}
++
++				cxt->innermostArraySize = innermostArraySize;
++
++				if (nranges)
++				{
++					JsonPathItem *jsp_next = jspNextItem(jsp, &next);
++
++					if (singleton)
++						jb = executeItemUpdate(cxt, jsp_next, ps,
++											   key, jb, jspAutoUnwrap(cxt), true);
++					else
++						jb = executeItemUpdateArray(cxt, jsp_next, ps,
++													key, jb, jspAutoUnwrap(cxt),
++													ranges, nranges,
++													max_index);
++
++					pfree(ranges);
++					return jb;
++				}
++				else
++				{
++					pfree(ranges);
++					break;
++				}
++			}
++
++			if (!jspIgnoreStructuralErrors(cxt))
++				ereport(ERROR,
++						(errcode(ERRCODE_SQL_JSON_ARRAY_NOT_FOUND),
++						 errmsg("jsonpath array accessor can only be applied to an array")));
++
++			break;
++
++		case jpiFilter:
++			{
++				JsonPathBool st;
++
++				if (unwrap && JsonbType(jb) == jbvArray)
++					return executeItemUpdateArray(cxt, jsp, ps, key, jb,
++												  false, NULL, 0, -1);
++
++				jspGetArg(jsp, &next);
++				st = executeNestedBoolItem(cxt, &next, jb);
++
++				if (st == jpbTrue)
++					return executeItemUpdate(cxt, jspNextItem(jsp, &next),
++											 ps, key, jb,
++											 jspAutoUnwrap(cxt),
++											 autowrapped);
++				break;
++			}
++
++		default:
++			ereport(ERROR,
++				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++				 errmsg("unsupported jsonpath item type")));
++			return NULL;
++	}
++
++	/* no match, push old value */
++	return pushJsonbKeyValue(ps, key, jb);
++}
++
++static JsonbValue *
++executeJsonPathUpdate(JsonPath *path, void *vars, JsonPathVarCallback getVar,
++					  Jsonb *json, JsonbValue *jbv_new,
++					  JsonTransformOpType op,
++					  JsonTransformBehavior onExisting,
++					  JsonTransformBehavior onMissing,
++					  JsonTransformBehavior onNull,
++					  bool throwErrors, bool useTz)
++{
++	JsonPathExecContext cxt;
++	JsonbValue *resjbv;
++	JsonPathItem jsp_buf;
++	JsonPathItem *jsp = &jsp_buf;
++	JsonbValue	jbv_root;
++	JsonbParseState *ps = NULL;
++
++	jspInit(jsp, path);
++
++	if (jsp->type != jpiRoot)
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++				 errmsg("jsonpath should start from $")));
++
++	if (!JsonbExtractScalar(&json->root, &jbv_root))
++		JsonValueInitBinary(&jbv_root, JsonRoot(json));
++
++	if (!jspGetNext(jsp, jsp))
++		jsp = NULL;
++	//	return jbv_new ? copyJsonbValue(jbv_new) : NULL;
++
++	cxt.vars = vars;
++	cxt.getVar = getVar;
++	cxt.laxMode = (path->header & JSONPATH_LAX) != 0;
++	cxt.ignoreStructuralErrors = cxt.laxMode;
++	cxt.root = &jbv_root;
++	cxt.current = &jbv_root;
++	cxt.baseObject.jbc = NULL;
++	cxt.baseObject.id = 0;
++	/* 1 + number of base objects in vars */
++	cxt.lastGeneratedObjectId = 1 + getVar(vars, NULL, 0, NULL, NULL);
++	cxt.innermostArraySize = -1;
++	cxt.throwErrors = throwErrors;
++	cxt.useTz = useTz;
++
++	cxt.update.op = op;
++	cxt.update.value = jbv_new;
++	cxt.update.onExisting = onExisting;
++	cxt.update.onMissing = onMissing;
++	cxt.update.onNull = onNull;
++	cxt.update.missing = true;
++
++	resjbv = executeItemUpdate(&cxt, jsp, &ps, NULL, &jbv_root,
++							   jspAutoUnwrap(&cxt), false);
++
++	if (cxt.update.missing && onMissing == JSTB_ERROR)
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_PARAMETER_VALUE), /* XXX */
++				 errmsg("missing value in %s", "JSON_TRANSFORM()")));
++
++	return resjbv;
++}
++
+ /*
+  * Execute jsonpath with automatic unwrapping of current item in lax mode.
+  */
+@@ -746,7 +1413,7 @@ executeItemOptUnwrapTarget(JsonPathExecContext *cxt, JsonPathItem *jsp,
+ 						return jperError;
+ 
+ 					ereport(ERROR,
+-							(errcode(ERRCODE_SQL_JSON_MEMBER_NOT_FOUND), \
++							(errcode(ERRCODE_SQL_JSON_MEMBER_NOT_FOUND),
+ 							 errmsg("JSON object does not contain key \"%s\"",
+ 									pnstrdup(key.val.string.val,
+ 											 key.val.string.len))));
+@@ -807,46 +1474,16 @@ executeItemOptUnwrapTarget(JsonPathExecContext *cxt, JsonPathItem *jsp,
+ 
+ 				for (i = 0; i < jsp->content.array.nelems; i++)
+ 				{
+-					JsonPathItem from;
+-					JsonPathItem to;
+-					int32		index;
+-					int32		index_from;
+-					int32		index_to;
+-					bool		range = jspGetArraySubscript(jsp, &from,
+-															 &to, i);
++					JsonPathArrayRange range;
+ 
+-					res = getArrayIndex(cxt, &from, jb, &index_from);
++					res = getArrayRange(cxt, jsp, i, jb, size, &range);
+ 
+ 					if (jperIsError(res))
+ 						break;
+ 
+-					if (range)
+-					{
+-						res = getArrayIndex(cxt, &to, jb, &index_to);
+-
+-						if (jperIsError(res))
+-							break;
+-					}
+-					else
+-						index_to = index_from;
+-
+-					if (!jspIgnoreStructuralErrors(cxt) &&
+-						(index_from < 0 ||
+-						 index_from > index_to ||
+-						 index_to >= size))
+-						RETURN_ERROR(ereport(ERROR,
+-											 (errcode(ERRCODE_INVALID_SQL_JSON_SUBSCRIPT),
+-											  errmsg("jsonpath array subscript is out of bounds"))));
+-
+-					if (index_from < 0)
+-						index_from = 0;
+-
+-					if (index_to >= size)
+-						index_to = size - 1;
+-
+ 					res = jperNotFound;
+ 
+-					for (index = index_from; index <= index_to; index++)
++					for (int32 index = range.lo; index <= range.hi; index++)
+ 					{
+ 						JsonbValue *v;
+ 						bool		copy;
+@@ -3131,6 +3768,34 @@ JsonItemFromDatum(Datum val, Oid typid, int32 typmod, JsonbValue *res)
+ 	}
+ }
+ 
++Datum
++JsonPathTransform(Datum jb, JsonPath *jp,
++				  Datum val, bool val_isnull, Oid val_typid, int32 val_typmod,
++				  List *vars,
++				  JsonTransformOpType op,
++				  JsonTransformBehavior onExisting,
++				  JsonTransformBehavior onMissing,
++				  JsonTransformBehavior onNull)
++{
++//	jsonbInitIterators();
++	Jsonb	   *jb_oldval = DatumGetJsonbP(jb);
++	JsonbValue	jbv_newval;
++	JsonbValue *res;
++
++	if (!val_isnull)
++		JsonItemFromDatum(val, val_typid, val_typmod, &jbv_newval);
++
++	res = executeJsonPathUpdate(jp, vars, EvalJsonPathVar,
++								jb_oldval, val_isnull ? NULL : &jbv_newval,
++								op, onExisting, onMissing, onNull,
++								false, false);
++
++	if (!res)
++		return (Datum) 0;
++
++	return JsonValueToJsonbDatum(res);
++}
++
+ /************************ JSON_TABLE functions ***************************/
+ 
+ /*
+diff --git a/src/backend/utils/adt/ruleutils.c b/src/backend/utils/adt/ruleutils.c
+index 32fffa472c..2e587714d6 100644
+--- a/src/backend/utils/adt/ruleutils.c
++++ b/src/backend/utils/adt/ruleutils.c
+@@ -8202,6 +8202,7 @@ isSimpleNode(Node *node, Node *parentNode, int prettyFlags)
+ 		case T_FuncExpr:
+ 		case T_JsonConstructorExpr:
+ 		case T_JsonExpr:
++		case T_JsonTransformExpr:
+ 			/* function-like: name(..) or name[..] */
+ 			return true;
+ 
+@@ -9872,6 +9873,79 @@ get_rule_expr(Node *node, deparse_context *context,
+ 			}
+ 			break;
+ 
++		case T_JsonTransformExpr:
++			{
++				JsonTransformExpr *jtexpr = (JsonTransformExpr *) node;
++				ListCell *lc;
++
++				appendStringInfoString(buf, "JSON_TRANSFORM(");
++				get_rule_expr(jtexpr->formatted_expr, context, showimplicit);
++
++				foreach(lc, jtexpr->ops)
++				{
++					JsonTransformOp *jtop = lfirst_node(JsonTransformOp, lc);
++
++					switch (jtop->op_type)
++					{
++						case JSTO_SET:
++							appendStringInfoString(buf, ", SET ");
++							break;
++						case JSTO_REMOVE:
++							appendStringInfoString(buf, ", REMOVE ");
++							break;
++						case JSTO_INSERT:
++							appendStringInfoString(buf, ", INSERT ");
++							break;
++						case JSTO_APPEND:
++							appendStringInfoString(buf, ", APPEND ");
++							break;
++						case JSTO_RENAME:
++							appendStringInfoString(buf, ", RENAME ");
++							break;
++						case JSTO_KEEP:
++							appendStringInfoString(buf, ", KEEP ");
++							break;
++						case JSTO_REPLACE:
++							appendStringInfoString(buf, ", REPLACE ");
++							break;
++					}
++
++					get_json_path_spec(jtop->pathspec, context, showimplicit);
++
++					if (jtop->expr)
++					{
++						appendStringInfoString(buf, " = ");
++						get_rule_expr(jtop->expr, context, showimplicit);
++					}
++
++					//FIXME jtop->on_existing ...
++				}
++
++				if (jtexpr->passing_values)
++				{
++					ListCell   *lc1,
++							   *lc2;
++					bool		needcomma = false;
++
++					appendStringInfoString(buf, " PASSING ");
++
++					forboth(lc1, jtexpr->passing_names,
++							lc2, jtexpr->passing_values)
++					{
++						if (needcomma)
++							appendStringInfoString(buf, ", ");
++						needcomma = true;
++
++						get_rule_expr((Node *) lfirst(lc2), context, showimplicit);
++						appendStringInfo(buf, " AS %s",
++										 ((String *) lfirst_node(String, lc1))->sval);
++					}
++				}
++
++				appendStringInfoString(buf, ")");
++			}
++			break;
++
+ 		case T_List:
+ 			{
+ 				char	   *sep;
+diff --git a/src/backend/utils/misc/queryjumble.c b/src/backend/utils/misc/queryjumble.c
+index eeaa0b31fe..f7368d494b 100644
+--- a/src/backend/utils/misc/queryjumble.c
++++ b/src/backend/utils/misc/queryjumble.c
+@@ -807,6 +807,36 @@ JumbleExpr(JumbleState *jstate, Node *node)
+ 				JumbleExpr(jstate, jexpr->on_error->default_expr);
+ 			}
+ 			break;
++		case T_JsonTransformExpr:
++			{
++				JsonTransformExpr *jexpr = (JsonTransformExpr *) node;
++
++				JumbleExpr(jstate, jexpr->formatted_expr);
++				JumbleExpr(jstate, (Node *) jexpr->format);
++				JumbleExpr(jstate, (Node *) jexpr->result_coercion);
++				JumbleExpr(jstate, (Node *) jexpr->returning);
++
++				JumbleExpr(jstate, (Node *) jexpr->ops);
++
++				foreach(temp, jexpr->passing_names)
++				{
++					APP_JUMB_STRING(lfirst_node(String, temp)->sval);
++				}
++				JumbleExpr(jstate, (Node *) jexpr->passing_values);
++			}
++			break;
++		case T_JsonTransformOp:
++			{
++				JsonTransformOp   *jtop = (JsonTransformOp *) node;
++
++				JumbleExpr(jstate, jtop->expr);
++				JumbleExpr(jstate, jtop->pathspec);
++				APP_JUMB(jtop->op_type);
++				APP_JUMB(jtop->on_existing);
++				APP_JUMB(jtop->on_missing);
++				APP_JUMB(jtop->on_null);
++			}
++			break;
+ 		case T_List:
+ 			foreach(temp, (List *) node)
+ 			{
+diff --git a/src/include/catalog/pg_proc.dat b/src/include/catalog/pg_proc.dat
+index 2227bf5ecc..4aaa78d6aa 100644
+--- a/src/include/catalog/pg_proc.dat
++++ b/src/include/catalog/pg_proc.dat
+@@ -10003,6 +10003,10 @@
+ { oid => '4009', descr => 'jsonpath match',
+   proname => 'jsonb_path_match', prorettype => 'bool',
+   proargtypes => 'jsonb jsonpath jsonb bool', prosrc => 'jsonb_path_match' },
++{ oid => '6105', descr => 'jsonpath set',
++  proname => 'jsonb_path_set', prorettype => 'jsonb',
++  proargtypes => 'jsonb jsonpath jsonb jsonb bool',
++  prosrc => 'jsonb_path_set', proisstrict => 'f' },
+ 
+ { oid => '1177', descr => 'jsonpath exists test with timezone',
+   proname => 'jsonb_path_exists_tz', provolatile => 's', prorettype => 'bool',
+diff --git a/src/include/executor/execExpr.h b/src/include/executor/execExpr.h
+index 1e3f1bbee8..80144e824e 100644
+--- a/src/include/executor/execExpr.h
++++ b/src/include/executor/execExpr.h
+@@ -245,6 +245,7 @@ typedef enum ExprEvalOp
+ 	EEOP_JSON_CONSTRUCTOR,
+ 	EEOP_IS_JSON,
+ 	EEOP_JSONEXPR,
++	EEOP_JSONTRANSFORM,
+ 
+ 	/* aggregation related nodes */
+ 	EEOP_AGG_STRICT_DESERIALIZE,
+@@ -688,6 +689,33 @@ typedef struct ExprEvalStep
+ 			struct JsonExprState *jsestate;
+ 		}			jsonexpr;
+ 
++		/* for EEOP_JSONTRANSFORM */
++		struct
++		{
++			JsonTransformExpr *jsexpr; /* original expression node */
++
++			struct
++			{
++				FmgrInfo	func;		/* typinput function for output type */
++				Oid			typioparam;
++			}			input;			/* I/O info for output type */
++
++			NullableDatum
++					   *formatted_expr, /* formatted context item value */
++					   *res_expr,		/* result item */
++					   *coercion_expr;	/* input for JSON item coercion */
++
++			ExprState  *result_expr;	/* coerced to output type */
++			List	   *args;			/* passing arguments */
++			struct
++			{
++				NullableDatum pathspec;	/* path specification value */
++				NullableDatum expr;		/* new value, if any */
++				Oid			expr_typid;
++				int32		expr_typmod;
++			}		   *ops;			/* list of update operations */
++			void	   *cache;			/* cache for json_populate_type() */
++		}			jsontransform;
+ 	}			d;
+ } ExprEvalStep;
+ 
+@@ -852,6 +880,8 @@ extern void ExecEvalJsonConstructor(ExprState *state, ExprEvalStep *op,
+ 									ExprContext *econtext);
+ extern void ExecEvalJson(ExprState *state, ExprEvalStep *op,
+ 						 ExprContext *econtext);
++extern void ExecEvalJsonTransform(ExprState *state, ExprEvalStep *op,
++								  ExprContext *econtext);
+ extern Datum ExecPrepareJsonItemCoercion(struct JsonbValue *item,
+ 										 JsonReturning *returning,
+ 										 struct JsonCoercionsState *coercions,
+diff --git a/src/include/nodes/makefuncs.h b/src/include/nodes/makefuncs.h
+index 06e6369026..2c62203064 100644
+--- a/src/include/nodes/makefuncs.h
++++ b/src/include/nodes/makefuncs.h
+@@ -118,4 +118,11 @@ extern Node *makeJsonIsPredicate(Node *expr, JsonFormat *format,
+ 								 int location);
+ extern JsonEncoding makeJsonEncoding(char *name);
+ 
++extern Node *makeJsonTransformOp(JsonTransformOpType type,
++								 Node *expr, Node *new_val,
++								 JsonTransformBehavior on_existing,
++								 JsonTransformBehavior on_missing,
++								 JsonTransformBehavior on_null,
++								 int location);
++
+ #endif							/* MAKEFUNC_H */
+diff --git a/src/include/nodes/parsenodes.h b/src/include/nodes/parsenodes.h
+index 611b473ef5..164af3578d 100644
+--- a/src/include/nodes/parsenodes.h
++++ b/src/include/nodes/parsenodes.h
+@@ -1893,6 +1893,35 @@ typedef struct JsonArrayAgg
+ 	bool		absent_on_null; /* skip NULL elements? */
+ } JsonArrayAgg;
+ 
++/*
++ * JsonTransform -
++ *		untransformed representation of JSON_TRANSFORM()
++ */
++typedef struct JsonTransform
++{
++	NodeTag		type;
++	JsonValueExpr *expr;		/* context item expression */
++	List	   *ops;			/* list of operations */
++	JsonOutput *output;			/* output clause, if specified */
++	List	   *passing;		/* list of PASSING clause arguments, if any */
++	int			location;		/* token location, or -1 if unknown */
++} JsonTransform;
++
++/*
++ * JsonTransformOp -
++ *		untransformed representation of JSON_TRANSFORM() operations
++ */
++typedef struct JsonTransformOp
++{
++	NodeTag		type;
++	Node	   *pathspec;
++	Node	   *expr;
++	JsonTransformOpType op_type;
++	JsonTransformBehavior on_existing;
++	JsonTransformBehavior on_missing;
++	JsonTransformBehavior on_null;
++	int			location;		/* token location, or -1 if unknown */
++} JsonTransformOp;
+ 
+ /*****************************************************************************
+  *		Raw Grammar Output Statements
+diff --git a/src/include/nodes/primnodes.h b/src/include/nodes/primnodes.h
+index 1fc2fbffa3..c1528deda3 100644
+--- a/src/include/nodes/primnodes.h
++++ b/src/include/nodes/primnodes.h
+@@ -1630,6 +1630,47 @@ typedef struct JsonTableSibling
+ 	bool		cross;			/* cross or union join? */
+ } JsonTableSibling;
+ 
++typedef enum JsonTransformOpType
++{
++	JSTO_REMOVE,
++	JSTO_INSERT,
++	JSTO_REPLACE,
++	JSTO_SET,
++	JSTO_APPEND,
++	JSTO_RENAME,
++	JSTO_KEEP,
++} JsonTransformOpType;
++
++typedef enum JsonTransformBehavior
++{
++	JSTB_DEFAULT,
++	JSTB_NULL,
++	JSTB_IGNORE,
++	JSTB_ERROR,
++	JSTB_CREATE,
++	JSTB_REPLACE,
++	JSTB_REMOVE,
++	JSTB_INSERT,
++	JSTB_RENAME
++} JsonTransformBehavior;
++
++/*
++ * Transformed JSON_TRANSFORM() expression.
++ */
++typedef struct JsonTransformExpr
++{
++	Expr		xpr;
++	Node	   *formatted_expr;
++	JsonCoercion *result_coercion;	/* resulting coercion to RETURNING type */
++	JsonReturning *returning;		/* RETURNING clause type/format info */
++	JsonFormat *format;				/* context item format (JSON/JSONB) */
++	List	   *ops;				/* list of operations */
++	List	   *passing_names;
++	List	   *passing_values;
++	int			location;
++} JsonTransformExpr;
++
++
+ /* ----------------
+  * NullTest
+  *
+diff --git a/src/include/parser/kwlist.h b/src/include/parser/kwlist.h
+index 7afe96df2d..f89e929767 100644
+--- a/src/include/parser/kwlist.h
++++ b/src/include/parser/kwlist.h
+@@ -42,6 +42,7 @@ PG_KEYWORD("analyse", ANALYSE, RESERVED_KEYWORD, BARE_LABEL)		/* British spellin
+ PG_KEYWORD("analyze", ANALYZE, RESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("and", AND, RESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("any", ANY, RESERVED_KEYWORD, BARE_LABEL)
++PG_KEYWORD("append", APPEND, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("array", ARRAY, RESERVED_KEYWORD, AS_LABEL)
+ PG_KEYWORD("as", AS, RESERVED_KEYWORD, AS_LABEL)
+ PG_KEYWORD("asc", ASC, RESERVED_KEYWORD, BARE_LABEL)
+@@ -162,6 +163,7 @@ PG_KEYWORD("exclude", EXCLUDE, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("excluding", EXCLUDING, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("exclusive", EXCLUSIVE, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("execute", EXECUTE, UNRESERVED_KEYWORD, BARE_LABEL)
++PG_KEYWORD("existing", EXISTING, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("exists", EXISTS, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("explain", EXPLAIN, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("expression", EXPRESSION, UNRESERVED_KEYWORD, BARE_LABEL)
+@@ -201,6 +203,7 @@ PG_KEYWORD("hold", HOLD, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("hour", HOUR_P, UNRESERVED_KEYWORD, AS_LABEL)
+ PG_KEYWORD("identity", IDENTITY_P, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("if", IF_P, UNRESERVED_KEYWORD, BARE_LABEL)
++PG_KEYWORD("ignore", IGNORE, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("ilike", ILIKE, TYPE_FUNC_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("immediate", IMMEDIATE, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("immutable", IMMUTABLE, UNRESERVED_KEYWORD, BARE_LABEL)
+@@ -242,6 +245,7 @@ PG_KEYWORD("json_query", JSON_QUERY, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("json_scalar", JSON_SCALAR, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("json_serialize", JSON_SERIALIZE, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("json_table", JSON_TABLE, COL_NAME_KEYWORD, BARE_LABEL)
++PG_KEYWORD("json_transform", JSON_TRANSFORM, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("json_value", JSON_VALUE, COL_NAME_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("keep", KEEP, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("key", KEY, UNRESERVED_KEYWORD, BARE_LABEL)
+@@ -276,6 +280,7 @@ PG_KEYWORD("merge", MERGE, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("method", METHOD, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("minute", MINUTE_P, UNRESERVED_KEYWORD, AS_LABEL)
+ PG_KEYWORD("minvalue", MINVALUE, UNRESERVED_KEYWORD, BARE_LABEL)
++PG_KEYWORD("missing", MISSING, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("mode", MODE, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("month", MONTH_P, UNRESERVED_KEYWORD, AS_LABEL)
+ PG_KEYWORD("move", MOVE, UNRESERVED_KEYWORD, BARE_LABEL)
+@@ -369,6 +374,7 @@ PG_KEYWORD("refresh", REFRESH, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("reindex", REINDEX, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("relative", RELATIVE_P, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("release", RELEASE, UNRESERVED_KEYWORD, BARE_LABEL)
++PG_KEYWORD("remove", REMOVE, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("rename", RENAME, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("repeatable", REPEATABLE, UNRESERVED_KEYWORD, BARE_LABEL)
+ PG_KEYWORD("replace", REPLACE, UNRESERVED_KEYWORD, BARE_LABEL)
+diff --git a/src/include/utils/jsonpath.h b/src/include/utils/jsonpath.h
+index 8e79b8dc9f..f7d00da608 100644
+--- a/src/include/utils/jsonpath.h
++++ b/src/include/utils/jsonpath.h
+@@ -279,6 +279,13 @@ extern Datum JsonPathQuery(Datum jb, JsonPath *jp, JsonWrapper wrapper,
+ 						   bool *empty, bool *error, List *vars);
+ extern JsonbValue *JsonPathValue(Datum jb, JsonPath *jp, bool *empty,
+ 								 bool *error, List *vars);
++extern Datum JsonPathTransform(Datum jb, JsonPath *jp,
++							   Datum val, bool val_isnull,
++							   Oid val_typid, int32 val_typmod,
++							   List *vars, JsonTransformOpType op,
++							   JsonTransformBehavior on_existing,
++							   JsonTransformBehavior on_missing,
++							   JsonTransformBehavior on_null);
+ 
+ extern int	EvalJsonPathVar(void *vars, char *varName, int varNameLen,
+ 							JsonbValue *val, JsonbValue *baseObject);
+diff --git a/src/test/regress/expected/jsonb_jsonpath.out b/src/test/regress/expected/jsonb_jsonpath.out
+index 508ddd797e..2df8e219c4 100644
+--- a/src/test/regress/expected/jsonb_jsonpath.out
++++ b/src/test/regress/expected/jsonb_jsonpath.out
+@@ -2537,3 +2537,124 @@ ORDER BY s1.num, s2.num;
+  {"s": "B"}    | {"s": "B"}    | false | true  | true  | true  | false
+ (144 rows)
+ 
++-- test jsonb_path_set()
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$', '111');
++ jsonb_path_set 
++----------------
++ 111
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$[*]', '111');
++ jsonb_path_set 
++----------------
++ 111
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$[0]', '111');
++ jsonb_path_set 
++----------------
++ 111
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$[1]', '111');
++                       jsonb_path_set                       
++------------------------------------------------------------
++ {"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.*', '111');
++         jsonb_path_set         
++--------------------------------
++ {"a": 111, "b": 111, "c": 111}
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a[*]', '111');
++                  jsonb_path_set                   
++---------------------------------------------------
++ {"a": [111, 111, 111], "b": "xxx", "c": {"d": 2}}
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a ? (@.d == 2)', '111');
++                jsonb_path_set                 
++-----------------------------------------------
++ {"a": [1, 111, 3], "b": "xxx", "c": {"d": 2}}
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a ? (@.d == 2).d', '111');
++                        jsonb_path_set                        
++--------------------------------------------------------------
++ {"a": [1, {"d": 111, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a.d ? (@ == 2)', '111');
++                        jsonb_path_set                        
++--------------------------------------------------------------
++ {"a": [1, {"d": 111, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.*.d ? (@ == 2)', '111');
++                         jsonb_path_set                         
++----------------------------------------------------------------
++ {"a": [1, {"d": 111, "e": 5}, 3], "b": "xxx", "c": {"d": 111}}
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$', NULL);
++ jsonb_path_set 
++----------------
++ 
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$[*]', NULL);
++ jsonb_path_set 
++----------------
++ 
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$[0]', NULL);
++ jsonb_path_set 
++----------------
++ 
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$[1]', NULL);
++                       jsonb_path_set                       
++------------------------------------------------------------
++ {"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.*', NULL);
++ jsonb_path_set 
++----------------
++ {}
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a[*]', NULL);
++            jsonb_path_set            
++--------------------------------------
++ {"a": [], "b": "xxx", "c": {"d": 2}}
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a ? (@.d == 2)', NULL);
++              jsonb_path_set              
++------------------------------------------
++ {"a": [1, 3], "b": "xxx", "c": {"d": 2}}
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a ? (@.d == 2).d', NULL);
++                   jsonb_path_set                   
++----------------------------------------------------
++ {"a": [1, {"e": 5}, 3], "b": "xxx", "c": {"d": 2}}
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a.d ? (@ == 2)', NULL);
++                   jsonb_path_set                   
++----------------------------------------------------
++ {"a": [1, {"e": 5}, 3], "b": "xxx", "c": {"d": 2}}
++(1 row)
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.*.d ? (@ == 2)', NULL);
++                jsonb_path_set                
++----------------------------------------------
++ {"a": [1, {"e": 5}, 3], "b": "xxx", "c": {}}
++(1 row)
++
+diff --git a/src/test/regress/expected/jsonb_sqljson.out b/src/test/regress/expected/jsonb_sqljson.out
+index ef496110af..1827355bfb 100644
+--- a/src/test/regress/expected/jsonb_sqljson.out
++++ b/src/test/regress/expected/jsonb_sqljson.out
+@@ -2133,3 +2133,298 @@ SELECT sum(JSON_VALUE(js, '$' RETURNING numeric ERROR ON ERROR)) FROM test_paral
+ (1 row)
+ 
+ DROP TABLE test_parallel_jsonb_value;
++-- Test JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0]' = NULL);
++ ?column?  
++-----------
++ [null, 2]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0]' = NULL REMOVE ON NULL);
++ ?column? 
++----------
++ [2]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[1]' = NULL);
++ ?column?  
++-----------
++ [1, null]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[1]' = NULL REMOVE ON NULL);
++ ?column? 
++----------
++ [1]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0 TO 4]' = NULL);
++            ?column?            
++--------------------------------
++ [null, null, null, null, null]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0 TO 4]' = NULL REMOVE ON NULL);
++ ?column? 
++----------
++ []
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[4]' = NULL);
++         ?column?         
++--------------------------
++ [1, 2, null, null, null]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[4]' = NULL REMOVE ON NULL);
++ ?column? 
++----------
++ [1, 2]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[{"a":{"x":2}},{"a":{"y":3}}]'), SET '$[*].*.y' = 5 ERROR ON MISSING);
++ERROR:  missing value in JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('[{"a":{"x":2}},{"a":{"y":3}}]'), SET '$[*].*.y ? (@ >= 3)' = 5 ERROR ON MISSING);
++              ?column?              
++------------------------------------
++ [{"a": {"x": 2}}, {"a": {"y": 5}}]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[{"x":2},{"y":3}]'), SET '$[*].y' = 5 ERROR ON MISSING);
++ERROR:  missing value in JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('[{"x":2},{"y":3}]'), SET '$[*].y ? (@ >= 3)' = 5 ERROR ON MISSING);
++       ?column?       
++----------------------
++ [{"x": 2}, {"y": 5}]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[]'), INSERT '$[0]' = 1);
++ ?column? 
++----------
++ [1]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[]'), INSERT '$[3]' = 1);
++       ?column?        
++-----------------------
++ [null, null, null, 1]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[0]' = 0);
++   ?column?   
++--------------
++ [0, 1, 2, 3]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[1]' = 0);
++   ?column?   
++--------------
++ [1, 0, 2, 3]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[2]' = 0);
++   ?column?   
++--------------
++ [1, 2, 0, 3]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[3]' = 0);
++   ?column?   
++--------------
++ [1, 2, 3, 0]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[6]' = 0);
++            ?column?            
++--------------------------------
++ [1, 2, 3, null, null, null, 0]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[last]' = 0);
++   ?column?   
++--------------
++ [1, 2, 0, 3]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[last + 1]' = 0);
++   ?column?   
++--------------
++ [1, 2, 3, 0]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), INSERT '$.a' = '5');
++ERROR:  existing value in JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), INSERT '$.a' = '5' REPLACE ON EXISTING);
++  ?column?  
++------------
++ {"a": "5"}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), INSERT '$.a[0]' = '5');
++ERROR:  existing value in JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('{"a": [0,1,2]}'), INSERT '$.a[1]' = 5);
++      ?column?       
++---------------------
++ {"a": [0, 5, 1, 2]}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{"a": [0,1,2]}'), INSERT '$.a[*] ? (@ > 0)' = 5);
++        ?column?        
++------------------------
++ {"a": [0, 5, 1, 5, 2]}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[0]'),  INSERT '$[0][0]' = 5);
++ERROR:  existing value in JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('[0]'),  INSERT '$[0][0]' = 5 REPLACE ON EXISTING);
++ ?column? 
++----------
++ [5]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('1'), REMOVE '$');
++ERROR:  cannor remove root value in JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('{}'), REMOVE '$.a');
++ ?column? 
++----------
++ {}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{"a": 1}'), REMOVE '$.a');
++ ?column? 
++----------
++ {}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{"a": 1, "b": 2}'), REMOVE '$.a');
++ ?column? 
++----------
++ {"b": 2}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{"a": 1, "b": 2}'), REMOVE '$.*');
++ ?column? 
++----------
++ {}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[0]');
++ ?column? 
++----------
++ [2, 3]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[1]');
++ ?column? 
++----------
++ [1, 3]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[*]');
++ ?column? 
++----------
++ []
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[0 TO 1]');
++ ?column? 
++----------
++ [3]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{"a": [3,1,4,2]}'), REMOVE '$.a ? (@ > 2)');
++   ?column?    
++---------------
++ {"a": [1, 2]}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('1'), RENAME '$.a' WITH 'b');
++ ?column? 
++----------
++ 1
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[]'), RENAME '$.a' WITH 'b');
++ ?column? 
++----------
++ []
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('1'), RENAME '$[0]' WITH 'b');
++ERROR:  invalid path in RENAME operation of JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('{}'), RENAME '$.a' WITH 'b');
++ ?column? 
++----------
++ {}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{"c": 1}'), RENAME '$.a' WITH 'b');
++ ?column? 
++----------
++ {"c": 1}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2}'), RENAME '$.a' WITH 'b');
++     ?column?     
++------------------
++ {"b": 2, "c": 1}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.a' WITH 'b'); -- XXX
++     ?column?     
++------------------
++ {"b": 3, "c": 1}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.x' WITH 'b');
++         ?column?         
++--------------------------
++ {"a": 2, "b": 3, "c": 1}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.x' WITH 'b' ERROR ON MISSING);
++ERROR:  missing value in JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2}'), RENAME '$.* ? (@ > 1)' WITH 'x');
++     ?column?     
++------------------
++ {"c": 1, "x": 2}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.* ? (@ > 1)' WITH 'x');
++     ?column?     
++------------------
++ {"c": 1, "x": 3}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[0]' WITH '5');
++ERROR:  invalid path in RENAME operation of JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[*]' WITH '5');
++ERROR:  invalid path in RENAME operation of JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[1]' WITH '5');
++ ?column? 
++----------
++ {"a": 0}
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[1]' WITH '5' ERROR ON MISSING);
++ERROR:  missing value in JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('[]'), APPEND '$' = 5);
++ ?column? 
++----------
++ [5]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), APPEND '$' = 5);
++ ?column?  
++-----------
++ [1, 2, 5]
++(1 row)
++
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), APPEND '$[4]' = 5);
++ERROR:  missing value in JSON_TRANSFORM()
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), APPEND '$[4]' = 5 CREATE ON MISSING);
++        ?column?         
++-------------------------
++ [1, 2, null, null, [5]]
++(1 row)
++
+diff --git a/src/test/regress/sql/jsonb_jsonpath.sql b/src/test/regress/sql/jsonb_jsonpath.sql
+index 60f73cb059..591d5dc7c3 100644
+--- a/src/test/regress/sql/jsonb_jsonpath.sql
++++ b/src/test/regress/sql/jsonb_jsonpath.sql
+@@ -585,3 +585,26 @@ SELECT
+ 	jsonb_path_query_first(s1.j, '$.s > $s', vars => s2.j) gt
+ FROM str s1, str s2
+ ORDER BY s1.num, s2.num;
++
++-- test jsonb_path_set()
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$', '111');
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$[*]', '111');
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$[0]', '111');
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$[1]', '111');
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.*', '111');
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a[*]', '111');
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a ? (@.d == 2)', '111');
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a ? (@.d == 2).d', '111');
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a.d ? (@ == 2)', '111');
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.*.d ? (@ == 2)', '111');
++
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$', NULL);
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$[*]', NULL);
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$[0]', NULL);
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$[1]', NULL);
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.*', NULL);
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a[*]', NULL);
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a ? (@.d == 2)', NULL);
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a ? (@.d == 2).d', NULL);
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.a.d ? (@ == 2)', NULL);
++SELECT jsonb_path_set('{"a": [1, {"d": 2, "e": 5}, 3], "b": "xxx", "c": {"d": 2}}', '$.*.d ? (@ == 2)', NULL);
+diff --git a/src/test/regress/sql/jsonb_sqljson.sql b/src/test/regress/sql/jsonb_sqljson.sql
+index fff2537480..0ef6ccf068 100644
+--- a/src/test/regress/sql/jsonb_sqljson.sql
++++ b/src/test/regress/sql/jsonb_sqljson.sql
+@@ -975,3 +975,87 @@ SELECT sum(JSON_VALUE(js, '$' RETURNING numeric ERROR ON ERROR)) FROM test_paral
+ SELECT sum(JSON_VALUE(js, '$' RETURNING numeric ERROR ON ERROR)) FROM test_parallel_jsonb_value;
+ 
+ DROP TABLE test_parallel_jsonb_value;
++
++-- Test JSON_TRANSFORM()
++
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0]' = NULL);
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0]' = NULL REMOVE ON NULL);
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[1]' = NULL);
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[1]' = NULL REMOVE ON NULL);
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0 TO 4]' = NULL);
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[0 TO 4]' = NULL REMOVE ON NULL);
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[4]' = NULL);
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), SET '$[4]' = NULL REMOVE ON NULL);
++
++SELECT JSON_TRANSFORM(jsonb('[{"a":{"x":2}},{"a":{"y":3}}]'), SET '$[*].*.y' = 5 ERROR ON MISSING);
++SELECT JSON_TRANSFORM(jsonb('[{"a":{"x":2}},{"a":{"y":3}}]'), SET '$[*].*.y ? (@ >= 3)' = 5 ERROR ON MISSING);
++
++SELECT JSON_TRANSFORM(jsonb('[{"x":2},{"y":3}]'), SET '$[*].y' = 5 ERROR ON MISSING);
++SELECT JSON_TRANSFORM(jsonb('[{"x":2},{"y":3}]'), SET '$[*].y ? (@ >= 3)' = 5 ERROR ON MISSING);
++
++-- [1,{},[5],[5]]
++SELECT JSON_TRANSFORM(jsonb('[1,{},[],[1]]'), SET '$[*][0]' = 5 ERROR ON EXISTING);
++-- [1,{},[],[5]]
++SELECT JSON_TRANSFORM(jsonb('[1,{},[],[1]]'), SET '$[*][0]?(@>0)' = 5 ERROR ON EXISTING);
++
++SELECT JSON_TRANSFORM(jsonb('[0]'), SET '$[0][0]' = 5);
++SELECT JSON_TRANSFORM(jsonb('[0]'), SET '$[0][0]' = 5 ERROR ON EXISTING);
++
++
++SELECT JSON_TRANSFORM(jsonb('0'),  INSERT '$[0]' = 1);
++SELECT JSON_TRANSFORM(jsonb('0'),  INSERT '$[0]' = 1 REPLACE ON EXISTING);
++SELECT JSON_TRANSFORM(jsonb('{}'), INSERT '$[0]' = 1);
++SELECT JSON_TRANSFORM(jsonb('[]'), INSERT '$[0]' = 1);
++SELECT JSON_TRANSFORM(jsonb('[]'), INSERT '$[3]' = 1);
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[0]' = 0);
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[1]' = 0);
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[2]' = 0);
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[3]' = 0);
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[6]' = 0);
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[last]' = 0);
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), INSERT '$[last + 1]' = 0);
++
++SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), INSERT '$.a' = '5');
++SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), INSERT '$.a' = '5' REPLACE ON EXISTING);
++SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), INSERT '$.a[0]' = '5');
++
++SELECT JSON_TRANSFORM(jsonb('{"a": [0,1,2]}'), INSERT '$.a[1]' = 5);
++SELECT JSON_TRANSFORM(jsonb('{"a": [0,1,2]}'), INSERT '$.a[*] ? (@ > 0)' = 5);
++
++SELECT JSON_TRANSFORM(jsonb('[0]'),  INSERT '$[0][0]' = 5);
++SELECT JSON_TRANSFORM(jsonb('[0]'),  INSERT '$[0][0]' = 5 REPLACE ON EXISTING);
++
++SELECT JSON_TRANSFORM(jsonb('1'), REMOVE '$');
++SELECT JSON_TRANSFORM(jsonb('{}'), REMOVE '$.a');
++SELECT JSON_TRANSFORM(jsonb('{"a": 1}'), REMOVE '$.a');
++SELECT JSON_TRANSFORM(jsonb('{"a": 1, "b": 2}'), REMOVE '$.a');
++SELECT JSON_TRANSFORM(jsonb('{"a": 1, "b": 2}'), REMOVE '$.*');
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[0]');
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[1]');
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[*]');
++SELECT JSON_TRANSFORM(jsonb('[1,2,3]'), REMOVE '$[0 TO 1]');
++SELECT JSON_TRANSFORM(jsonb('{"a": [3,1,4,2]}'), REMOVE '$.a ? (@ > 2)');
++
++
++SELECT JSON_TRANSFORM(jsonb('1'), RENAME '$.a' WITH 'b');
++SELECT JSON_TRANSFORM(jsonb('[]'), RENAME '$.a' WITH 'b');
++SELECT JSON_TRANSFORM(jsonb('1'), RENAME '$[0]' WITH 'b');
++SELECT JSON_TRANSFORM(jsonb('{}'), RENAME '$.a' WITH 'b');
++SELECT JSON_TRANSFORM(jsonb('{"c": 1}'), RENAME '$.a' WITH 'b');
++SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2}'), RENAME '$.a' WITH 'b');
++SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.a' WITH 'b'); -- XXX
++SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.x' WITH 'b');
++SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.x' WITH 'b' ERROR ON MISSING);
++SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2}'), RENAME '$.* ? (@ > 1)' WITH 'x');
++SELECT JSON_TRANSFORM(jsonb('{"c": 1, "a": 2, "b": 3}'), RENAME '$.* ? (@ > 1)' WITH 'x');
++
++SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[0]' WITH '5');
++SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[*]' WITH '5');
++SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[1]' WITH '5');
++SELECT JSON_TRANSFORM(jsonb('{"a": 0}'), RENAME '$.a[1]' WITH '5' ERROR ON MISSING);
++
++SELECT JSON_TRANSFORM(jsonb('[]'), APPEND '$' = 5);
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), APPEND '$' = 5);
++
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), APPEND '$[4]' = 5);
++SELECT JSON_TRANSFORM(jsonb('[1,2]'), APPEND '$[4]' = 5 CREATE ON MISSING);
+-- 
+2.43.0
+

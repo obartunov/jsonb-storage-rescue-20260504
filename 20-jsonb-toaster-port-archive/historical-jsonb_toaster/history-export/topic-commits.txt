@@ -1,0 +1,127 @@
+* 583a292718 (origin/jsonb_toaster, jsonb_toaster) bytea_toaster init header fix
+* 84f6d31c87 Fix alignment of custom TOAST pointers
+* cac32a9200 Fix memory leaks in jsonb_toaster methods using cached temporary context
+* cdceadfc80 Disable VACUUM FULL on jsonb_toaster TOAST relation
+* f834d3e9a7 Add disabling of VACUUM FULL to custom TOASTers
+* b42c1ec56d TMP: Fix warnings
+* 9083688b2d TMP: chunked arrays
+* da29fc6880 Add logically chunked arrays to jsonb_toaster
+* fdf472a015 Fix compression and retoast of custom toast pointers
+* d5a568a5ad Rename JSON_TRANSFORM to JSON_MODIFY
+* c0fc98bd73 Use JsonMutators in jsonb_set()
+* 5ea4a81aa5 Implement JsonbMutator in jsonb_toaster
+* cf98d49413 Introduce JsonbMutator
+* 9fb0b797c2 Add JSON_TRANSFORM()
+* 740222fce9 TMP
+* d8a6565e6b Fix sliced detoasting of nested containers
+* 3aa51558cc Enable diffs for compressed chunks
+* 412eb4e53b TMP: in-place updates
+* b210613b38 Fix jsonb GUCs
+* 1be6c2b3dc Use jsonb_partial_detoast GUC
+* 3f322af683 Add JBC_TOBJECT_COMPRESSED
+* e080b22f00 Add GSON method setPath()
+* 78c9dbc02c TMP: in-place updates
+* 3200771a6b Fix fallback to default TOAST for custom-TOASTed jsonbs
+* bb695504c7 Fix temporary Json allocation
+* aa41d7d2a5 Minor changes to build jsonb_toaster and make it work
+* 426378884a DBG
+* fa43782c2a Add JsonValueInitArray(), JsonValueInitObject()
+* 47f08bdf43 TMP: per-chunk compression
+* 14840f3ca8 Add ginPostingListDecodeOneSegment()
+* 00d38226f6 Add jsonb_iter_cache
+* 33a263a7a1 TMP: direct TOAST TIDS
+* f1f4ab345c Copy heap toaster code to jsonb_toaster
+* 7d5ec0a390 Don't decompress whole JEntrys of arrays
+* 61e8839c91 Add jsonbzDecompressTo()
+* 8a5b92d4c8 WIP: inline compressed jsonb fields
+* 876bb2e6cb Part of "In-place jsonb updates"
+* c54f7a1608 Recursively toast jsonb object fields
+* 545a7196ba TMP: Fix jsonb_toaster
+* d305ddd2fc Port to new GSON
+* f6ad1f40ff Add contrib/jsonb_toaster
+* 95870c0d8d Export jsonbzDecompress()
+* ca05c71cf8 Export CompressedJsonbObject
+* 35e6d57296 Fix jsonb iterator freeing
+* 64c19e4734 Add jsonbRegisterIterator()
+* bd947cf67f Fix jsonb TOAST iterators allocation/freeing
+* 6b55c5a16f WIP Free jsonb resources in user functions
+* a0a6d426e6 Optimize encoding of JsonValue containers
+* 38259fdb88 Fix initialization of JsonbzArrayIterator
+* b9acb6b576 Decompress only header in jsonzIteratorInit()
+* 5005a968bb Don't pass DetoastIterator to toast_decompress_iterate()
+* 89e6e7ad72 Inline TOAST: compression
+* f061c82ea4 Partial decompression in TOAST iterators
+* 01ee7ea63d FIXME Use JsonContainerIsToasted() in JsonContainerFlatten()
+* 5e9e24fb98 Add custom toaster encoders to jsonbz
+* 33e2b76ac4 TOAST iterators
+* 86b1afa46d Fix double detoasting of compressed jsonbs
+* eb7f58fb7b Variable-length jsonb KV map entries
+* e9a81fb100 Add GUC jsonb_sort_field_values
+* 5df33e2c62 Sort jsonb object values by length
+* 8c8ced1ed7 Optimize jsonb returning, Json allocation
+* 093265838b Add GUC jsonb_partial_decompression
+* 026c7c2a78 Add jsonb partial decompression
+* c958d6aa63 Fix memleaks in json encoding using temporary memory context
+* 9429f3fd48 Return back JsonInit()
+* e133deab7b Add PostgresPro license
+* 43ae675585 Fix test results
+* 14d48214f6 Pass toaster id to encode method
+* 8e9a0cf35b Add context to JsonValueFlatten()
+* 6f2db952aa Add custom toaster encoders to jsonb
+* f649da10b3 Add jsonb support for custom toasters
+* 694c56b14b Remove JsonInit()
+* dad2e23e58 Fix JsonContainerOps.free signature
+* bb07860e50 Add typedef JsonbContainerHdr
+* 8e49135960 Add PG_FREE_JSONB() to jsonb_out()
+* e46e50f5c4 Add JsonContainerFree()
+* 5d6b800067 TMP: Optimize DatumGetJson()
+* 5d43d5c1bd Add JsonValueInitBinary()
+* e70f4620a9 Add buf parameter to JsonToCString()
+* c30f00189b Add variable-length JsonContainer data
+* 3874abf049 Optimize jsonb returning using PG_RETURN_JSONB_VALUE_P()
+* 5cd7b7edcb Remove JsonCopyTemporary()
+* fda6461be1 Refactor jsonb.h, remove redefines
+* e3fa4c03c7 Remove old jsonb macros
+* 960afefe9d Remove Jsont
+* 05a0c83ddb Remove Jsonx macros
+* bb319e6c1f Remove generic gson functions
+* 867b8c8787 Fix const-ness warnings
+* 1eb5b4fddb Remove JsonContainerExtractKeys()
+* 919bc93497 Remove jsonvContainerOps
+* d1167d945e Remove JsonValue.val.binary.len field
+* f168b8b286 Add JsonValueUnwrap(), JsonExtractScalar()
+* 611cdfe468 Refactor JsonbDeepContains()
+* f8d860b574 Add JsonContainerAlloc() macro
+* f9bed846f3 Add JsonValueCopy(), JsonCopy()
+* d71f2625ba Add temporary stack-allocated expanded Jsons
+* 404852af5b Minor refactoring of datum_to_jsonb()
+* 8ea2d2b30a Optimize JsonToJsonValue() for jsonv containers
+* 9951a7b586 Try to preserve formatting for text jsons
+* 4f5929cecf Rename JsonbIterator to jsonbIterator inside jsonb_util.c
+* a5f9a9ffc0 Add generic json
+* 9606d29e70 Extract enum JsonbValueType
+* 121792d2f9 Extract jsonbFindKeyInObject(), jsonbFindValueInArray(), JsonbArrayIterator
+* be36d1dff0 Extract JsonValueFromCString()
+* e324ad7832 Add JsonbRoot(), JsonbGetSize() macros
+* 3fd88de704 Fix PG_RETURN_JSONB() definition
+* a7bef9eb6a Extract lex_peek_value()
+* 14daf4ab31 Export appendToBuffer(), reserveFromBuffer()
+* fbf9adaf2e Move checkStringLen() to convertJsonbScalar()
+* 7ace0193cf Add const qualifiers for JsonbValue * parameters
+* e30954c110 Use PG_RETURN_JSONB()/JsonbGetDatum() instead of PG_RETURN_JSONB()/PointerGetDatum()
+* 4a881f994c Use pushSingleScalarJsonbValue() in JsonbValueToJsonb()
+* 856dc9a96a Hide JsonbIterator struct definition
+* 080b741ad8 Remove references to JsonbIterator.isScalar outside of jsonb_utils.c
+* ec3f4da729 fixup! Simplify and move to jsonb_utils.c clone_parse_state()
+* ec108e7932 Hide JsonbParseState struct definition
+* c605bb4a01 Extract pushScalarJsonbValue()
+* 57d6dbac2c Simplify and move to jsonb_utils.c clone_parse_state()
+* c7734c75b7 Extract pushSingleScalarJsonbValue()
+* 9373729c65 Remove JsonbValue.val.object.nPairs references outside of jsonb_uitls.c
+* fe470327d6 Simplify json container pushing
+* 2b60f86b7e Hide getJsonbOffset(), getJsonbLength()
+* 9b56cc3b67 Toaster API documentation package: SQL syntax (CREATE TABLE, ALTER TABLE, CREATE TOASTER) + Toaster API short explanation 0006_toasterapi_docs patch
+* f737ba6dd8 Contrib module implements toaster for non-compressed bytea columns, which allows fast appending to existing bytea value. Appended tail stored directly in toaster pointer, if there is enough place to do it.
+* f9968b2f8b Toaster snapshot - refactored generic toaster, also implements rows versions check in toasted values to share common parts of toasted values between different versions of rows.
+* 1bec314376 Default (generic) toaster re-implemented using Toaster API. Default Toaster could be replaced with custom toaster by SET TOASTER clause in CREATE TABLE or ALTER TABLE expression
+* c1fcce0869 Toaster API interface with dummy_toaster module.

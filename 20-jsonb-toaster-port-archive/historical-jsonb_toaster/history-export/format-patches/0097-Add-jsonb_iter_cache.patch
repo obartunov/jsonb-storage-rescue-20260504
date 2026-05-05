@@ -1,0 +1,39 @@
+From 00d38226f6313bf77c8f6b20cb4cd2204e59b90c Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Wed, 12 Jan 2022 01:22:46 +0300
+Subject: [PATCH 097/127] Add jsonb_iter_cache
+
+---
+ src/backend/utils/adt/jsonb_util.c | 3 +++
+ src/include/utils/jsonb.h          | 3 +++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 848f5ffaa1..3248e43895 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -160,6 +160,9 @@ bool jsonb_sort_field_values = true;		/* GUC */
+ bool jsonb_partial_decompression = true;	/* GUC */
+ bool jsonb_partial_detoast = true;			/* GUC */
+ 
++void **jsonb_iter_cache;
++MemoryContext jsonb_iter_cache_mcxt;
++
+ JsonValue *
+ JsonValueUnpackBinary(const JsonValue *jbv)
+ {
+diff --git a/src/include/utils/jsonb.h b/src/include/utils/jsonb.h
+index c043fc86c7..38cfa0883b 100644
+--- a/src/include/utils/jsonb.h
++++ b/src/include/utils/jsonb.h
+@@ -266,4 +266,7 @@ extern MemoryContext jsonbGetIteratorContext(void);
+ #endif
+ extern void jsonbRegisterIterator(GenericDetoastIterator iter);
+ 
++extern void **jsonb_iter_cache;
++extern MemoryContext jsonb_iter_cache_mcxt;
++
+ #endif							/* __JSONB_H__ */
+-- 
+2.43.0
+

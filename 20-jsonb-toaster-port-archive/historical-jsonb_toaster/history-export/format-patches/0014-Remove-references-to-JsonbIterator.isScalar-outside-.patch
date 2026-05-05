@@ -1,0 +1,37 @@
+From 080b741ad8fefa71836570cd02cb5bd6806506bb Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Fri, 29 Jul 2016 13:18:26 +0300
+Subject: [PATCH 014/127] Remove references to JsonbIterator.isScalar outside
+ of jsonb_utils.c
+
+---
+ src/backend/utils/adt/jsonfuncs.c | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonfuncs.c b/src/backend/utils/adt/jsonfuncs.c
+index d84b0c8ac0..d2c0a63c30 100644
+--- a/src/backend/utils/adt/jsonfuncs.c
++++ b/src/backend/utils/adt/jsonfuncs.c
+@@ -5375,10 +5375,8 @@ transform_jsonb_string_values(Jsonb *jsonb, void *action_state,
+ 	JsonbIteratorToken type;
+ 	JsonbParseState *st = NULL;
+ 	text	   *out;
+-	bool		is_scalar = false;
+ 
+ 	it = JsonbIteratorInit(&jsonb->root);
+-	is_scalar = it->isScalar;
+ 
+ 	while ((type = JsonbIteratorNext(&it, &v, false)) != WJB_DONE)
+ 	{
+@@ -5398,7 +5396,7 @@ transform_jsonb_string_values(Jsonb *jsonb, void *action_state,
+ 	}
+ 
+ 	if (res->type == jbvArray)
+-		res->val.array.rawScalar = is_scalar;
++		res->val.array.rawScalar = JB_ROOT_IS_SCALAR(jsonb);
+ 
+ 	return JsonbValueToJsonb(res);
+ }
+-- 
+2.43.0
+

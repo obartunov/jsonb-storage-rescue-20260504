@@ -1,0 +1,25 @@
+From dad2e23e580fe8d207587a85ffa7cd5eeaf26cc1 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Sun, 28 Feb 2021 15:14:21 +0300
+Subject: [PATCH 055/127] Fix JsonContainerOps.free signature
+
+---
+ src/include/utils/json_generic.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index 00805790d4..07856e7ed2 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -62,7 +62,7 @@ struct JsonContainerOps
+ 	char		   *(*toString)(StringInfo out, JsonContainer *jc,
+ 								int estimated_len);
+ 	JsonContainer  *(*copy)(JsonContainer *jc);
+-	void		   *(*free)(JsonContainer *jc);
++	void			(*free)(JsonContainer *jc);
+ };
+ 
+ typedef struct CompressedObject
+-- 
+2.43.0
+

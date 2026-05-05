@@ -1,0 +1,400 @@
+From 3a2bd8ab649db22b387037eaeb1df6a4c22e59eb Mon Sep 17 00:00:00 2001
+From: r2d2 <r2d2@local>
+Date: Mon, 4 May 2026 02:06:14 +0000
+Subject: [PATCH 2/3] jsonb_toaster_lite: M5.0b pre-commit review fixes
+
+Five fixes applied in response to a pre-commit code review of M5.0b
+(see review document M5.0b_code_review.md), per @yoda directive.
+Each fix is correctness-related; no new functionality.
+
+  1. Privilege cleanup (review BLOCKER #1).
+     jsonb_toaster_lite--1.0.sql: drop GRANT INSERT/UPDATE/DELETE on
+     jbtl_subtree_refs TO PUBLIC and the unrelated GRANT USAGE ON ALL
+     SEQUENCES IN SCHEMA public TO PUBLIC.  Keep only GRANT SELECT for
+     debugging from non-superuser sessions.  All mutation goes through
+     C-level CatalogTupleInsert / simple_heap_*, which bypass aclcheck.
+
+  2. Schema-aware refs lookup (review BLOCKER #2).
+     jsonb_toaster_lite_subtree_refs.c: replace the hard-coded
+     PG_PUBLIC_NAMESPACE in jbtl_refs_resolve_oids with a lookup via
+     get_extension_oid + get_extension_schema.  Refs catalog now
+     resolves correctly inside the extension's installation schema.
+
+  3. OID cache removed (review IMPORTANT #3).
+     jsonb_toaster_lite_subtree_refs.c: remove jbtl_refs_*_cache static
+     variables.  Each call to jbtl_refs_resolve_oids does a fresh
+     syscache lookup and writes results into out-parameters.  Avoids
+     stale-OID hazards across DROP+CREATE EXTENSION cycles in
+     long-running backends.  Per @yoda directive: "correctness beats
+     micro-optimization".  Lookup cost is one syscache hit per resolve.
+
+  4. Header sanity check (review IMPORTANT #5).
+     jsonb_toaster_lite.c: in the SUBTREE delete dispatch, validate
+     that the v1 JbtlSubtreeHeader's parent_toastrelid matches
+     tcxt->rel->reltoastrelid.  Mismatch raises ERRCODE_DATA_CORRUPTED.
+
+  5. Allocator race documented honestly (review IMPORTANT #6).
+     jsonb_toaster_lite_subtree_refs.c: rewrite the
+     jbtl_alloc_subtree_parent_valueid banner.  The SnapshotDirty probe
+     is described as best-effort; the PK constraint on
+     jbtl_subtree_refs is the canonical enforcer of parent_valueid
+     uniqueness.  M5.0b does NOT retry on PK violation; a racing INSERT
+     observes a unique-violation and rolls back.
+
+Test matrix (unchanged from M5.0b ship):
+  contrib/toastapi:           1/1   ok
+  contrib/bytea_toaster:      1/1   ok
+  contrib/jsonb_toaster_lite: 16/16 ok
+
+Known limitations recorded for follow-up (out of scope):
+  - Non-default schema install: refs lookup works (this fix), but
+    pgpro_toast.set_toaster() reports
+    'toaster "jsonb_toaster_lite" does not have a handler'.
+    This is a toastapi-side toaster registration issue, separate
+    from refs lookup.  Full non-default-schema support requires
+    fixing that toastapi issue.
+  - Other notes from the review (gc complexity, version detection
+    heuristic, cleanup discipline, locking discipline in spill,
+    forward declaration noise, etc.) are deferred to M5.0c or
+    later.
+---
+ .../jsonb_toaster_lite--1.0.sql               |  10 +-
+ .../jsonb_toaster_lite/jsonb_toaster_lite.c   |  26 ++++
+ .../jsonb_toaster_lite_subtree_refs.c         | 141 ++++++++++++------
+ 3 files changed, 127 insertions(+), 50 deletions(-)
+
+diff --git a/contrib/jsonb_toaster_lite/jsonb_toaster_lite--1.0.sql b/contrib/jsonb_toaster_lite/jsonb_toaster_lite--1.0.sql
+index 1ab3d717f2e..880f03b39f8 100644
+--- a/contrib/jsonb_toaster_lite/jsonb_toaster_lite--1.0.sql
++++ b/contrib/jsonb_toaster_lite/jsonb_toaster_lite--1.0.sql
+@@ -285,9 +285,13 @@ CREATE TABLE jbtl_subtree_refs (
+ CREATE INDEX jbtl_subtree_refs_child_idx
+     ON jbtl_subtree_refs (child_toastrelid, child_valueid);
+ 
+--- Make table writable from C with simple_heap_insert via owner privs.
+-GRANT SELECT, INSERT, UPDATE, DELETE ON jbtl_subtree_refs TO PUBLIC;
+-GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO PUBLIC;
++-- Read-only access to PUBLIC for debugging / observability (e.g. running
++-- jbtl_subtree_refs_check() from a non-superuser session).  All MUTATIONS
++-- happen exclusively through C-level CatalogTupleInsert / simple_heap_*
++-- which bypass aclcheck on the relation.  Granting INSERT/UPDATE/DELETE
++-- to PUBLIC would be a privilege-escalation bug: any logged-in user
++-- could corrupt refcount state and break delete dispatch.
++GRANT SELECT ON jbtl_subtree_refs TO PUBLIC;
+ 
+ --
+ -- jbtl_subtree_refs_check()
+diff --git a/contrib/jsonb_toaster_lite/jsonb_toaster_lite.c b/contrib/jsonb_toaster_lite/jsonb_toaster_lite.c
+index 9575a3e219d..00a2463a1f0 100644
+--- a/contrib/jsonb_toaster_lite/jsonb_toaster_lite.c
++++ b/contrib/jsonb_toaster_lite/jsonb_toaster_lite.c
+@@ -1449,12 +1449,38 @@ jbtl_delete(ToasterContext tcxt, Datum value, bool is_speculative)
+ 				{
+ 					const JbtlSubtreeHeader *hdr =
+ 						(const JbtlSubtreeHeader *) payload;
++					Oid			tcxt_toastrelid;
+ 
+ 					is_v1 = true;
+ 					hdr_parent_valueid = hdr->parent_valueid;
+ 					hdr_parent_toastrelid = hdr->parent_toastrelid;
+ 					parent_body = payload + hdr->header_size;
+ 					parent_size = payload_size - hdr->header_size;
++
++					/*
++					 * Sanity: the header's parent_toastrelid MUST match
++					 * the heap row's reltoastrelid (we wrote it that
++					 * way in jbtl_try_spill_subtree).  A mismatch means
++					 * either:
++					 *   - corruption (e.g. ALTER ... ATTACH PARTITION
++					 *     that didn't go through the safe-copy path),
++					 *   - bug in spill that wrote the wrong oid,
++					 *   - some other path bypassed tsr_copy and grafted
++					 *     the custom-varlena across heap relations.
++					 *
++					 * In all cases refs lookup keyed on the header's
++					 * value would not match the actually-allocated
++					 * edges; better to ereport than to silently leak
++					 * or corrupt refcount state.
++					 */
++					tcxt_toastrelid = tcxt->rel->rd_rel->reltoastrelid;
++					if (OidIsValid(tcxt_toastrelid) &&
++						hdr_parent_toastrelid != tcxt_toastrelid)
++						ereport(ERROR,
++								(errcode(ERRCODE_DATA_CORRUPTED),
++								 errmsg("jsonb_toaster_lite: SUBTREE v1 header parent_toastrelid=%u does not match relation reltoastrelid=%u",
++										hdr_parent_toastrelid,
++										tcxt_toastrelid)));
+ 				}
+ 				else
+ 				{
+diff --git a/contrib/jsonb_toaster_lite/jsonb_toaster_lite_subtree_refs.c b/contrib/jsonb_toaster_lite/jsonb_toaster_lite_subtree_refs.c
+index cb2d66e8ac6..84d0f2fb747 100644
+--- a/contrib/jsonb_toaster_lite/jsonb_toaster_lite_subtree_refs.c
++++ b/contrib/jsonb_toaster_lite/jsonb_toaster_lite_subtree_refs.c
+@@ -50,6 +50,7 @@
+ #include "catalog/namespace.h"
+ #include "catalog/pg_class.h"
+ #include "catalog/pg_namespace.h"
++#include "commands/extension.h"
+ #include "executor/executor.h"
+ #include "fmgr.h"
+ #include "miscadmin.h"
+@@ -67,44 +68,50 @@
+ #define LITE_OID_LOOP_MAX	1024
+ 
+ /*
+- * Resolve the refs table OID by name.  Cached after first lookup
+- * within a session via static; if the extension is dropped and
+- * re-created the OID changes, but our cache is process-local so
+- * concurrent backends are not affected.  The cache is invalidated
+- * by checking pg_class on each call when the cached OID is invalid
+- * or its relation no longer exists.
++ * Resolve the refs table OID and its two index OIDs.
+  *
+- * Trade-off: not perfectly invalidation-aware (no CacheRegister
+- * callback yet), but acceptable for M5.0b proof.  M5.0c will hook
+- * into syscache invalidation if needed.
++ *	Looks them up in the extension's installation schema (NOT
++ *	hard-coded `public`), so the extension works correctly when
++ *	installed via `CREATE EXTENSION ... SCHEMA myschema`.
++ *
++ *	No cache: we hit pg_extension + pg_namespace + pg_class on
++ *	every call.  The simple correctness cost-benefit (per @yoda
++ *	pre-commit directive): correctness beats micro-optimization.
++ *	A cache would need CacheRegisterRelcacheCallback to handle
++ *	DROP+CREATE EXTENSION cycles in long-running backends; until
++ *	that callback is wired up, the cache is a hazard, not a win.
++ *	Lookup cost is one syscache hit per resolve, dwarfed by the
++ *	actual catalog DML it precedes.
+  */
+-static Oid jbtl_refs_relid_cache = InvalidOid;
+-static Oid jbtl_refs_pkidx_cache = InvalidOid;
+-static Oid jbtl_refs_childidx_cache = InvalidOid;
+-
+ static void
+-jbtl_refs_resolve_oids(void)
++jbtl_refs_resolve_oids(Oid *out_relid, Oid *out_pkidx, Oid *out_childidx)
+ {
+-	if (OidIsValid(jbtl_refs_relid_cache))
+-		return;
++	Oid			ext_oid;
++	Oid			ext_schema;
++	Oid			relid;
++	Oid			pkidx;
++	Oid			childidx;
+ 
+-	jbtl_refs_relid_cache =
+-		get_relname_relid("jbtl_subtree_refs", PG_PUBLIC_NAMESPACE);
+-	if (!OidIsValid(jbtl_refs_relid_cache))
++	ext_oid = get_extension_oid("jsonb_toaster_lite", false);
++	ext_schema = get_extension_schema(ext_oid);
++
++	relid = get_relname_relid("jbtl_subtree_refs", ext_schema);
++	if (!OidIsValid(relid))
+ 		ereport(ERROR,
+ 				(errcode(ERRCODE_UNDEFINED_TABLE),
+ 				 errmsg("jsonb_toaster_lite: jbtl_subtree_refs not found"),
+ 				 errhint("Did you CREATE EXTENSION jsonb_toaster_lite?")));
+ 
+-	jbtl_refs_pkidx_cache =
+-		get_relname_relid("jbtl_subtree_refs_pkey", PG_PUBLIC_NAMESPACE);
+-	jbtl_refs_childidx_cache =
+-		get_relname_relid("jbtl_subtree_refs_child_idx", PG_PUBLIC_NAMESPACE);
+-	if (!OidIsValid(jbtl_refs_pkidx_cache) ||
+-		!OidIsValid(jbtl_refs_childidx_cache))
++	pkidx = get_relname_relid("jbtl_subtree_refs_pkey", ext_schema);
++	childidx = get_relname_relid("jbtl_subtree_refs_child_idx", ext_schema);
++	if (!OidIsValid(pkidx) || !OidIsValid(childidx))
+ 		ereport(ERROR,
+ 				(errcode(ERRCODE_UNDEFINED_OBJECT),
+ 				 errmsg("jsonb_toaster_lite: refs indexes not found")));
++
++	*out_relid = relid;
++	*out_pkidx = pkidx;
++	*out_childidx = childidx;
+ }
+ 
+ /*
+@@ -127,9 +134,12 @@ jbtl_subtree_refs_parent_id_in_use(Oid parent_toastrelid,
+ 	ScanKeyData skey[2];
+ 	bool		found;
+ 	SnapshotData snap;
++	Oid			refs_relid;
++	Oid			refs_pkidx;
++	Oid			refs_childidx;
+ 
+-	jbtl_refs_resolve_oids();
+-	rel = table_open(jbtl_refs_relid_cache, AccessShareLock);
++	jbtl_refs_resolve_oids(&refs_relid, &refs_pkidx, &refs_childidx);
++	rel = table_open(refs_relid, AccessShareLock);
+ 
+ 	ScanKeyInit(&skey[0],
+ 				Anum_jbtl_refs_parent_toastrelid,
+@@ -142,12 +152,15 @@ jbtl_subtree_refs_parent_id_in_use(Oid parent_toastrelid,
+ 
+ 	/*
+ 	 * SnapshotDirty makes the probe see committed-and-in-progress
+-	 * rows.  See spec I-3 point 4: parent_valueid uniqueness must
+-	 * hold across both committed AND visible in-progress refs.
++	 * rows.  See spec I-3 point 4 (POST-COMMIT addendum): the probe
++	 * is BEST-EFFORT.  The PK constraint on jbtl_subtree_refs is
++	 * the canonical enforcer of parent_valueid uniqueness; a
++	 * concurrent allocator that races past this probe will hit a
++	 * unique-violation in CatalogTupleInsert and abort txn.
+ 	 */
+ 	InitDirtySnapshot(snap);
+ 
+-	scan = systable_beginscan(rel, jbtl_refs_pkidx_cache, true,
++	scan = systable_beginscan(rel, refs_pkidx, true,
+ 							  &snap, 2, skey);
+ 	found = (systable_getnext(scan) != NULL);
+ 	systable_endscan(scan);
+@@ -160,12 +173,31 @@ jbtl_subtree_refs_parent_id_in_use(Oid parent_toastrelid,
+  * Allocator: hand out a synthetic parent_valueid that's unique
+  * within parent_toastrelid namespace, considering both real
+  * chunk_ids in pg_toast.<rel> AND committed-or-in-progress
+- * parent_valueids in jbtl_subtree_refs (per spec I-3 point 4).
++ * parent_valueids in jbtl_subtree_refs.
+  *
+  *	GetNewOidWithIndex on the toast index excludes real chunk_ids
+- *	(clause a).
++ *	(clause a — guaranteed).
+  *	jbtl_subtree_refs_parent_id_in_use excludes committed and
+- *	in-progress parent_valueids (clause b).
++ *	in-progress parent_valueids (clause b — BEST EFFORT).
++ *
++ *	Race semantics (per @yoda pre-commit clarification):
++ *
++ *	  This loop is best-effort uniqueness.  Two concurrent backends
++ *	  can both see "cand=42 not in use" (SnapshotDirty probe) and
++ *	  both proceed to refs_insert with parent_valueid=42.  Whichever
++ *	  CatalogTupleInsert commits first wins; the loser hits
++ *	  ERRCODE_UNIQUE_VIOLATION on the refs PK and the loser's txn
++ *	  aborts.
++ *
++ *	  The CANONICAL ENFORCER of parent_valueid uniqueness is the PK
++ *	  constraint on jbtl_subtree_refs.  This probe is an early-out
++ *	  to avoid wasted work in the common (non-racing) case.
++ *
++ *	  M5.0b does NOT retry on race.  A user-facing INSERT that loses
++ *	  the race observes a unique-violation error and rolls back.
++ *	  This is acceptable for M5.0b proof; M5.0c may add advisory
++ *	  locking on parent_toastrelid for the spill operation, or
++ *	  implement allocator-level retry.
+  *
+  *	Bounded loop: LITE_OID_LOOP_MAX cap.  Termination follows the
+  *	standard GetNewOidWithIndex argument: toast OID space is
+@@ -227,9 +259,12 @@ jbtl_subtree_refs_insert(Oid parent_toastrelid,
+ 	HeapTuple	tup;
+ 	Datum		values[Natts_jbtl_subtree_refs];
+ 	bool		nulls[Natts_jbtl_subtree_refs];
++	Oid			refs_relid;
++	Oid			refs_pkidx;
++	Oid			refs_childidx;
+ 
+-	jbtl_refs_resolve_oids();
+-	rel = table_open(jbtl_refs_relid_cache, RowExclusiveLock);
++	jbtl_refs_resolve_oids(&refs_relid, &refs_pkidx, &refs_childidx);
++	rel = table_open(refs_relid, RowExclusiveLock);
+ 
+ 	memset(nulls, false, sizeof(nulls));
+ 	values[Anum_jbtl_refs_parent_toastrelid - 1] = ObjectIdGetDatum(parent_toastrelid);
+@@ -277,9 +312,12 @@ jbtl_subtree_refs_delete_one(Oid parent_toastrelid,
+ 	HeapTuple	tup;
+ 	bool		found = false;
+ 	int			remaining;
++	Oid			refs_relid;
++	Oid			refs_pkidx;
++	Oid			refs_childidx;
+ 
+-	jbtl_refs_resolve_oids();
+-	rel = table_open(jbtl_refs_relid_cache, RowExclusiveLock);
++	jbtl_refs_resolve_oids(&refs_relid, &refs_pkidx, &refs_childidx);
++	rel = table_open(refs_relid, RowExclusiveLock);
+ 
+ 	ScanKeyInit(&skey[0],
+ 				Anum_jbtl_refs_parent_toastrelid,
+@@ -298,7 +336,7 @@ jbtl_subtree_refs_delete_one(Oid parent_toastrelid,
+ 				BTEqualStrategyNumber, F_OIDEQ,
+ 				ObjectIdGetDatum(child_valueid));
+ 
+-	scan = systable_beginscan(rel, jbtl_refs_pkidx_cache, true,
++	scan = systable_beginscan(rel, refs_pkidx, true,
+ 							  NULL, 4, skey);
+ 	tup = systable_getnext(scan);
+ 	if (HeapTupleIsValid(tup))
+@@ -325,7 +363,7 @@ jbtl_subtree_refs_delete_one(Oid parent_toastrelid,
+ 	 * this, the count includes the just-deleted row and we'd
+ 	 * incorrectly leak the child chain.
+ 	 */
+-	rel = table_open(jbtl_refs_relid_cache, AccessShareLock);
++	rel = table_open(refs_relid, AccessShareLock);
+ 	ScanKeyInit(&skey[0],
+ 				Anum_jbtl_refs_child_toastrelid,
+ 				BTEqualStrategyNumber, F_OIDEQ,
+@@ -335,7 +373,7 @@ jbtl_subtree_refs_delete_one(Oid parent_toastrelid,
+ 				BTEqualStrategyNumber, F_OIDEQ,
+ 				ObjectIdGetDatum(child_valueid));
+ 
+-	scan = systable_beginscan(rel, jbtl_refs_childidx_cache, true,
++	scan = systable_beginscan(rel, refs_childidx, true,
+ 							  SnapshotSelf, 2, skey);
+ 	remaining = 0;
+ 	while ((tup = systable_getnext(scan)) != NULL)
+@@ -361,9 +399,12 @@ jbtl_subtree_refs_child_orphan(Oid child_toastrelid, Oid child_valueid)
+ 	SysScanDesc scan;
+ 	ScanKeyData skey[2];
+ 	bool		orphan;
++	Oid			refs_relid;
++	Oid			refs_pkidx;
++	Oid			refs_childidx;
+ 
+-	jbtl_refs_resolve_oids();
+-	rel = table_open(jbtl_refs_relid_cache, AccessShareLock);
++	jbtl_refs_resolve_oids(&refs_relid, &refs_pkidx, &refs_childidx);
++	rel = table_open(refs_relid, AccessShareLock);
+ 
+ 	ScanKeyInit(&skey[0],
+ 				Anum_jbtl_refs_child_toastrelid,
+@@ -374,7 +415,7 @@ jbtl_subtree_refs_child_orphan(Oid child_toastrelid, Oid child_valueid)
+ 				BTEqualStrategyNumber, F_OIDEQ,
+ 				ObjectIdGetDatum(child_valueid));
+ 
+-	scan = systable_beginscan(rel, jbtl_refs_childidx_cache, true,
++	scan = systable_beginscan(rel, refs_childidx, true,
+ 							  NULL, 2, skey);
+ 	orphan = (systable_getnext(scan) == NULL);
+ 	systable_endscan(scan);
+@@ -401,9 +442,12 @@ jbtl_subtree_refs_check(PG_FUNCTION_ARGS)
+ 	TableScanDesc scan;
+ 	HeapTuple	tup;
+ 	int			dead = 0;
++	Oid			refs_relid;
++	Oid			refs_pkidx;
++	Oid			refs_childidx;
+ 
+-	jbtl_refs_resolve_oids();
+-	rel = table_open(jbtl_refs_relid_cache, AccessShareLock);
++	jbtl_refs_resolve_oids(&refs_relid, &refs_pkidx, &refs_childidx);
++	rel = table_open(refs_relid, AccessShareLock);
+ 
+ 	scan = table_beginscan(rel, GetActiveSnapshot(), 0, NULL, 0);
+ 	while ((tup = heap_getnext(scan, ForwardScanDirection)) != NULL)
+@@ -482,9 +526,12 @@ jbtl_subtree_refs_gc(PG_FUNCTION_ARGS)
+ 	int			removed = 0;
+ 	List	   *to_delete = NIL;
+ 	ListCell   *lc;
++	Oid			refs_relid;
++	Oid			refs_pkidx;
++	Oid			refs_childidx;
+ 
+-	jbtl_refs_resolve_oids();
+-	rel = table_open(jbtl_refs_relid_cache, RowExclusiveLock);
++	jbtl_refs_resolve_oids(&refs_relid, &refs_pkidx, &refs_childidx);
++	rel = table_open(refs_relid, RowExclusiveLock);
+ 
+ 	/* Pass 1: collect TIDs of dead edges (avoid concurrent deletion
+ 	 * issues during scan). */
+-- 
+2.43.0
+

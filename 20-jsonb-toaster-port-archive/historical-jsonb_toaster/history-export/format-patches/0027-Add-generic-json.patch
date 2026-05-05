@@ -1,0 +1,2308 @@
+From a5f9a9ffc0788f502590b7387d47b266bc822cba Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Mon, 23 Dec 2019 21:24:39 +0300
+Subject: [PATCH 027/127] Add generic json
+
+---
+ src/backend/tsearch/to_tsany.c        |   6 +-
+ src/backend/utils/adt/Makefile        |   1 +
+ src/backend/utils/adt/json_generic.c  | 664 ++++++++++++++++++++++++++
+ src/backend/utils/adt/jsonb.c         |  33 +-
+ src/backend/utils/adt/jsonb_gin.c     |   1 +
+ src/backend/utils/adt/jsonb_op.c      |   1 +
+ src/backend/utils/adt/jsonb_util.c    | 376 +++++++++------
+ src/backend/utils/adt/jsonbsubs.c     |   5 +-
+ src/backend/utils/adt/jsonfuncs.c     |  20 +-
+ src/backend/utils/adt/jsonpath_exec.c |   4 +-
+ src/include/utils/json_generic.h      | 309 ++++++++++++
+ src/include/utils/jsonb.h             |  58 +--
+ src/include/utils/jsonfuncs.h         |  10 +-
+ src/include/utils/jsonpath.h          |   1 +
+ 14 files changed, 1280 insertions(+), 209 deletions(-)
+ create mode 100644 src/backend/utils/adt/json_generic.c
+ create mode 100644 src/include/utils/json_generic.h
+
+diff --git a/src/backend/tsearch/to_tsany.c b/src/backend/tsearch/to_tsany.c
+index edeffacc2d..4b95bd2ccd 100644
+--- a/src/backend/tsearch/to_tsany.c
++++ b/src/backend/tsearch/to_tsany.c
+@@ -42,7 +42,7 @@ typedef struct TSVectorBuildState
+ 	Oid			cfgId;
+ } TSVectorBuildState;
+ 
+-static void add_to_tsvector(void *_state, char *elem_value, int elem_len);
++static void add_to_tsvector(void *_state, const char *elem_value, int elem_len);
+ 
+ 
+ Datum
+@@ -439,7 +439,7 @@ json_to_tsvector(PG_FUNCTION_ARGS)
+  * Parse lexemes in an element of a json(b) value, add to TSVectorBuildState.
+  */
+ static void
+-add_to_tsvector(void *_state, char *elem_value, int elem_len)
++add_to_tsvector(void *_state, const char *elem_value, int elem_len)
+ {
+ 	TSVectorBuildState *state = (TSVectorBuildState *) _state;
+ 	ParsedText *prs = state->prs;
+@@ -459,7 +459,7 @@ add_to_tsvector(void *_state, char *elem_value, int elem_len)
+ 
+ 	prevwords = prs->curwords;
+ 
+-	parsetext(state->cfgId, prs, elem_value, elem_len);
++	parsetext(state->cfgId, prs, (char *) elem_value, elem_len);
+ 
+ 	/*
+ 	 * If we extracted any words from this JSON element, advance pos to create
+diff --git a/src/backend/utils/adt/Makefile b/src/backend/utils/adt/Makefile
+index 7c722ea2ce..7daf401dd7 100644
+--- a/src/backend/utils/adt/Makefile
++++ b/src/backend/utils/adt/Makefile
+@@ -48,6 +48,7 @@ OBJS = \
+ 	int.o \
+ 	int8.o \
+ 	json.o \
++	json_generic.o \
+ 	jsonb.o \
+ 	jsonb_gin.o \
+ 	jsonb_op.o \
+diff --git a/src/backend/utils/adt/json_generic.c b/src/backend/utils/adt/json_generic.c
+new file mode 100644
+index 0000000000..dfd3cb5d0e
+--- /dev/null
++++ b/src/backend/utils/adt/json_generic.c
+@@ -0,0 +1,664 @@
++/*
++ * json_generic.c
++ *
++ * Copyright (c) 2014-2016, PostgreSQL Global Development Group
++ *
++ * IDENTIFICATION
++ *	  src/backend/utils/adt/json_generic.c
++ *
++ */
++
++#include "postgres.h"
++
++#include "utils/builtins.h"
++#include "utils/json_generic.h"
++#include "utils/memutils.h"
++
++static JsonContainerOps jsonvContainerOps;
++
++static Json *JsonExpand(Datum value, JsonContainerOps *ops);
++
++#if 0
++static JsonValue *
++JsonValueCopy(JsonValue *val)
++{
++	JsonValue *copy = palloc(sizeof(JsonValue));
++	memcpy(copy, val, sizeof(JsonValue));
++	return copy;
++}
++#endif
++
++static inline JsonValue *
++jsonFindKeyInObjectInternal(JsonContainer *obj, const char *key, int len,
++							bool last)
++{
++	JsonValue		   *res = NULL;
++	JsonValue			jbv;
++	JsonIterator	   *it;
++	JsonIteratorToken	tok;
++
++	Assert(JsonContainerIsObject(obj));
++
++	it = JsonIteratorInit(obj);
++
++	while ((tok = JsonIteratorNext(&it, &jbv, true)) != WJB_DONE)
++	{
++		if (tok == WJB_KEY &&
++			!lengthCompareJsonbString(key, len,
++									  jbv.val.string.val, jbv.val.string.len))
++		{
++			if (!last || !res)
++				res = palloc(sizeof(JsonValue));
++
++			tok = JsonIteratorNext(&it, res, true);
++			Assert(tok == WJB_VALUE);
++
++			if (last)
++				continue;
++
++			JsonIteratorFree(it);
++			break;
++		}
++	}
++
++	return res;
++}
++
++JsonValue *
++jsonFindKeyInObject(JsonContainer *obj, const char *key, int len)
++{
++	return jsonFindKeyInObjectInternal(obj, key, len, false);
++}
++
++JsonValue *
++jsonFindLastKeyInObject(JsonContainer *obj, const char *key, int len)
++{
++	return jsonFindKeyInObjectInternal(obj, key, len, true);
++}
++
++JsonValue *
++jsonFindValueInArray(JsonContainer *array, const JsonValue *elem)
++{
++	JsonValue		   *val = palloc(sizeof(JsonValue));
++	JsonIterator	   *it;
++	JsonIteratorToken	tok;
++
++	Assert(JsonContainerIsArray(array));
++	Assert(IsAJsonbScalar(elem));
++
++	it = JsonIteratorInit(array);
++
++	while ((tok = JsonIteratorNext(&it, val, true)) != WJB_DONE)
++	{
++		if (tok == WJB_ELEM && val->type == elem->type &&
++			equalsJsonbScalarValue(val, elem))
++		{
++			JsonIteratorFree(it);
++			return val;
++		}
++	}
++
++	pfree(val);
++	return NULL;
++}
++
++JsonValue *
++jsonGetArrayElement(JsonContainer *array, uint32 index)
++{
++	JsonValue		   *val = palloc(sizeof(JsonValue));
++	JsonIterator	   *it;
++	JsonIteratorToken	tok;
++
++	Assert(JsonContainerIsArray(array));
++
++	it = JsonIteratorInit(array);
++
++	while ((tok = JsonIteratorNext(&it, val, true)) != WJB_DONE)
++	{
++		if (tok == WJB_ELEM)
++		{
++			if (index-- == 0)
++			{
++				JsonIteratorFree(it);
++				return val;
++			}
++		}
++	}
++
++	pfree(val);
++
++	return NULL;
++}
++
++uint32
++jsonGetArraySize(JsonContainer *array)
++{
++	JsonValue		    val;
++	JsonIterator	   *it;
++	JsonIteratorToken	tok;
++	uint32				size = 0;
++
++	Assert(JsonContainerIsArray(array));
++
++	it = JsonIteratorInit(array);
++
++	while ((tok = JsonIteratorNext(&it, &val, true)) != WJB_DONE)
++	{
++		if (tok == WJB_ELEM)
++			size++;
++	}
++
++	return size;
++}
++
++static void
++jsonvInitContainer(JsonContainerData *jc, const JsonValue *val)
++{
++	jc->ops = &jsonvContainerOps;
++	jc->data = (void *) val;
++	jc->len = 0;
++	jc->size = val->type == jbvBinary ? val->val.binary.data->size :
++			   val->type == jbvObject ? val->val.object.nPairs :
++			   val->type == jbvArray  ? val->val.array.nElems : 1;
++	jc->type = val->type == jbvBinary ? val->val.binary.data->type :
++			   val->type == jbvObject ? jbvObject :
++			   val->type == jbvArray && !val->val.array.rawScalar ? jbvArray :
++										jbvArray | jbvScalar;
++}
++
++JsonContainer *
++JsonValueToContainer(const JsonValue *val)
++{
++	if (val->type == jbvBinary)
++		return val->val.binary.data;
++	else
++	{
++		JsonContainerData *jc = palloc(sizeof(JsonContainerData));
++		jsonvInitContainer(jc, val);
++		return jc;
++	}
++}
++
++typedef struct JsonvScalarIterator
++{
++	JsonIterator		ji;
++	JsonIteratorToken	next;
++} JsonvScalarIterator;
++
++typedef struct JsonvArrayIterator
++{
++	JsonIterator	ji;
++	int				index;
++} JsonvArrayIterator;
++
++typedef struct JsonvObjectIterator
++{
++	JsonIterator	ji;
++	int				index;
++	bool			value;
++} JsonvObjectIterator;
++
++static JsonIterator *
++jsonvIteratorInitFromValue(JsonValue *val, JsonContainer *jsc);
++
++static JsonIteratorToken
++jsonvScalarIteratorNext(JsonIterator **it, JsonValue *res, bool skipNested)
++{
++	JsonvScalarIterator	*sit = (JsonvScalarIterator *) *it;
++	JsonValue			*val = (*it)->container->data;
++
++	Assert(IsAJsonbScalar(val));
++
++	switch (sit->next)
++	{
++		case WJB_BEGIN_ARRAY:
++			res->type = jbvArray;
++			res->val.array.rawScalar = true;
++			res->val.array.nElems = 1;
++			res->val.array.elems = NULL;
++			sit->next = WJB_ELEM;
++			return WJB_BEGIN_ARRAY;
++
++		case WJB_ELEM:
++			*res = *val;
++			sit->next = WJB_END_ARRAY;
++			return WJB_ELEM;
++
++		case WJB_END_ARRAY:
++			sit->next = WJB_DONE;
++			*it = JsonIteratorFreeAndGetParent(*it);
++			return WJB_END_ARRAY;
++
++		default:
++			return WJB_DONE;
++	}
++}
++
++static JsonIteratorToken
++jsonvArrayIteratorNext(JsonIterator **it, JsonValue *res, bool skipNested)
++{
++	JsonvArrayIterator	*ait = (JsonvArrayIterator *) *it;
++	JsonValue			*arr = (*it)->container->data;
++	JsonValue			*val;
++
++	Assert(arr->type == jbvArray);
++
++	if (ait->index == -1)
++	{
++		ait->index = 0;
++		*res = *arr;
++		return WJB_BEGIN_ARRAY;
++	}
++
++	if (ait->index >= arr->val.array.nElems)
++	{
++		*it = JsonIteratorFreeAndGetParent(*it);
++		return WJB_END_ARRAY;
++	}
++
++	val = &arr->val.array.elems[ait->index++]; /* FIXME palloced copy */
++	*res = *val;
++
++	if (!IsAJsonbScalar(res))
++	{
++		if (!skipNested)
++		{
++			JsonIterator *child = jsonvIteratorInitFromValue(val, NULL);
++			child->parent = *it;
++			*it = child;
++			return WJB_RECURSE;
++		}
++		else if (res->type != jbvBinary)
++		{
++			Assert(res->type == jbvArray || res->type == jbvObject);
++			res->val.binary.data = JsonValueToContainer(val);
++			res->val.binary.len = 0;
++			res->type = jbvBinary;
++		}
++	}
++
++	return WJB_ELEM;
++}
++
++static JsonIteratorToken
++jsonvObjectIteratorNext(JsonIterator **it, JsonValue *res, bool skipNested)
++{
++	JsonvObjectIterator	*oit = (JsonvObjectIterator *) *it;
++	JsonValue			*obj = (*it)->container->data;
++	JsonPair			*pair;
++
++	Assert(obj->type == jbvObject);
++
++	if (oit->index == -1)
++	{
++		oit->index = 0;
++		*res = *obj;
++		return WJB_BEGIN_OBJECT;
++	}
++
++	if (oit->index >= obj->val.object.nPairs)
++	{
++		*it = JsonIteratorFreeAndGetParent(*it);
++		return WJB_END_OBJECT;
++	}
++
++	pair = &obj->val.object.pairs[oit->index];
++
++	if (oit->value)
++	{
++		*res = pair->value;
++		oit->value = false;
++		oit->index++;
++
++		if (!IsAJsonbScalar(res))
++		{
++			if (!skipNested)
++			{
++				JsonIterator *chld =
++						jsonvIteratorInitFromValue(&pair->value, NULL);
++				chld->parent = *it;
++				*it = chld;
++				return WJB_RECURSE;
++			}
++			else if (res->type != jbvBinary)
++			{
++				Assert(res->type == jbvArray || res->type == jbvObject);
++				res->val.binary.data = JsonValueToContainer(&pair->value);
++				res->val.binary.len = 0;
++				res->type = jbvBinary;
++			}
++		}
++
++		return WJB_VALUE;
++	}
++	else
++	{
++		*res = pair->key;
++		oit->value = true;
++		return WJB_KEY;
++	}
++}
++
++static JsonIterator *
++JsonIteratorCreate(Size size, JsonContainer *jsc, JsonIteratorNextFunc next)
++{
++	JsonIterator *it = (JsonIterator *) palloc(size);
++
++	it->container = jsc;
++	it->parent = NULL;
++	it->next = next;
++
++	return it;
++}
++
++static JsonIterator *
++JsonvArrayIteratorInit(JsonValue *val, JsonContainer *jsc)
++{
++	JsonvArrayIterator *it = (JsonvArrayIterator *)
++			JsonIteratorCreate(sizeof(JsonvArrayIterator),
++							   jsc ? jsc : JsonValueToContainer(val),
++							   jsonvArrayIteratorNext);
++	it->index = -1;
++
++	return &it->ji;
++
++}
++
++static JsonIterator *
++JsonvObjectIteratorInit(JsonValue *val, JsonContainer *jsc)
++{
++	JsonvObjectIterator *it = (JsonvObjectIterator *)
++			JsonIteratorCreate(sizeof(JsonvObjectIterator),
++							   jsc ? jsc : JsonValueToContainer(val),
++							   jsonvObjectIteratorNext);
++	it->index = -1;
++	it->value = false;
++
++	return &it->ji;
++}
++
++static JsonIterator *
++JsonvScalarIteratorInit(JsonValue *val, JsonContainer *jsc)
++{
++	JsonvScalarIterator *it = (JsonvScalarIterator *)
++			JsonIteratorCreate(sizeof(JsonvScalarIterator),
++							   jsc ? jsc : JsonValueToContainer(val),
++							   jsonvScalarIteratorNext);
++
++	it->next = WJB_BEGIN_ARRAY;
++
++	return &it->ji;
++}
++
++static JsonIterator *
++jsonvIteratorInitFromValue(JsonValue *val, JsonContainer *jsc)
++{
++	if (val->type == jbvObject)
++		return JsonvObjectIteratorInit(val, jsc);
++	else if (val->type == jbvArray)
++		return JsonvArrayIteratorInit(val, jsc);
++	else if (val->type == jbvBinary)
++		return JsonIteratorInit(val->val.binary.data);
++	else if (IsAJsonbScalar(val))
++		return JsonvScalarIteratorInit(val, jsc);
++	else
++	{
++		elog(ERROR, "unexpected json value container type: %d", val->type);
++		return NULL;
++	}
++}
++
++static JsonIterator *
++jsonvIteratorInit(JsonContainer *jsc)
++{
++	return jsonvIteratorInitFromValue(jsc->data, jsc);
++}
++
++static JsonValue *
++jsonvFindKeyInObject(JsonContainer *objc, const char *key, int len,
++					 JsonValue *res)
++{
++	JsonValue  *obj = (JsonValue *) objc->data;
++	int			i;
++
++	Assert(JsonContainerIsObject(objc));
++
++	if (obj->type == jbvBinary)
++	{
++		JsonContainer *jsc = obj->val.binary.data;
++		Assert(jsc->type == jbvObject);
++		return JsonFindKeyInObject(jsc, key, len, res);
++	}
++
++	Assert(obj->type == jbvObject);
++
++	for (i = 0; i < obj->val.object.nPairs; i++)
++	{
++		JsonPair *pair = &obj->val.object.pairs[i];
++		if (!lengthCompareJsonbString(key, len,
++									  pair->key.val.string.val,
++									  pair->key.val.string.len))
++		{
++			JsonValue  *jv = res ? res : palloc(sizeof(JsonValue));
++
++			if (pair->value.type == jbvObject ||
++				pair->value.type == jbvArray)
++			{	/* FIXME need to wrap containers into binary JsonValue */
++				JsonContainer *jc = JsonValueToContainer(&pair->value);
++
++				jv->type = jbvBinary;
++				jv->val.binary.data = jc;
++				jv->val.binary.len = jc->len;
++			}
++			else
++				*jv = pair->value;
++
++			return jv;		/* XXX palloced copy? */
++		}
++	}
++
++	return NULL;
++}
++
++static JsonValue *
++jsonvFindValueInArray(JsonContainer *arrc, const JsonValue *val)
++{
++	JsonValue  *arr = (JsonValue *) arrc->data;
++
++	Assert(JsonContainerIsArray(arrc));
++	Assert(IsAJsonbScalar(val));
++
++	if (arr->type == jbvBinary)
++	{
++		JsonContainer *jsc = arr->val.binary.data;
++		Assert(JsonContainerIsArray(jsc));
++		return (*jsc->ops->findValueInArray)(jsc, val);
++	}
++	else if (arr->type == jbvArray)
++	{
++		int	i;
++
++		for (i = 0; i < arr->val.array.nElems; i++)
++		{
++			JsonValue *elem = &arr->val.array.elems[i];
++			if (val->type == elem->type && equalsJsonbScalarValue(val, elem))
++				return elem; /* FIXME palloced copy */
++		}
++	}
++	else
++	{
++		Assert(IsAJsonbScalar(arr));
++		if (arr->type == val->type && equalsJsonbScalarValue(val, arr))
++			return arr;
++	}
++
++	return NULL;
++}
++
++static JsonValue *
++jsonvGetArrayElement(JsonContainer *arrc, uint32 index)
++{
++	JsonValue  *arr = (JsonValue *) arrc->data;
++
++	Assert(JsonContainerIsArray(arrc));
++
++	if (arr->type == jbvBinary)
++	{
++		JsonContainer *jsc = arr->val.binary.data;
++		Assert(jsc->type == jbvArray);
++		return (*jsc->ops->getArrayElement)(jsc, index);
++	}
++	else if (arr->type == jbvArray)
++	{
++		if (index >= arr->val.array.nElems)
++			return NULL;
++
++		return &arr->val.array.elems[index]; /* FIXME palloced copy */
++	}
++	else
++	{
++		Assert(IsAJsonbScalar(arr));
++		Assert(!index);
++		return index ? NULL : arr;
++	}
++}
++
++static uint32
++jsonvGetArraySize(JsonContainer *arrc)
++{
++	JsonValue  *arr = (JsonValue *) arrc->data;
++
++	Assert(JsonContainerIsArray(arrc));
++
++	if (arr->type == jbvBinary)
++	{
++		JsonContainer *jsc = arr->val.binary.data;
++		Assert(jsc->type == jbvArray);
++		if (jsc->size < 0)
++			((JsonContainerData *) jsc)->size = (*jsc->ops->getArraySize)(jsc);
++		return jsc->size;
++	}
++	else if (arr->type == jbvArray)
++		return arr->val.array.nElems;
++	else
++	{
++		Assert(IsAJsonbScalar(arr));
++		return 1;
++	}
++}
++
++static JsonContainerOps
++jsonvContainerOps =
++{
++	NULL,
++	jsonvIteratorInit,
++	jsonvFindKeyInObject,
++	jsonvFindValueInArray,
++	jsonvGetArrayElement,
++	jsonvGetArraySize,
++	JsonbToCString,
++};
++
++JsonValue *
++JsonToJsonValue(Json *json, JsonValue *jv)
++{
++	if (!jv)
++		jv = palloc(sizeof(JsonValue));
++
++	jv->type = jbvBinary;
++	jv->val.binary.data = &json->root;
++	jv->val.binary.len = json->root.len;
++
++	return jv;
++}
++
++static void
++JsonInit(Json *json)
++{
++	const void *data = DatumGetPointer(json->obj.value);
++	struct varlena *detoasted_data;
++
++	Assert(json->root.data || data);
++
++	if (json->root.data || !data)
++		return;
++
++	detoasted_data = PG_DETOAST_DATUM(json->obj.value);
++	json->obj.value = PointerGetDatum(detoasted_data);
++	json->obj.freeValue |= data != detoasted_data;
++
++	json->root.ops->init(&json->root, json->obj.value);
++}
++
++static Json *
++JsonExpand(Datum value, JsonContainerOps *ops)
++{
++	Json		   *json = (Json *) palloc(sizeof(Json));
++
++	json->obj.value = value;
++	json->root.data = NULL;
++	json->root.len = 0;
++	json->root.ops = ops;
++	json->root.size = -1;
++	json->root.type = jbvBinary;
++	json->is_json = false;
++
++	return json;
++}
++
++Json *
++DatumGetJson(Datum value, JsonContainerOps *ops)
++{
++	struct varlena *toasted = (struct varlena *) DatumGetPointer(value);
++	struct varlena *detoasted = pg_detoast_datum(toasted);
++	Json	   *json = JsonExpand(PointerGetDatum(detoasted), ops);
++
++	JsonInit(json);
++
++	return json;
++}
++
++Json *
++JsonValueToJson(JsonValue *val)
++{
++	if (val->type == jbvBinary)
++	{
++		Json *json = JsonExpand(PointerGetDatum(NULL), NULL);
++		json->root = *val->val.binary.data;
++		return json;
++	}
++	else
++	{
++		Json *json = JsonExpand(PointerGetDatum(NULL), &jsonvContainerOps);
++		jsonvInitContainer(&json->root, val);
++		return json;
++	}
++}
++
++JsonValue *
++JsonContainerExtractKeys(JsonContainer *jsc)
++{
++	JsonIterator	   *it;
++	JsonbParseState	   *state = NULL;
++	JsonValue		   *res = NULL;
++	JsonValue			val;
++	JsonIteratorToken	tok;
++
++	Assert(JsonContainerIsObject(jsc));
++
++	it = JsonIteratorInit(jsc);
++
++	while ((tok = JsonIteratorNext(&it, &val, false)) != WJB_DONE)
++	{
++		res = pushJsonbValue(&state, tok, tok < WJB_BEGIN_ARRAY ? &val : NULL);
++
++		if (tok == WJB_KEY)
++		{
++			tok = JsonIteratorNext(&it, &val, true);
++			Assert(tok == WJB_VALUE);
++			pushJsonbValueScalar(&state, tok, &val);
++		}
++	}
++
++	return res;
++}
+diff --git a/src/backend/utils/adt/jsonb.c b/src/backend/utils/adt/jsonb.c
+index b6dbf9aff5..c3ae35092b 100644
+--- a/src/backend/utils/adt/jsonb.c
++++ b/src/backend/utils/adt/jsonb.c
+@@ -25,6 +25,7 @@
+ #include "utils/datetime.h"
+ #include "utils/json.h"
+ #include "utils/jsonb.h"
++#include "utils/json_generic.h"
+ #include "utils/jsonfuncs.h"
+ #include "utils/lsyscache.h"
+ #include "utils/syscache.h"
+@@ -111,7 +112,7 @@ jsonb_out(PG_FUNCTION_ARGS)
+ 	Jsonb	   *jb = PG_GETARG_JSONB_P(0);
+ 	char	   *out;
+ 
+-	out = JsonbToCString(NULL, JsonbRoot(jb), JsonbGetSize(jb));
++	out = JsonToCString(JsonbRoot(jb));
+ 
+ 	PG_RETURN_CSTRING(out);
+ }
+@@ -164,7 +165,7 @@ JsonbContainerTypeName(JsonbContainer *jbc)
+ 		return "object";
+ 	else
+ 	{
+-		elog(ERROR, "invalid jsonb container type: 0x%08x", jbc->header);
++		elog(ERROR, "invalid jsonb container type");
+ 		return "unknown";
+ 	}
+ }
+@@ -230,7 +231,7 @@ jsonb_typeof(PG_FUNCTION_ARGS)
+ 	PG_RETURN_TEXT_P(cstring_to_text(result));
+ }
+ 
+-static JsonbValue *
++JsonbValue *
+ JsonValueFromCString(char *json, int len, bool unique_keys)
+ {
+ 	JsonLexContext *lex;
+@@ -330,9 +331,16 @@ jsonb_put_escaped_value(StringInfo out, JsonbValue *scalarVal)
+ 			escape_json(out, pnstrdup(scalarVal->val.string.val, scalarVal->val.string.len));
+ 			break;
+ 		case jbvNumeric:
+-			appendStringInfoString(out,
+-								   DatumGetCString(DirectFunctionCall1(numeric_out,
+-																	   PointerGetDatum(scalarVal->val.numeric))));
++			/* replace numeric NaN with string "NaN" */
++			if (numeric_is_nan(scalarVal->val.numeric))
++				appendBinaryStringInfo(out, "\"NaN\"", 5);
++			else
++			{
++				Datum		num = DirectFunctionCall1(numeric_out,
++													  PointerGetDatum(scalarVal->val.numeric));
++
++				appendStringInfoString(out, DatumGetCString(num));
++			}
+ 			break;
+ 		case jbvBool:
+ 			if (scalarVal->val.boolean)
+@@ -340,6 +348,17 @@ jsonb_put_escaped_value(StringInfo out, JsonbValue *scalarVal)
+ 			else
+ 				appendBinaryStringInfo(out, "false", 5);
+ 			break;
++		case jbvDatetime:
++			{
++				char		buf[MAXDATELEN + 1];
++
++				JsonEncodeDateTime(buf,
++								   scalarVal->val.datetime.value,
++								   scalarVal->val.datetime.typid,
++								   &scalarVal->val.datetime.tz);
++				escape_json(out, buf);
++				break;
++			}
+ 		default:
+ 			elog(ERROR, "unknown jsonb scalar type");
+ 	}
+@@ -1114,7 +1133,7 @@ to_jsonb(PG_FUNCTION_ARGS)
+ 	jsonb_categorize_type(val_type,
+ 						  &tcategory, &outfuncoid);
+ 
+-	PG_RETURN_JSONB_P(to_jsonb_worker(val, tcategory, outfuncoid));
++	PG_RETURN_DATUM(to_jsonb_worker(val, tcategory, outfuncoid));
+ }
+ 
+ Datum
+diff --git a/src/backend/utils/adt/jsonb_gin.c b/src/backend/utils/adt/jsonb_gin.c
+index c5325acde4..f644c08c8b 100644
+--- a/src/backend/utils/adt/jsonb_gin.c
++++ b/src/backend/utils/adt/jsonb_gin.c
+@@ -68,6 +68,7 @@
+ #include "utils/builtins.h"
+ #include "utils/jsonb.h"
+ #include "utils/jsonpath.h"
++#include "utils/json_generic.h"
+ #include "utils/varlena.h"
+ 
+ typedef struct PathHashStack
+diff --git a/src/backend/utils/adt/jsonb_op.c b/src/backend/utils/adt/jsonb_op.c
+index 202367e996..db4fdd0d40 100644
+--- a/src/backend/utils/adt/jsonb_op.c
++++ b/src/backend/utils/adt/jsonb_op.c
+@@ -17,6 +17,7 @@
+ #include "miscadmin.h"
+ #include "utils/builtins.h"
+ #include "utils/jsonb.h"
++#include "utils/json_generic.h"
+ 
+ Datum
+ jsonb_exists(PG_FUNCTION_ARGS)
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 4393ffddab..3619ab9c98 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -13,6 +13,8 @@
+  */
+ #include "postgres.h"
+ 
++#define JSONB_UTIL_C
++
+ #include "catalog/pg_collation.h"
+ #include "catalog/pg_type.h"
+ #include "common/hashfn.h"
+@@ -23,6 +25,7 @@
+ #include "utils/datetime.h"
+ #include "utils/json.h"
+ #include "utils/jsonb.h"
++#include "utils/json_generic.h"
+ #include "utils/memutils.h"
+ #include "utils/varlena.h"
+ 
+@@ -50,8 +53,11 @@ struct JsonbParseState
+ 
+ struct JsonbIterator
+ {
++	JsonIterator	ji;
++
+ 	/* Container being iterated */
+ 	const JsonbContainer *container;
++
+ 	uint32		nElems;			/* Number of elements in children array (will
+ 								 * be nPairs for objects) */
+ 	bool		isScalar;		/* Pseudo-array scalar value? */
+@@ -74,48 +80,68 @@ struct JsonbIterator
+ 
+ 	/* Private state */
+ 	JsonbIterState state;
+-
+-	struct JsonbIterator *parent;
+ };
+ 
+ static void fillJsonbValue(const JsonbContainer *container, int index,
+ 						   char *base_addr, uint32 offset,
+ 						   JsonbValue *result);
+-static bool equalsJsonbScalarValue(const JsonbValue *a, const JsonbValue *b);
+ static int	compareJsonbScalarValue(const JsonbValue *a, const JsonbValue *b);
+-static Jsonb *convertToJsonb(const JsonbValue *val);
++static void *convertToJsonb(const JsonbValue *val, JsonValueEncoder encoder);
+ static void convertJsonbValue(StringInfo buffer, JEntry *header, const JsonbValue *val, int level);
+ static void convertJsonbArray(StringInfo buffer, JEntry *header, const JsonbValue *val, int level);
+ static void convertJsonbObject(StringInfo buffer, JEntry *header, const JsonbValue *val, int level);
++static void convertJsonbBinary(StringInfo buffer, JEntry *header, const JsonbValue *val, int level);
+ static void convertJsonbScalar(StringInfo buffer, JEntry *header, const JsonbValue *scalarVal);
+ 
+ static void copyToBuffer(StringInfo buffer, int offset, const char *data, int len);
+ static short padBufferToInt(StringInfo buffer);
+ 
+-static JsonbIterator *iteratorFromContainer(JsonbContainer *container, JsonbIterator *parent);
+-static JsonbIterator *freeAndGetParent(JsonbIterator *it);
++static JsonbIterator *iteratorFromContainer(JsonContainer *container, JsonbIterator *parent);
+ static JsonbParseState *pushState(JsonbParseState **pstate);
+ static void appendKey(JsonbParseState *pstate, const JsonbValue *scalarVal);
+ static void appendValue(JsonbParseState *pstate, const JsonbValue *scalarVal);
+ static void appendElement(JsonbParseState *pstate, const JsonbValue *scalarVal);
+-static int	lengthCompareJsonbStringValue(const void *a, const void *b);
+-static int	lengthCompareJsonbString(const char *val1, int len1,
+-									 const char *val2, int len2);
+ static int	lengthCompareJsonbPair(const void *a, const void *b, void *arg);
+ static void uniqueifyJsonbObject(JsonbValue *object, bool unique_keys,
+ 								 bool skip_nulls);
+-static JsonbValue *pushJsonbValueScalar(JsonbParseState **pstate,
+-										JsonbIteratorToken seq,
+-										const JsonbValue *scalarVal);
+ static JsonbValue *pushSingleScalarJsonbValue(JsonbParseState **pstate,
+ 											  const JsonbValue *jbval);
++static void jsonbInitContainer(JsonContainerData *jc, JsonbContainer *jbc, int len);
+ 
+-void
+-JsonbToJsonbValue(Jsonb *jsonb, JsonbValue *val)
++JsonValue *
++JsonValueUnpackBinary(const JsonValue *jbv)
+ {
+-	val->type = jbvBinary;
+-	val->val.binary.data = &jsonb->root;
+-	val->val.binary.len = VARSIZE(jsonb) - VARHDRSZ;
++	JsonbParseState	   *state = NULL;
++
++	return pushJsonbValue(&state, WJB_VALUE, jbv);
++}
++
++void *
++JsonContainerFlatten(JsonContainer *jc, JsonValueEncoder encoder,
++					 JsonContainerOps *ops, const JsonValue *binary)
++{
++	JsonbValue jbv;
++
++	if (jc->ops == ops)
++	{
++		int		size = jc->len;
++		void   *out = palloc(VARHDRSZ + size);
++		SET_VARSIZE(out, VARHDRSZ + size);
++		memcpy(VARDATA(out), jc->data, size);
++		return out;
++	}
++
++	if (binary)
++		Assert(binary->type == jbvBinary);
++	else
++	{
++		jbv.type = jbvBinary;
++		jbv.val.binary.data = jc;
++		jbv.val.binary.len = jc->len;
++		binary = &jbv;
++	}
++
++	return convertToJsonb(binary, encoder);
+ }
+ 
+ /*
+@@ -130,31 +156,24 @@ JsonbToJsonbValue(Jsonb *jsonb, JsonbValue *val)
+  * the manipulation of scalar values, or simple containers of scalar values,
+  * where it would be inconvenient to deal with a great amount of other state.
+  */
+-Jsonb *
+-JsonbValueToJsonb(JsonbValue *val)
++void *
++JsonValueFlatten(const JsonValue *val, JsonValueEncoder encoder,
++				 JsonContainerOps *ops)
+ {
+-	Jsonb	   *out;
++	if (val->type == jbvBinary)
++		return JsonContainerFlatten(val->val.binary.data, encoder, ops, val);
+ 
+ 	if (IsAJsonbScalar(val))
+ 	{
+-		/* Scalar value */
+ 		JsonbParseState *pstate = NULL;
+-		JsonbValue *res = pushSingleScalarJsonbValue(&pstate, val);
+-		out = convertToJsonb(res);
+-	}
+-	else if (val->type == jbvObject || val->type == jbvArray)
+-	{
+-		out = convertToJsonb(val);
++		val = pushSingleScalarJsonbValue(&pstate, val);
+ 	}
+ 	else
+ 	{
+-		Assert(val->type == jbvBinary);
+-		out = palloc(VARHDRSZ + val->val.binary.len);
+-		SET_VARSIZE(out, VARHDRSZ + val->val.binary.len);
+-		memcpy(VARDATA(out), val->val.binary.data, val->val.binary.len);
++		Assert(val->type == jbvObject || val->type == jbvArray);
+ 	}
+ 
+-	return out;
++	return convertToJsonb(val, encoder);
+ }
+ 
+ /*
+@@ -220,14 +239,14 @@ getJsonbLength(const JsonbContainer *jc, int index)
+  * memory here.
+  */
+ int
+-compareJsonbContainers(JsonbContainer *a, JsonbContainer *b)
++compareJsonbContainers(JsonContainer *a, JsonContainer *b)
+ {
+-	JsonbIterator *ita,
++	JsonIterator *ita,
+ 			   *itb;
+ 	int			res = 0;
+ 
+-	ita = JsonbIteratorInit(a);
+-	itb = JsonbIteratorInit(b);
++	ita = JsonIteratorInit(a);
++	itb = JsonIteratorInit(b);
+ 
+ 	do
+ 	{
+@@ -236,8 +255,8 @@ compareJsonbContainers(JsonbContainer *a, JsonbContainer *b)
+ 		JsonbIteratorToken ra,
+ 					rb;
+ 
+-		ra = JsonbIteratorNext(&ita, &va, false);
+-		rb = JsonbIteratorNext(&itb, &vb, false);
++		ra = JsonIteratorNext(&ita, &va, false);
++		rb = JsonIteratorNext(&itb, &vb, false);
+ 
+ 		if (ra == rb)
+ 		{
+@@ -278,11 +297,15 @@ compareJsonbContainers(JsonbContainer *a, JsonbContainer *b)
+ 						 */
+ 						if (va.val.array.rawScalar != vb.val.array.rawScalar)
+ 							res = (va.val.array.rawScalar) ? -1 : 1;
+-						if (va.val.array.nElems != vb.val.array.nElems)
++						if (va.val.array.nElems >= 0 &&
++							vb.val.array.nElems >= 0 &&
++							va.val.array.nElems != vb.val.array.nElems)
+ 							res = (va.val.array.nElems > vb.val.array.nElems) ? 1 : -1;
+ 						break;
+ 					case jbvObject:
+-						if (va.val.object.nPairs != vb.val.object.nPairs)
++						if (va.val.object.nPairs >= 0 &&
++							vb.val.object.nPairs >= 0 &&
++							va.val.object.nPairs != vb.val.object.nPairs)
+ 							res = (va.val.object.nPairs > vb.val.object.nPairs) ? 1 : -1;
+ 						break;
+ 					case jbvBinary:
+@@ -291,6 +314,9 @@ compareJsonbContainers(JsonbContainer *a, JsonbContainer *b)
+ 					case jbvDatetime:
+ 						elog(ERROR, "unexpected jbvDatetime value");
+ 						break;
++					default:
++						elog(ERROR, "unexpected jsonb value type %d", va.type);
++						break;
+ 				}
+ 			}
+ 			else
+@@ -299,6 +325,10 @@ compareJsonbContainers(JsonbContainer *a, JsonbContainer *b)
+ 				res = (va.type > vb.type) ? 1 : -1;
+ 			}
+ 		}
++		else if (ra == WJB_END_ARRAY || ra == WJB_END_OBJECT)
++			return -1;
++		else if (rb == WJB_END_ARRAY || rb == WJB_END_OBJECT)
++			return 1;
+ 		else
+ 		{
+ 			/*
+@@ -330,14 +360,14 @@ compareJsonbContainers(JsonbContainer *a, JsonbContainer *b)
+ 
+ 	while (ita != NULL)
+ 	{
+-		JsonbIterator *i = ita->parent;
++		JsonIterator *i = ita->parent;
+ 
+ 		pfree(ita);
+ 		ita = i;
+ 	}
+ 	while (itb != NULL)
+ 	{
+-		JsonbIterator *i = itb->parent;
++		JsonIterator *i = itb->parent;
+ 
+ 		pfree(itb);
+ 		itb = i;
+@@ -346,13 +376,6 @@ compareJsonbContainers(JsonbContainer *a, JsonbContainer *b)
+ 	return res;
+ }
+ 
+-static JsonbValue *
+-jsonbFindKeyInObject(const JsonbContainer *container, const JsonbValue *key)
+-{
+-	return getKeyJsonValueFromContainer(container, key->val.string.val,
+-										key->val.string.len, NULL);
+-}
+-
+ typedef struct JsonbArrayIterator
+ {
+ 	const JsonbContainer *container;
+@@ -405,8 +428,9 @@ JsonbArrayIteratorGetIth(JsonbArrayIterator *it, uint32 i)
+ }
+ 
+ static JsonbValue *
+-jsonbFindValueInArray(const JsonbContainer *container, const JsonbValue *key)
++jsonbFindValueInArray(JsonContainer *jsc, const JsonbValue *key)
+ {
++	const JsonbContainer *container = jsc->data;
+ 	JsonbArrayIterator	it;
+ 	JsonbValue		   *result = palloc(sizeof(JsonbValue));
+ 
+@@ -452,26 +476,23 @@ jsonbFindValueInArray(const JsonbContainer *container, const JsonbValue *key)
+  * return NULL.  Otherwise, return palloc()'d copy of value.
+  */
+ JsonbValue *
+-findJsonbValueFromContainer(const JsonbContainer *container, uint32 flags,
+-							JsonbValue *key)
++JsonFindValueInContainer(JsonContainer *json, uint32 flags, JsonValue *key)
+ {
+-	int			count = JsonContainerSize(container);
+-
+ 	Assert((flags & ~(JB_FARRAY | JB_FOBJECT)) == 0);
+ 
+ 	/* Quick out without a palloc cycle if object/array is empty */
+-	if (count <= 0)
++	if (JsonContainerIsEmpty(json))
+ 		return NULL;
+ 
+-	if ((flags & JB_FARRAY) && JsonContainerIsArray(container))
+-		return jsonbFindValueInArray(container, key);
+-	else if ((flags & JB_FOBJECT) && JsonContainerIsObject(container))
++	if ((flags & JB_FARRAY) && JsonContainerIsArray(json))
++		return JsonFindValueInArray(json, key);
++
++	if ((flags & JB_FOBJECT) && JsonContainerIsObject(json))
+ 	{
+ 		/* Object key passed by caller must be a string */
+ 		Assert(key->type == jbvString);
+-
+-		return getKeyJsonValueFromContainer(container, key->val.string.val,
+-											key->val.string.len, NULL);
++		return JsonFindKeyInObject(json, key->val.string.val,
++								   key->val.string.len, NULL);
+ 	}
+ 
+ 	/* Not found */
+@@ -484,17 +505,18 @@ findJsonbValueFromContainer(const JsonbContainer *container, uint32 flags,
+  *
+  * 'res' can be passed in as NULL, in which case it's newly palloc'ed here.
+  */
+-JsonbValue *
+-getKeyJsonValueFromContainer(const JsonbContainer *container,
+-							 const char *keyVal, int keyLen, JsonbValue *res)
++static JsonbValue *
++jsonbFindKeyInObject(JsonContainer *jsc, const char *keyVal, int keyLen,
++					 JsonValue *res)
+ {
++	const JsonbContainer *container = jsc->data;
+ 	const JEntry *children = container->children;
+-	int			count = JsonContainerSize(container);
++	int			count = JsonContainerSize(jsc);
+ 	char	   *baseAddr;
+ 	uint32		stopLow,
+ 				stopHigh;
+ 
+-	Assert(JsonContainerIsObject(container));
++	Assert(JsonContainerIsObject(jsc));
+ 
+ 	/* Quick out without a palloc cycle if object is empty */
+ 	if (count <= 0)
+@@ -554,15 +576,15 @@ getKeyJsonValueFromContainer(const JsonbContainer *container,
+  *
+  * Returns palloc()'d copy of the value, or NULL if it does not exist.
+  */
+-JsonbValue *
+-getIthJsonbValueFromContainer(const JsonbContainer *container, uint32 i)
++static JsonbValue *
++jsonbGetArrayElement(JsonContainer *jsc, uint32 i)
+ {
+ 	JsonbArrayIterator	it;
+ 
+-	if (!JsonContainerIsArray(container))
++	if (!JsonContainerIsArray(jsc))
+ 		elog(ERROR, "not a jsonb array");
+ 
+-	JsonbArrayIteratorInit(&it, container);
++	JsonbArrayIteratorInit(&it, jsc->data);
+ 
+ 	return JsonbArrayIteratorGetIth(&it, i);
+ }
+@@ -616,10 +638,13 @@ fillJsonbValue(const JsonbContainer *container, int index,
+ 	{
+ 		Assert(JBE_ISCONTAINER(entry));
+ 		result->type = jbvBinary;
+-		/* Remove alignment padding from data pointer and length */
+-		result->val.binary.data = (JsonbContainer *) (base_addr + INTALIGN(offset));
+-		result->val.binary.len = getJsonbLength(container, index) -
+-			(INTALIGN(offset) - offset);
++		result->val.binary.data = palloc(sizeof(JsonContainerData));
++		jsonbInitContainer((JsonContainerData *) result->val.binary.data,
++				/* Remove alignment padding from data pointer and length */
++						   (JsonbContainer *)(base_addr + INTALIGN(offset)),
++						   getJsonbLength(container, index) -
++								(INTALIGN(offset) - offset));
++		result->val.binary.len = result->val.binary.data->len;
+ 	}
+ }
+ 
+@@ -684,7 +709,7 @@ JsonbValue *
+ pushJsonbValue(JsonbParseState **pstate, JsonbIteratorToken seq,
+ 			   const JsonbValue *jbval)
+ {
+-	JsonbIterator *it;
++	JsonIterator *it;
+ 	JsonbValue *res = NULL;
+ 	JsonbValue	v;
+ 	JsonbIteratorToken tok;
+@@ -721,27 +746,27 @@ pushJsonbValue(JsonbParseState **pstate, JsonbIteratorToken seq,
+ 	}
+ 
+ 	/* unpack the binary and add each piece to the pstate */
+-	it = JsonbIteratorInit(jbval->val.binary.data);
++	it = JsonIteratorInit(jbval->val.binary.data);
+ 
+-	if ((jbval->val.binary.data->header & JB_FSCALAR) && *pstate)
++	if (JsonContainerIsScalar(jbval->val.binary.data) && *pstate)
+ 	{
+-		tok = JsonbIteratorNext(&it, &v, true);
++		tok = JsonIteratorNext(&it, &v, true);
+ 		Assert(tok == WJB_BEGIN_ARRAY);
+ 		Assert(v.type == jbvArray && v.val.array.rawScalar);
+ 
+-		tok = JsonbIteratorNext(&it, &v, true);
++		tok = JsonIteratorNext(&it, &v, true);
+ 		Assert(tok == WJB_ELEM);
+ 
+ 		res = pushJsonbValueScalar(pstate, seq, &v);
+ 
+-		tok = JsonbIteratorNext(&it, &v, true);
++		tok = JsonIteratorNext(&it, &v, true);
+ 		Assert(tok == WJB_END_ARRAY);
+ 		Assert(it == NULL);
+ 
+ 		return res;
+ 	}
+ 
+-	while ((tok = JsonbIteratorNext(&it, &v, false)) != WJB_DONE)
++	while ((tok = JsonIteratorNext(&it, &v, false)) != WJB_DONE)
+ 		res = pushJsonbValueScalar(pstate, tok,
+ 								   tok < WJB_BEGIN_ARRAY ||
+ 								   (tok == WJB_BEGIN_ARRAY &&
+@@ -798,7 +823,7 @@ pushJsonbValueScalar(JsonbParseState **pstate, JsonbIteratorToken seq,
+ 			appendKey(*pstate, scalarVal);
+ 			break;
+ 		case WJB_VALUE:
+-			Assert(IsAJsonbScalar(scalarVal));
++			/* Assert(IsAJsonbScalar(scalarVal)); */
+ 			appendValue(*pstate, scalarVal);
+ 			break;
+ 		case WJB_ELEM:
+@@ -966,18 +991,6 @@ appendElement(JsonbParseState *pstate, const JsonbValue *scalarVal)
+ 	array->val.array.elems[array->val.array.nElems++] = *scalarVal;
+ }
+ 
+-/*
+- * Given a JsonbContainer, expand to JsonbIterator to iterate over items
+- * fully expanded to in-memory representation for manipulation.
+- *
+- * See JsonbIteratorNext() for notes on memory management.
+- */
+-JsonbIterator *
+-JsonbIteratorInit(JsonbContainer *container)
+-{
+-	return iteratorFromContainer(container, NULL);
+-}
+-
+ /*
+  * Get next JsonbValue while iterating
+  *
+@@ -1009,8 +1022,10 @@ JsonbIteratorInit(JsonbContainer *container)
+  * when recursing in.
+  */
+ JsonbIteratorToken
+-JsonbIteratorNext(JsonbIterator **it, JsonbValue *val, bool skipNested)
++JsonbIteratorNext(JsonIterator **jsit, JsonbValue *val, bool skipNested)
+ {
++	JsonbIterator **it = (JsonbIterator **) jsit;
++
+ 	if (*it == NULL)
+ 		return WJB_DONE;
+ 
+@@ -1049,7 +1064,8 @@ recurse:
+ 				 * independently tracks iteration progress at its level of
+ 				 * nesting).
+ 				 */
+-				*it = freeAndGetParent(*it);
++				*it = (JsonbIterator *)
++						JsonIteratorFreeAndGetParent((JsonIterator *) *it);
+ 				return WJB_END_ARRAY;
+ 			}
+ 
+@@ -1102,7 +1118,8 @@ recurse:
+ 				 * (which independently tracks iteration progress at its level
+ 				 * of nesting).
+ 				 */
+-				*it = freeAndGetParent(*it);
++				*it = (JsonbIterator *)
++						JsonIteratorFreeAndGetParent((JsonIterator *) *it);
+ 				return WJB_END_OBJECT;
+ 			}
+ 			else
+@@ -1151,18 +1168,32 @@ recurse:
+ 	return -1;
+ }
+ 
++static JsonbIterator *
++iteratorFromContainer(JsonContainer *container, JsonbIterator *parent)
++{
++	JsonbIterator *it = (JsonbIterator *) JsonIteratorInit(container);
++	it->ji.parent = &parent->ji;
++	return it;
++}
++
+ /*
+- * Initialize an iterator for iterating all elements in a container.
++ * Given a JsonbContainer, expand to JsonbIterator to iterate over items
++ * fully expanded to in-memory representation for manipulation.
++ *
++ * See JsonbIteratorNext() for notes on memory management.
+  */
+-static JsonbIterator *
+-iteratorFromContainer(JsonbContainer *container, JsonbIterator *parent)
++static JsonIterator *
++JsonbIteratorInit(JsonContainer *cont)
+ {
++	const JsonbContainer *container = cont->data;
+ 	JsonbIterator *it;
+ 
+ 	it = palloc0(sizeof(JsonbIterator));
++	it->ji.container = cont;
++	it->ji.parent = NULL;
++	it->ji.next = JsonbIteratorNext;
+ 	it->container = container;
+-	it->parent = parent;
+-	it->nElems = JsonContainerSize(container);
++	it->nElems = container->header & JB_CMASK;
+ 
+ 	/* Array starts just after header */
+ 	it->children = container->children;
+@@ -1172,7 +1203,7 @@ iteratorFromContainer(JsonbContainer *container, JsonbIterator *parent)
+ 		case JB_FARRAY:
+ 			it->dataProper =
+ 				(char *) it->children + it->nElems * sizeof(JEntry);
+-			it->isScalar = JsonContainerIsScalar(container);
++			it->isScalar = (container->header & JB_FSCALAR) != 0;
+ 			/* This is either a "raw scalar", or an array */
+ 			Assert(!it->isScalar || it->nElems == 1);
+ 
+@@ -1189,20 +1220,7 @@ iteratorFromContainer(JsonbContainer *container, JsonbIterator *parent)
+ 			elog(ERROR, "unknown type of jsonb container");
+ 	}
+ 
+-	return it;
+-}
+-
+-/*
+- * JsonbIteratorNext() worker:	Return parent, while freeing memory for current
+- * iterator
+- */
+-static JsonbIterator *
+-freeAndGetParent(JsonbIterator *it)
+-{
+-	JsonbIterator *v = it->parent;
+-
+-	pfree(it);
+-	return v;
++	return (JsonIterator *) it;
+ }
+ 
+ /*
+@@ -1217,8 +1235,9 @@ freeAndGetParent(JsonbIterator *it)
+  * "val" is lhs Jsonb, and mContained is rhs Jsonb when called from top level.
+  * We determine if mContained is contained within val.
+  */
++
+ bool
+-JsonbDeepContains(JsonbIterator **val, JsonbIterator **mContained)
++JsonbDeepContains(JsonIterator **val, JsonIterator **mContained)
+ {
+ 	JsonbValue	vval,
+ 				vcontained;
+@@ -1233,8 +1252,8 @@ JsonbDeepContains(JsonbIterator **val, JsonbIterator **mContained)
+ 	 */
+ 	check_stack_depth();
+ 
+-	rval = JsonbIteratorNext(val, &vval, false);
+-	rcont = JsonbIteratorNext(mContained, &vcontained, false);
++	rval = JsonIteratorNext(val, &vval, false);
++	rcont = JsonIteratorNext(mContained, &vcontained, false);
+ 
+ 	if (rval != rcont)
+ 	{
+@@ -1269,7 +1288,7 @@ JsonbDeepContains(JsonbIterator **val, JsonbIterator **mContained)
+ 			JsonbValue *lhsVal; /* lhsVal is from pair in lhs object */
+ 			JsonbValue	lhsValBuf;
+ 
+-			rcont = JsonbIteratorNext(mContained, &vcontained, false);
++			rcont = JsonIteratorNext(mContained, &vcontained, false);
+ 
+ 			/*
+ 			 * When we get through caller's rhs "is it contained within?"
+@@ -1283,11 +1302,10 @@ JsonbDeepContains(JsonbIterator **val, JsonbIterator **mContained)
+ 			Assert(vcontained.type == jbvString);
+ 
+ 			/* First, find value by key... */
+-			lhsVal =
+-				getKeyJsonValueFromContainer((*val)->container,
+-											 vcontained.val.string.val,
+-											 vcontained.val.string.len,
+-											 &lhsValBuf);
++			lhsVal = getKeyJsonValueFromContainer((*val)->container,
++												  vcontained.val.string.val,
++												  vcontained.val.string.len,
++												  &lhsValBuf);
+ 			if (!lhsVal)
+ 				return false;
+ 
+@@ -1295,7 +1313,7 @@ JsonbDeepContains(JsonbIterator **val, JsonbIterator **mContained)
+ 			 * ...at this stage it is apparent that there is at least a key
+ 			 * match for this rhs pair.
+ 			 */
+-			rcont = JsonbIteratorNext(mContained, &vcontained, true);
++			rcont = JsonIteratorNext(mContained, &vcontained, true);
+ 
+ 			Assert(rcont == WJB_VALUE);
+ 
+@@ -1315,14 +1333,14 @@ JsonbDeepContains(JsonbIterator **val, JsonbIterator **mContained)
+ 			else
+ 			{
+ 				/* Nested container value (object or array) */
+-				JsonbIterator *nestval,
++				JsonIterator *nestval,
+ 						   *nestContained;
+ 
+ 				Assert(lhsVal->type == jbvBinary);
+ 				Assert(vcontained.type == jbvBinary);
+ 
+-				nestval = JsonbIteratorInit(lhsVal->val.binary.data);
+-				nestContained = JsonbIteratorInit(vcontained.val.binary.data);
++				nestval = JsonIteratorInit(lhsVal->val.binary.data);
++				nestContained = JsonIteratorInit(vcontained.val.binary.data);
+ 
+ 				/*
+ 				 * Match "value" side of rhs datum object's pair recursively.
+@@ -1373,7 +1391,7 @@ JsonbDeepContains(JsonbIterator **val, JsonbIterator **mContained)
+ 		/* Work through rhs "is it contained within?" array */
+ 		for (;;)
+ 		{
+-			rcont = JsonbIteratorNext(mContained, &vcontained, true);
++			rcont = JsonIteratorNext(mContained, &vcontained, true);
+ 
+ 			/*
+ 			 * When we get through caller's rhs "is it contained within?"
+@@ -1410,7 +1428,7 @@ JsonbDeepContains(JsonbIterator **val, JsonbIterator **mContained)
+ 					for (i = 0; i < nLhsElems; i++)
+ 					{
+ 						/* Store all lhs elements in temp array */
+-						rcont = JsonbIteratorNext(val, &vval, true);
++						rcont = JsonIteratorNext(val, &vval, true);
+ 						Assert(rcont == WJB_ELEM);
+ 
+ 						if (vval.type == jbvBinary)
+@@ -1429,12 +1447,12 @@ JsonbDeepContains(JsonbIterator **val, JsonbIterator **mContained)
+ 				for (i = 0; i < nLhsElems; i++)
+ 				{
+ 					/* Nested container value (object or array) */
+-					JsonbIterator *nestval,
++					JsonIterator *nestval,
+ 							   *nestContained;
+ 					bool		contains;
+ 
+-					nestval = JsonbIteratorInit(lhsConts[i].val.binary.data);
+-					nestContained = JsonbIteratorInit(vcontained.val.binary.data);
++					nestval = JsonIteratorInit(lhsConts[i].val.binary.data);
++					nestContained = JsonIteratorInit(vcontained.val.binary.data);
+ 
+ 					contains = JsonbDeepContains(&nestval, &nestContained);
+ 
+@@ -1556,7 +1574,7 @@ JsonbHashScalarValueExtended(const JsonbValue *scalarVal, uint64 *hash,
+ /*
+  * Are two scalar JsonbValues of the same type a and b equal?
+  */
+-static bool
++bool
+ equalsJsonbScalarValue(const JsonbValue *aScalar, const JsonbValue *bScalar)
+ {
+ 	if (aScalar->type == bScalar->type)
+@@ -1700,18 +1718,22 @@ padBufferToInt(StringInfo buffer)
+ 	return padlen;
+ }
+ 
++void
++JsonbEncode(StringInfoData *buffer, const JsonbValue *val)
++{
++	JEntry	jentry;
++
++	convertJsonbValue(buffer, &jentry, val, 0);
++}
++
+ /*
+  * Given a JsonbValue, convert to Jsonb. The result is palloc'd.
+  */
+-static Jsonb *
+-convertToJsonb(const JsonbValue *val)
++static void *
++convertToJsonb(const JsonbValue *val, JsonValueEncoder encoder)
+ {
+-	StringInfoData buffer;
+-	JEntry		jentry;
+-	Jsonb	   *res;
+-
+-	/* Should not already have binary representation */
+-	Assert(val->type != jbvBinary);
++	StringInfoData	buffer;
++	void		   *res;
+ 
+ 	/* Allocate an output buffer. It will be enlarged as needed */
+ 	initStringInfo(&buffer);
+@@ -1719,7 +1741,7 @@ convertToJsonb(const JsonbValue *val)
+ 	/* Make room for the varlena header */
+ 	reserveFromBuffer(&buffer, VARHDRSZ);
+ 
+-	convertJsonbValue(&buffer, &jentry, val, 0);
++	(*encoder)(&buffer, val);
+ 
+ 	/*
+ 	 * Note: the JEntry of the root is discarded. Therefore the root
+@@ -1727,7 +1749,7 @@ convertToJsonb(const JsonbValue *val)
+ 	 * of value it is.
+ 	 */
+ 
+-	res = (Jsonb *) buffer.data;
++	res = (void *) buffer.data;
+ 
+ 	SET_VARSIZE(res, buffer.len);
+ 
+@@ -1766,6 +1788,8 @@ convertJsonbValue(StringInfo buffer, JEntry *header, const JsonbValue *val, int
+ 		convertJsonbArray(buffer, header, val, level);
+ 	else if (val->type == jbvObject)
+ 		convertJsonbObject(buffer, header, val, level);
++	else if (val->type == jbvBinary)
++		convertJsonbBinary(buffer, header, val, level);
+ 	else
+ 		elog(ERROR, "unknown type of jsonb container to convert");
+ }
+@@ -1780,6 +1804,8 @@ convertJsonbArray(StringInfo buffer, JEntry *pheader, const JsonbValue *val, int
+ 	uint32		header;
+ 	int			nElems = val->val.array.nElems;
+ 
++	Assert(nElems >= 0);
++
+ 	/* Remember where in the buffer this array starts. */
+ 	base_offset = buffer->len;
+ 
+@@ -1864,6 +1890,8 @@ convertJsonbObject(StringInfo buffer, JEntry *pheader, const JsonbValue *val, in
+ 	uint32		header;
+ 	int			nPairs = val->val.object.nPairs;
+ 
++	Assert(nPairs >= 0);
++
+ 	/* Remember where in the buffer this object starts. */
+ 	base_offset = buffer->len;
+ 
+@@ -2031,6 +2059,25 @@ convertJsonbScalar(StringInfo buffer, JEntry *jentry, const JsonbValue *scalarVa
+ 	}
+ }
+ 
++static void
++convertJsonbBinary(StringInfo buffer, JEntry *pheader, const JsonbValue *val,
++				   int level)
++{
++	JsonContainer *jc = val->val.binary.data;
++
++	Assert(val->type == jbvBinary);
++
++	if (jc->ops == &jsonbContainerOps && !JsonContainerIsScalar(jc))
++	{
++		int base_offset = buffer->len;
++		padBufferToInt(buffer);
++		appendToBuffer(buffer, jc->data, jc->len);
++		*pheader = JENTRY_ISCONTAINER | (buffer->len - base_offset);
++	}
++	else
++		convertJsonbValue(buffer, pheader, JsonValueUnpackBinary(val), level);
++}
++
+ /*
+  * Compare two jbvString JsonbValue values, a and b.
+  *
+@@ -2043,7 +2090,7 @@ convertJsonbScalar(StringInfo buffer, JEntry *jentry, const JsonbValue *scalarVa
+  * a and b are first sorted based on their length.  If a tie-breaker is
+  * required, only then do we consider string binary equality.
+  */
+-static int
++int
+ lengthCompareJsonbStringValue(const void *a, const void *b)
+ {
+ 	const JsonbValue *va = (const JsonbValue *) a;
+@@ -2062,7 +2109,7 @@ lengthCompareJsonbStringValue(const void *a, const void *b)
+  * This is also useful separately to implement binary search on
+  * JsonbContainers.
+  */
+-static int
++int
+ lengthCompareJsonbString(const char *val1, int len1, const char *val2, int len2)
+ {
+ 	if (len1 == len2)
+@@ -2112,6 +2159,7 @@ uniqueifyJsonbObject(JsonbValue *object, bool unique_keys, bool skip_nulls)
+ 	bool		hasNonUniq = false;
+ 
+ 	Assert(object->type == jbvObject);
++	Assert(object->val.object.nPairs >= 0);
+ 
+ 	if (object->val.object.nPairs > 1)
+ 		qsort_arg(object->val.object.pairs, object->val.object.nPairs, sizeof(JsonbPair),
+@@ -2154,3 +2202,35 @@ uniqueifyJsonbObject(JsonbValue *object, bool unique_keys, bool skip_nulls)
+ 		object->val.object.nPairs = res + 1 - object->val.object.pairs;
+ 	}
+ }
++
++
++static void
++jsonbInitContainer(JsonContainerData *jc, JsonbContainer *jbc, int len)
++{
++	jc->ops = &jsonbContainerOps;
++	jc->data = jbc;
++	jc->len = len;
++	jc->size = jbc->header & JB_CMASK;
++	jc->type = jbc->header & JB_FOBJECT ? jbvObject :
++			   jbc->header & JB_FSCALAR ? jbvArray | jbvScalar :
++										  jbvArray;
++}
++
++static void
++jsonbInit(JsonContainerData *jc, Datum value)
++{
++	Jsonb  *jb = (Jsonb *) DatumGetPointer(value);
++	jsonbInitContainer(jc, &jb->root, VARSIZE_ANY_EXHDR(jb));
++}
++
++JsonContainerOps
++jsonbContainerOps =
++{
++	jsonbInit,
++	JsonbIteratorInit,
++	jsonbFindKeyInObject,
++	jsonbFindValueInArray,
++	jsonbGetArrayElement,
++	NULL,
++	JsonbToCString,
++};
+diff --git a/src/backend/utils/adt/jsonbsubs.c b/src/backend/utils/adt/jsonbsubs.c
+index 16f135483a..d3200154fd 100644
+--- a/src/backend/utils/adt/jsonbsubs.c
++++ b/src/backend/utils/adt/jsonbsubs.c
+@@ -21,6 +21,7 @@
+ #include "parser/parse_coerce.h"
+ #include "parser/parse_expr.h"
+ #include "utils/jsonb.h"
++#include "utils/json_generic.h"
+ #include "utils/jsonfuncs.h"
+ #include "utils/builtins.h"
+ #include "utils/lsyscache.h"
+@@ -273,8 +274,8 @@ jsonb_subscript_assign(ExprState *state,
+ 	if (sbsrefstate->replacenull)
+ 		replacevalue.type = jbvNull;
+ 	else
+-		JsonbToJsonbValue(DatumGetJsonbP(sbsrefstate->replacevalue),
+-						  &replacevalue);
++		JsonToJsonValue(DatumGetJsonbP(sbsrefstate->replacevalue),
++						&replacevalue);
+ 
+ 	/*
+ 	 * In case if the input container is null, set up an empty jsonb and
+diff --git a/src/backend/utils/adt/jsonfuncs.c b/src/backend/utils/adt/jsonfuncs.c
+index 19cc894c53..567f341c83 100644
+--- a/src/backend/utils/adt/jsonfuncs.c
++++ b/src/backend/utils/adt/jsonfuncs.c
+@@ -31,6 +31,7 @@
+ #include "utils/hsearch.h"
+ #include "utils/json.h"
+ #include "utils/jsonb.h"
++#include "utils/json_generic.h"
+ #include "utils/jsonfuncs.h"
+ #include "utils/lsyscache.h"
+ #include "utils/memutils.h"
+@@ -826,7 +827,7 @@ jsonb_object_field(PG_FUNCTION_ARGS)
+ 	if (!JB_ROOT_IS_OBJECT(jb))
+ 		PG_RETURN_NULL();
+ 
+-	v = getKeyJsonValueFromContainer(JsonbRoot(jb),
++	v = getKeyJsonValueFromContainer(&jb->root,
+ 									 VARDATA_ANY(key),
+ 									 VARSIZE_ANY_EXHDR(key),
+ 									 &vbuf);
+@@ -864,7 +865,7 @@ jsonb_object_field_text(PG_FUNCTION_ARGS)
+ 	if (!JB_ROOT_IS_OBJECT(jb))
+ 		PG_RETURN_NULL();
+ 
+-	v = getKeyJsonValueFromContainer(JsonbRoot(jb),
++	v = getKeyJsonValueFromContainer(&jb->root,
+ 									 VARDATA_ANY(key),
+ 									 VARSIZE_ANY_EXHDR(key),
+ 									 &vbuf);
+@@ -1546,10 +1547,13 @@ jsonb_get_element(Jsonb *jb, Datum *path, int npath, bool *isnull, bool as_text)
+ 				uint32		nelements;
+ 
+ 				/* Container must be array, but make sure */
++
+ 				if (!JsonContainerIsArray(container))
+ 					elog(ERROR, "not a jsonb array");
+ 
+-				nelements = JsonContainerSize(container);
++				nelements = JsonContainerSize(container) >= 0 ?
++							JsonContainerSize(container) :
++							JsonGetArraySize(container);
+ 
+ 				if (lindex == INT_MIN || -lindex > nelements)
+ 				{
+@@ -2928,7 +2932,7 @@ populate_scalar(ScalarIOData *io, Oid typid, int32 typmod, JsValue *jsv)
+ 			 */
+ 			Jsonb	   *jsonb = JsonbValueToJsonb(jbv);
+ 
+-			str = JsonbToCString(NULL, JsonbRoot(jsonb), JsonbGetSize(jsonb));
++			str = JsonbToCString(NULL, &jsonb->root, -1);
+ 		}
+ 		else if (jbv->type == jbvString)	/* quotes are stripped */
+ 			str = pnstrdup(jbv->val.string.val, jbv->val.string.len);
+@@ -3487,8 +3491,8 @@ populate_record_worker(FunctionCallInfo fcinfo, const char *funcname,
+ 
+ 		/* fill binary jsonb value pointing to jb */
+ 		jbv.type = jbvBinary;
+-		jbv.val.binary.data = JsonbRoot(jb);
+-		jbv.val.binary.len = VARSIZE(jb) - VARHDRSZ;
++		jbv.val.binary.data = &jb->root;
++		jbv.val.binary.len = jb->root.len;
+ 	}
+ 
+ 	rettuple = populate_composite(&cache->c.io.composite, cache->argtype,
+@@ -4505,7 +4509,7 @@ jsonb_set(PG_FUNCTION_ARGS)
+ 	JsonbIterator *it;
+ 	JsonbParseState *st = NULL;
+ 
+-	JsonbToJsonbValue(newjsonb, &newval);
++	JsonToJsonValue(newjsonb, &newval);
+ 
+ 	if (ARR_NDIM(path) > 1)
+ 		ereport(ERROR,
+@@ -4664,7 +4668,7 @@ jsonb_insert(PG_FUNCTION_ARGS)
+ 	JsonbIterator *it;
+ 	JsonbParseState *st = NULL;
+ 
+-	JsonbToJsonbValue(newjsonb, &newval);
++	JsonToJsonValue(newjsonb, &newval);
+ 
+ 	if (ARR_NDIM(path) > 1)
+ 		ereport(ERROR,
+diff --git a/src/backend/utils/adt/jsonpath_exec.c b/src/backend/utils/adt/jsonpath_exec.c
+index 10c7e64aab..8c3f11533c 100644
+--- a/src/backend/utils/adt/jsonpath_exec.c
++++ b/src/backend/utils/adt/jsonpath_exec.c
+@@ -2049,7 +2049,7 @@ executeKeyValueMethod(JsonPathExecContext *cxt, JsonPathItem *jsp,
+ 
+ 	/* construct object id from its base object and offset inside that */
+ 	id = jb->type != jbvBinary ? 0 :
+-		(int64) ((char *) jbc - (char *) cxt->baseObject.jbc);
++		(int64) ((char *) jbc->data - (char *) cxt->baseObject.jbc->data);	/* FIXME */
+ 	id += (int64) cxt->baseObject.id * INT64CONST(10000000000);
+ 
+ 	idval.type = jbvNumeric;
+@@ -2647,7 +2647,7 @@ JsonbType(JsonbValue *jb)
+ 		else if (JsonContainerIsArray(jbc))
+ 			type = jbvArray;
+ 		else
+-			elog(ERROR, "invalid jsonb container type: 0x%08x", jbc->header);
++			elog(ERROR, "invalid jsonb container type");
+ 	}
+ 
+ 	return type;
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+new file mode 100644
+index 0000000000..c26ef77d43
+--- /dev/null
++++ b/src/include/utils/json_generic.h
+@@ -0,0 +1,309 @@
++/*-------------------------------------------------------------------------
++ *
++ * json_generic.h
++ *	  Declarations for generic json data type support.
++ *
++ * Copyright (c) 2014-2016, PostgreSQL Global Development Group
++ *
++ * src/include/utils/json_generic.h
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#ifndef UTILS_JSON_GENERIC_H
++#define UTILS_JSON_GENERIC_H
++
++#define JSON_GENERIC
++
++#include "postgres.h"
++#include "lib/stringinfo.h"
++#include "utils/jsonb.h"
++
++typedef JsonbPair JsonPair;
++typedef JsonbValue JsonValue;
++typedef JsonbIteratorToken JsonIteratorToken;
++
++typedef struct JsonContainerOps JsonContainerOps;
++
++typedef struct JsonContainerData
++{
++	JsonContainerOps   *ops;
++	void			   *data;
++	int					len;
++	int					size;
++	JsonbValueType		type;
++} JsonContainerData;
++
++typedef const JsonContainerData JsonContainer;
++
++typedef struct JsonIteratorData JsonIterator;
++
++typedef JsonIteratorToken (*JsonIteratorNextFunc)(JsonIterator **iterator,
++												  JsonValue *value,
++												  bool skipNested);
++
++struct JsonIteratorData
++{
++	JsonIterator		   *parent;
++	JsonContainer		   *container;
++	JsonIteratorNextFunc	next;
++};
++
++struct JsonContainerOps
++{
++	void			(*init)(JsonContainerData *jc, Datum value);
++	JsonIterator   *(*iteratorInit)(JsonContainer *jc);
++	JsonValue	   *(*findKeyInObject)(JsonContainer *object,
++									   const char *key, int len,
++									   JsonValue *res);
++	JsonValue	   *(*findValueInArray)(JsonContainer *array,
++										const JsonValue *value);
++	JsonValue	   *(*getArrayElement)(JsonContainer *array, uint32 index);
++	uint32			(*getArraySize)(JsonContainer *array);
++	char		   *(*toString)(StringInfo out, JsonContainer *jc,
++								int estimated_len);
++};
++
++typedef struct CompressedObject
++{
++	Datum		value;
++	bool		freeValue;
++	bool		isTemporary;
++} CompressedObject;
++
++typedef struct Json
++{
++	CompressedObject obj;
++	JsonContainerData root;
++	bool		is_json;		/* json or jsonb */
++} Json;
++
++
++#ifndef JSONXOID
++# define JSONXOID JSONBOID
++#endif
++
++#ifndef JsonxContainerOps
++# define JsonxContainerOps			(&jsonbContainerOps)
++#endif
++
++#define JsonFlattenToJsonbDatum(json) \
++		PointerGetDatum(JsonFlatten(json, JsonbEncode, &jsonbContainerOps))
++
++#undef JsonbPGetDatum
++#define JsonbPGetDatum(json)		JsonFlattenToJsonbDatum(json)
++
++#ifndef JsonxPGetDatum
++# define JsonxPGetDatum(json)		JsonbPGetDatum(json)
++#endif
++
++#define JsonGetDatum(json)			JsonxPGetDatum(json)
++
++#undef DatumGetJsonbP
++#define DatumGetJsonbP(datum)		DatumGetJson(datum, &jsonbContainerOps)
++#define DatumGetJsontP(datum)		DatumGetJson(datum, &jsontContainerOps)
++#define DatumGetJsonxP(datum)		DatumGetJson(datum, JsonxContainerOps)
++
++#undef DatumGetJsonbPCopy
++#define DatumGetJsonbPCopy(datum)	DatumGetJsonbP(PointerGetDatum(PG_DETOAST_DATUM_COPY(datum)))
++#define DatumGetJsontPCopy(datum)	DatumGetJsontP(PointerGetDatum(PG_DETOAST_DATUM_COPY(datum)))
++#define DatumGetJsonxPCopy(datum)	DatumGetJsonxP(PointerGetDatum(PG_DETOAST_DATUM_COPY(datum)))
++
++#undef PG_RETURN_JSONB_P
++#define PG_RETURN_JSONB_P(x)		PG_RETURN_DATUM(JsonGetDatum(x))
++
++#undef	PG_GETARG_JSONB_P
++#define PG_GETARG_JSONB_P(n)		DatumGetJsonxP(PG_GETARG_DATUM(n))
++
++#define PG_GETARG_JSONT_P(n)		DatumGetJsontP(PG_GETARG_DATUM(n))
++
++#undef	PG_GETARG_JSONB_P_COPY
++#define PG_GETARG_JSONB_P_COPY(x)	DatumGetJsonxPCopy(PG_GETARG_DATUM(x))
++
++#define JsonRoot(json)				(&(json)->root)
++#define JsonGetSize(json)			(JsonRoot(json)->len)
++#undef JsonbRoot
++#undef JsonbGetSize
++#define JsonbRoot(json)				JsonRoot(json)
++#define JsonbGetSize(json)			JsonGetSize(json)
++
++#define JsonContainerIsArray(c)		(((c)->type & ~jbvScalar) == jbvArray)
++#define JsonContainerIsScalar(c)	((c)->type == (jbvArray | jbvScalar))
++#define JsonContainerIsObject(c)	((c)->type == jbvObject)
++#define JsonContainerSize(c)		((c)->size)
++#define JsonContainerIsEmpty(c)		((c)->size == 0)
++
++#define JsonValueIsScalar(jsval)	IsAJsonbScalar(jsval)
++
++#ifdef JSONB_UTIL_C
++#define JsonbValueToJsonb JsonValueToJsonb
++#else
++#define Jsonb Json
++#define JsonbIterator JsonIterator
++#define JsonbContainer JsonContainer
++#define JsonbIteratorInit JsonIteratorInit
++#define JsonbIteratorNext JsonIteratorNext
++#define JsonbValueToJsonb JsonValueToJson
++
++#undef JB_ROOT_COUNT
++#undef JB_ROOT_IS_SCALAR
++#undef JB_ROOT_IS_OBJECT
++#undef JB_ROOT_IS_ARRAY
++#define JB_ROOT_COUNT(json)		JsonContainerSize(JsonRoot(json))
++#define JB_ROOT_IS_SCALAR(json)	JsonContainerIsScalar(JsonRoot(json))
++#define JB_ROOT_IS_OBJECT(json)	JsonContainerIsObject(JsonRoot(json))
++#define JB_ROOT_IS_ARRAY(json)	JsonContainerIsArray(JsonRoot(json))
++#endif
++
++#define JsonOp(op, jscontainer) \
++		(*(jscontainer)->ops->op)
++
++#define JsonOp0(op, jscontainer) \
++		JsonOp(op, jscontainer)(jscontainer)
++
++#define JsonOp1(op, jscontainer, arg) \
++		JsonOp(op, jscontainer)(jscontainer, arg)
++
++#define JsonOp2(op, jscontainer, arg1, arg2) \
++		JsonOp(op, jscontainer)(jscontainer, arg1, arg2)
++
++#define JsonOp3(op, jscontainer, arg1, arg2, arg3) \
++		JsonOp(op, jscontainer)(jscontainer, arg1, arg2, arg3)
++
++#define JsonIteratorInit(jscontainer) \
++		JsonOp0(iteratorInit, jscontainer)
++
++#define JsonFindValueInArray(jscontainer, key) \
++		JsonOp1(findValueInArray, jscontainer, key)
++
++#define JsonFindKeyInObject(jscontainer, key, len, res) \
++		JsonOp3(findKeyInObject, jscontainer, key, len, res)
++
++#define JsonGetArrayElement(jscontainer, index) \
++		JsonOp1(getArrayElement, jscontainer, index)
++
++#define JsonGetArraySize(json) \
++		JsonOp0(getArraySize, json)
++
++static inline JsonIteratorToken
++JsonIteratorNext(JsonIterator **it, JsonValue *val, bool skipNested)
++{
++	JsonIteratorToken tok;
++
++	if (!*it)
++		return WJB_DONE;
++
++	do
++		tok = (*it)->next(it, val, skipNested);
++	while (tok == WJB_RECURSE);
++
++	return tok;
++}
++
++#define getIthJsonbValueFromContainer	JsonGetArrayElement
++#define findJsonbValueFromContainer		JsonFindValueInContainer
++#define findJsonbValueFromContainerLen	JsonFindValueInContainerLen
++#define getKeyJsonValueFromContainer	JsonFindKeyInObject
++#define compareJsonbContainers			JsonCompareContainers
++#define equalsJsonbScalarValue			JsonValueScalarEquals
++
++extern Json *DatumGetJson(Datum value, JsonContainerOps *ops);
++
++extern JsonValue *JsonFindValueInContainer(JsonContainer *json, uint32 flags,
++										   JsonValue *key);
++
++static inline JsonValue *
++JsonFindValueInContainerLen(JsonContainer *json, uint32 flags,
++							const char *key, uint32 keylen)
++{
++	JsonValue	k;
++
++	k.type = jbvString;
++	k.val.string.val = key;
++	k.val.string.len = keylen;
++
++	return JsonFindValueInContainer(json, flags, &k);
++}
++
++static inline JsonIterator *
++JsonIteratorFreeAndGetParent(JsonIterator *it)
++{
++	JsonIterator *parent = it->parent;
++	pfree(it);
++	return parent;
++}
++
++static inline void
++JsonIteratorFree(JsonIterator *it)
++{
++	while (it)
++		it = JsonIteratorFreeAndGetParent(it);
++}
++
++extern Json *JsonValueToJson(JsonValue *val);
++extern JsonValue *JsonToJsonValue(Json *json, JsonValue *jv);
++extern JsonValue *JsonValueUnpackBinary(const JsonValue *jbv);
++extern JsonContainer *JsonValueToContainer(const JsonValue *val);
++
++extern Jsonb *JsonbMakeEmptyArray(void);
++extern Jsonb *JsonbMakeEmptyObject(void);
++extern char *JsonbUnquote(Jsonb *jb);
++extern bool JsonbExtractScalar(JsonbContainer *jbc, JsonbValue *res);
++extern const char *JsonbTypeName(JsonbValue *jb);
++
++extern int JsonCompareContainers(JsonContainer *a, JsonContainer *b);
++
++extern bool JsonbDeepContains(JsonIterator **val, JsonIterator **mContained);
++
++extern JsonValue *JsonContainerExtractKeys(JsonContainer *jsc);
++
++/* jsonb.c support functions */
++extern JsonValue *JsonValueFromCString(char *json, int len, bool unique_keys);
++
++
++extern char *JsonbToCString(StringInfo out, JsonContainer *in,
++			   int estimated_len);
++extern char *JsonbToCStringIndent(StringInfo out, JsonContainer *in,
++					 int estimated_len);
++
++#define JsonToCString(jc)	JsonToCStringExt(NULL, jc, (jc)->len)
++
++#define JsonToCStringExt(out, in, estimated_len) \
++	((*(in)->ops->toString)(out, in, estimated_len))
++
++extern JsonValue   *jsonFindKeyInObject(JsonContainer *obj, const char *key, int len);
++extern JsonValue   *jsonFindLastKeyInObject(JsonContainer *obj, const char *key, int len);
++extern JsonValue   *jsonFindValueInArray(JsonContainer *array, const JsonValue *elem);
++extern uint32		jsonGetArraySize(JsonContainer *array);
++extern JsonValue   *jsonGetArrayElement(JsonContainer *array, uint32 index);
++
++extern bool JsonValueScalarEquals(const JsonValue *aScalar,
++								  const JsonValue *bScalar);
++
++typedef void (*JsonValueEncoder)(StringInfo, const JsonValue *);
++
++extern void *JsonContainerFlatten(JsonContainer *jc, JsonValueEncoder encoder,
++								  JsonContainerOps *ops, const JsonValue *binary);
++
++extern void *JsonValueFlatten(const JsonValue *val, JsonValueEncoder encoder,
++							  JsonContainerOps *ops);
++
++static inline void *
++JsonFlatten(Json *json, JsonValueEncoder encoder, JsonContainerOps *ops)
++{
++	return JsonContainerFlatten(JsonRoot(json), encoder, ops, NULL);
++}
++
++extern void JsonbEncode(StringInfo, const JsonValue *);
++
++#define JsonValueToJsonb(val) \
++		JsonValueFlatten(val, JsonbEncode, &jsonbContainerOps)
++
++extern int lengthCompareJsonbStringValue(const void *a, const void *b);
++extern int lengthCompareJsonbString(const char *val1, int len1,
++									const char *val2, int len2);
++
++extern JsonContainerOps jsonbContainerOps;
++extern JsonContainerOps jsontContainerOps;
++
++#endif /* UTILS_JSON_GENERIC_H */
+diff --git a/src/include/utils/jsonb.h b/src/include/utils/jsonb.h
+index b4075c6230..2e16d5286d 100644
+--- a/src/include/utils/jsonb.h
++++ b/src/include/utils/jsonb.h
+@@ -26,7 +26,8 @@ typedef enum
+ 	WJB_BEGIN_ARRAY,
+ 	WJB_END_ARRAY,
+ 	WJB_BEGIN_OBJECT,
+-	WJB_END_OBJECT
++	WJB_END_OBJECT,
++	WJB_RECURSE
+ } JsonbIteratorToken;
+ 
+ /* Strategy numbers for GIN index opclasses */
+@@ -146,6 +147,7 @@ typedef struct JsonbValue JsonbValue;
+  */
+ typedef uint32 JEntry;
+ 
++#ifdef JSONB_UTIL_C
+ #define JENTRY_OFFLENMASK		0x0FFFFFFF
+ #define JENTRY_TYPEMASK			0x70000000
+ #define JENTRY_HAS_OFF			0x80000000
+@@ -187,6 +189,7 @@ typedef uint32 JEntry;
+  * without breaking on-disk compatibility.
+  */
+ #define JB_OFFSET_STRIDE		32
++#endif
+ 
+ /*
+  * A jsonb array or object node, within a Jsonb Datum.
+@@ -213,12 +216,6 @@ typedef struct JsonbContainer
+ #define JB_FOBJECT				0x20000000
+ #define JB_FARRAY				0x40000000
+ 
+-/* convenience macros for accessing a JsonbContainer struct */
+-#define JsonContainerSize(jc)		((jc)->header & JB_CMASK)
+-#define JsonContainerIsScalar(jc)	(((jc)->header & JB_FSCALAR) != 0)
+-#define JsonContainerIsObject(jc)	(((jc)->header & JB_FOBJECT) != 0)
+-#define JsonContainerIsArray(jc)	(((jc)->header & JB_FARRAY) != 0)
+-
+ /* The top-level on-disk format for a jsonb datum. */
+ typedef struct
+ {
+@@ -226,11 +223,14 @@ typedef struct
+ 	JsonbContainer root;
+ } Jsonb;
+ 
++#ifdef JSONB_UTIL_C
+ /* convenience macros for accessing the root container in a Jsonb datum */
++#define JB_HEADER(jbp_)			(((JsonbContainer *) VARDATA(jbp_))->header)
+ #define JB_ROOT_COUNT(jbp_)		(*(uint32 *) VARDATA(jbp_) & JB_CMASK)
+ #define JB_ROOT_IS_SCALAR(jbp_) ((*(uint32 *) VARDATA(jbp_) & JB_FSCALAR) != 0)
+ #define JB_ROOT_IS_OBJECT(jbp_) ((*(uint32 *) VARDATA(jbp_) & JB_FOBJECT) != 0)
+ #define JB_ROOT_IS_ARRAY(jbp_)	((*(uint32 *) VARDATA(jbp_) & JB_FARRAY) != 0)
++#endif
+ 
+ 
+ typedef enum jbvType
+@@ -253,6 +253,7 @@ typedef enum jbvType
+ 	 * into JSON strings when outputted to json/jsonb.
+ 	 */
+ 	jbvDatetime = 0x20,
++	jbvScalar = 0x100
+ } JsonbValueType;
+ 
+ /*
+@@ -272,7 +273,7 @@ struct JsonbValue
+ 		struct
+ 		{
+ 			int			len;
+-			char	   *val;	/* Not necessarily null-terminated */
++			const char  *val;	/* Not necessarily null-terminated */
+ 		}			string;		/* String primitive type */
+ 
+ 		struct
+@@ -290,8 +291,8 @@ struct JsonbValue
+ 
+ 		struct
+ 		{
+-			int			len;
+-			JsonbContainer *data;
++			int			len; /* FIXME remove */
++			const struct JsonContainerData *data;
+ 		}			binary;		/* Array or object, in on-disk format */
+ 
+ 		struct
+@@ -366,51 +367,34 @@ extern int	compareJsonbContainers(JsonbContainer *a, JsonbContainer *b);
+ extern JsonbValue *findJsonbValueFromContainer(const JsonbContainer *sheader,
+ 											   uint32 flags,
+ 											   JsonbValue *key);
+-extern JsonbValue *getKeyJsonValueFromContainer(const JsonbContainer *container,
+-												const char *keyVal, int keyLen,
+-												JsonbValue *res);
+-extern JsonbValue *getIthJsonbValueFromContainer(const JsonbContainer *sheader,
+-												 uint32 i);
+ extern JsonbValue *pushJsonbValue(JsonbParseState **pstate,
+-								  JsonbIteratorToken seq, 
++								  JsonbIteratorToken seq,
+ 								  const JsonbValue *jbval);
++extern JsonbValue *pushJsonbValueScalar(JsonbParseState **pstate,
++										JsonbIteratorToken seq,
++										const JsonbValue *scalarVal);
+ extern JsonbValue *pushScalarJsonbValue(JsonbParseState **pstate,
+ 										const JsonbValue *jbval, bool isKey);
+ extern JsonbParseState *JsonbParseStateClone(JsonbParseState *state);
+ extern void JsonbParseStateSetUniqueKeys(JsonbParseState *state, bool unique_keys);
+ extern void JsonbParseStateSetSkipNulls(JsonbParseState *state, bool skip_nulls);
+-extern JsonbIterator *JsonbIteratorInit(JsonbContainer *container);
+-extern JsonbIteratorToken JsonbIteratorNext(JsonbIterator **it, JsonbValue *val,
++typedef struct JsonIteratorData JsonIterator;
++extern JsonbIteratorToken JsonbIteratorNext(JsonIterator **it, JsonbValue *val,
+ 											bool skipNested);
+-extern void JsonbToJsonbValue(Jsonb *jsonb, JsonbValue *val);
+ extern Jsonb *JsonbValueToJsonb(JsonbValue *val);
+-extern bool JsonbDeepContains(JsonbIterator **val,
+-							  JsonbIterator **mContained);
+ extern void JsonbHashScalarValue(const JsonbValue *scalarVal, uint32 *hash);
+ extern void JsonbHashScalarValueExtended(const JsonbValue *scalarVal,
+ 										 uint64 *hash, uint64 seed);
+ 
+ extern int reserveFromBuffer(StringInfo buffer, int len);
+ extern void appendToBuffer(StringInfo buffer, const char *data, int len);
+-/* jsonb.c support functions */
+-extern Datum jsonb_from_text(text *js, bool unique_keys);
+-extern char *JsonbToCString(StringInfo out, JsonbContainer *in,
+-							int estimated_len);
+-extern char *JsonbToCStringIndent(StringInfo out, JsonbContainer *in,
+-								  int estimated_len);
+-extern Jsonb *JsonbMakeEmptyArray(void);
+-extern Jsonb *JsonbMakeEmptyObject(void);
+-extern char *JsonbUnquote(Jsonb *jb);
+-extern bool JsonbExtractScalar(JsonbContainer *jbc, JsonbValue *res);
+-extern const char *JsonbTypeName(JsonbValue *jb);
+-
+-extern Datum jsonb_set_element(Jsonb *jb, Datum *path, int path_len,
+-							   JsonbValue *newval);
+-extern Datum jsonb_get_element(Jsonb *jb, Datum *path, int npath,
+-							   bool *isnull, bool as_text);
++
++Datum jsonb_from_text(text *js, bool unique_keys);
++
+ extern bool to_jsonb_is_immutable(Oid typoid);
+ extern void jsonb_categorize_type(Oid typoid, JsonbTypeCategory *tcategory,
+ 								  Oid *outfuncoid);
++
+ extern Datum to_jsonb_worker(Datum val, JsonbTypeCategory tcategory,
+ 							 Oid outfuncoid);
+ extern Datum jsonb_build_object_worker(int nargs, Datum *args, bool *nulls,
+diff --git a/src/include/utils/jsonfuncs.h b/src/include/utils/jsonfuncs.h
+index 62dc3d88a4..bafb298540 100644
+--- a/src/include/utils/jsonfuncs.h
++++ b/src/include/utils/jsonfuncs.h
+@@ -16,6 +16,7 @@
+ 
+ #include "common/jsonapi.h"
+ #include "utils/jsonb.h"
++#include "utils/json_generic.h"
+ 
+ /*
+  * Flag types for iterate_json(b)_values to specify what elements from a
+@@ -31,10 +32,10 @@ typedef enum JsonToIndex
+ } JsonToIndex;
+ 
+ /* an action that will be applied to each value in iterate_json(b)_values functions */
+-typedef void (*JsonIterateStringValuesAction) (void *state, char *elem_value, int elem_len);
++typedef void (*JsonIterateStringValuesAction) (void *state, const char *elem_value, int elem_len);
+ 
+ /* an action that will be applied to each value in transform_json(b)_values functions */
+-typedef text *(*JsonTransformStringValuesAction) (void *state, char *elem_value, int elem_len);
++typedef text *(*JsonTransformStringValuesAction) (void *state, const char *elem_value, int elem_len);
+ 
+ /* build a JsonLexContext from a text datum */
+ extern JsonLexContext *makeJsonLexContext(text *json, bool need_escapes);
+@@ -62,4 +63,9 @@ extern Datum json_populate_type(Datum json_val, Oid json_type,
+ 								Oid typid, int32 typmod,
+ 								void **cache, MemoryContext mcxt, bool *isnull);
+ 
++extern Datum jsonb_set_element(Jsonb *jb, Datum *path, int path_len,
++							   JsonbValue *newval);
++extern Datum jsonb_get_element(Jsonb *jb, Datum *path, int npath,
++							   bool *isnull, bool as_text);
++
+ #endif
+diff --git a/src/include/utils/jsonpath.h b/src/include/utils/jsonpath.h
+index 8e79b8dc9f..9cf2ace442 100644
+--- a/src/include/utils/jsonpath.h
++++ b/src/include/utils/jsonpath.h
+@@ -20,6 +20,7 @@
+ #include "nodes/primnodes.h"
+ #include "utils/jsonb.h"
+ #include "utils/jsonfuncs.h"
++#include "utils/json_generic.h"
+ 
+ typedef struct
+ {
+-- 
+2.43.0
+

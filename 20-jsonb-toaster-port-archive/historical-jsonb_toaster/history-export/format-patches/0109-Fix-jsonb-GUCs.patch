@@ -1,0 +1,43 @@
+From b210613b38d9ca47d4e52ad5fa61f128f3789ab6 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Tue, 31 May 2022 00:58:29 +0300
+Subject: [PATCH 109/127] Fix jsonb GUCs
+
+---
+ src/backend/utils/misc/guc.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/backend/utils/misc/guc.c b/src/backend/utils/misc/guc.c
+index 9a3aadfed3..110b4295d3 100644
+--- a/src/backend/utils/misc/guc.c
++++ b/src/backend/utils/misc/guc.c
+@@ -2186,6 +2186,8 @@ static struct config_bool ConfigureNamesBool[] =
+ 	{
+ 		{"jsonb_sort_field_values", PGC_USERSET, DEVELOPER_OPTIONS,
+ 			gettext_noop("Use special binary jsonb format for objects when their field values sorted by length."),
++			NULL,
++			GUC_NOT_IN_SAMPLE
+ 		},
+ 		&jsonb_sort_field_values,
+ 		true,
+@@ -2195,6 +2197,8 @@ static struct config_bool ConfigureNamesBool[] =
+ 	{
+ 		{"jsonb_partial_decompression", PGC_USERSET, DEVELOPER_OPTIONS,
+ 			gettext_noop("Use partial pglz decompression for jsonb."),
++			NULL,
++			GUC_NOT_IN_SAMPLE
+ 		},
+ 		&jsonb_partial_decompression,
+ 		true,
+@@ -2204,6 +2208,8 @@ static struct config_bool ConfigureNamesBool[] =
+ 	{
+ 		{"jsonb_partial_detoast", PGC_USERSET, DEVELOPER_OPTIONS,
+ 			gettext_noop("Use partial deTOASTing for jsonb."),
++			NULL,
++			GUC_NOT_IN_SAMPLE
+ 		},
+ 		&jsonb_partial_detoast,
+ 		true,
+-- 
+2.43.0
+

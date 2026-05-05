@@ -1,0 +1,87 @@
+From 093265838b753d3d147940d64941292ca1c83de4 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Wed, 23 Dec 2020 15:23:26 +0000
+Subject: [PATCH 066/127] Add GUC jsonb_partial_decompression
+
+---
+ src/backend/utils/adt/jsonb_util.c |  9 +++++++--
+ src/backend/utils/misc/guc.c       | 10 ++++++++++
+ src/include/utils/jsonb.h          |  2 ++
+ 3 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 933f1a0d40..6e1b9f3fb5 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -134,6 +134,7 @@ static JsonbValue *fillCompressedJsonbValue(CompressedJsonb *cjb,
+ 											uint32 offset, JsonValue *result);
+ static JsonbContainer *jsonbzDecompress(JsonContainer *jc);
+ 
++bool jsonb_partial_decompression = true;	/*GUC */
+ 
+ JsonValue *
+ JsonValueUnpackBinary(const JsonValue *jbv)
+@@ -2654,7 +2655,8 @@ jsonbzIteratorInit(JsonContainer *jc)
+ 	Jsonb	   *jb = (Jsonb *) cjb->datum->data;
+ 	JsonbContainerHeader *jbc = (JsonbContainerHeader *)((char *) jb + cjb->offset);
+ 
+-	//CompressedDatumDecompressAll(cjb->datum);
++	if (!jsonb_partial_decompression)
++		CompressedDatumDecompressAll(cjb->datum);
+ 
+ 	return jsonbIteratorInitExt(jc, jbc, cjb);
+ }
+@@ -2669,7 +2671,10 @@ jsonbzInit(JsonContainerData *jc, Datum value)
+ 	cjb->offset = offsetof(Jsonb, root);
+ 
+ 	CompressedDatumInit(cd, value);
+-	CompressedDatumDecompress(cd, 256);
++	if (!jsonb_partial_decompression)
++		CompressedDatumDecompressAll(cd);
++	else
++		CompressedDatumDecompress(cd, 256);
+ 
+ 	jsonbzInitContainer(jc, cjb, VARSIZE_ANY_EXHDR(cd->data)); // cd->total_len - VARHDRSZ
+ }
+diff --git a/src/backend/utils/misc/guc.c b/src/backend/utils/misc/guc.c
+index af4a1c3068..1a41f66fff 100644
+--- a/src/backend/utils/misc/guc.c
++++ b/src/backend/utils/misc/guc.c
+@@ -101,6 +101,7 @@
+ #include "utils/bytea.h"
+ #include "utils/float.h"
+ #include "utils/guc_tables.h"
++#include "utils/jsonb.h"
+ #include "utils/memutils.h"
+ #include "utils/pg_locale.h"
+ #include "utils/pg_lsn.h"
+@@ -2182,6 +2183,15 @@ static struct config_bool ConfigureNamesBool[] =
+ 		NULL, NULL, NULL
+ 	},
+ 
++	{
++		{"jsonb_partial_decompression", PGC_USERSET, DEVELOPER_OPTIONS,
++			gettext_noop("Use partial pglz decompression for jsonb."),
++		},
++		&jsonb_partial_decompression,
++		true,
++		NULL, NULL, NULL
++	},
++
+ 	/* End-of-list marker */
+ 	{
+ 		{NULL, 0, 0, NULL, NULL}, NULL, false, NULL, NULL, NULL
+diff --git a/src/include/utils/jsonb.h b/src/include/utils/jsonb.h
+index 77291d32c3..f0c2c5c594 100644
+--- a/src/include/utils/jsonb.h
++++ b/src/include/utils/jsonb.h
+@@ -250,4 +250,6 @@ extern Datum jsonb_build_object_worker(int nargs, Datum *args, bool *nulls,
+ extern Datum jsonb_build_array_worker(int nargs, Datum *args, bool *nulls,
+ 									  Oid *types, bool absent_on_null);
+ 
++extern bool jsonb_partial_decompression;	/* GUC */
++
+ #endif							/* __JSONB_H__ */
+-- 
+2.43.0
+

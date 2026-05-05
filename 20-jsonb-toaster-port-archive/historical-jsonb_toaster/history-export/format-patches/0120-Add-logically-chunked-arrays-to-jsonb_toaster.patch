@@ -1,0 +1,440 @@
+From da29fc68801ff4a94d14fbe967ce4931c3983786 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Thu, 7 Jul 2022 22:17:27 +0300
+Subject: [PATCH 120/127] Add logically chunked arrays to jsonb_toaster
+
+---
+ contrib/jsonb_toaster/Makefile                |   3 +-
+ .../jsonb_toaster/expected/jsonb_toaster.out  | 256 ++++++++++++++++++
+ contrib/jsonb_toaster/jsonb_toast_internals.c |   9 +-
+ contrib/jsonb_toaster/jsonb_toaster.h         |  32 +++
+ contrib/jsonb_toaster/sql/jsonb_toaster.sql   |  46 ++++
+ 5 files changed, 343 insertions(+), 3 deletions(-)
+
+diff --git a/contrib/jsonb_toaster/Makefile b/contrib/jsonb_toaster/Makefile
+index 8c2016ee19..8832daed0b 100644
+--- a/contrib/jsonb_toaster/Makefile
++++ b/contrib/jsonb_toaster/Makefile
+@@ -4,7 +4,8 @@ MODULE_big = jsonb_toaster
+ OBJS = \
+ 	$(WIN32RES) \
+ 	jsonb_toaster.o \
+-	jsonb_toast_internals.o
++	jsonb_toast_internals.o \
++	jsonb_toast_array.o
+ 
+ EXTENSION = jsonb_toaster
+ DATA = jsonb_toaster--1.0.sql
+diff --git a/contrib/jsonb_toaster/expected/jsonb_toaster.out b/contrib/jsonb_toaster/expected/jsonb_toaster.out
+index 1eb1d9c634..2e8db151b6 100644
+--- a/contrib/jsonb_toaster/expected/jsonb_toaster.out
++++ b/contrib/jsonb_toaster/expected/jsonb_toaster.out
+@@ -345,3 +345,259 @@ select id, js->'c'->0->>'a' from test_jsonbz_arr order by id;
+  19 | eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+ (20 rows)
+ 
++create table test_jsonxa_arr (id int, js jsonb toaster jsonb_toaster);
++insert into test_jsonxa_arr
++select i, (select jsonb_agg(j) from generate_series(1, (2 ^ i)::int) j)
++from generate_series(7, 20) i;
++select id, pg_column_size(js) from test_jsonxa_arr order by id;
++ id | pg_column_size 
++----+----------------
++  7 |           1544
++  8 |            894
++  9 |           1760
++ 10 |            108
++ 11 |            168
++ 12 |            288
++ 13 |            538
++ 14 |           1168
++ 15 |         111051
++ 16 |         222124
++ 17 |         444295
++ 18 |         888615
++ 19 |        1777262
++ 20 |        3554747
++(14 rows)
++
++select id, (select count(*) from jsonb_array_elements(js)) from test_jsonxa_arr order by id;
++ id |  count  
++----+---------
++  7 |     128
++  8 |     256
++  9 |     512
++ 10 |    1024
++ 11 |    2048
++ 12 |    4096
++ 13 |    8192
++ 14 |   16384
++ 15 |   32768
++ 16 |   65536
++ 17 |  131072
++ 18 |  262144
++ 19 |  524288
++ 20 | 1048576
++(14 rows)
++
++select id, js -> 100 from test_jsonxa_arr order by id;
++ id | ?column? 
++----+----------
++  7 | 101
++  8 | 101
++  9 | 101
++ 10 | 101
++ 11 | 101
++ 12 | 101
++ 13 | 101
++ 14 | 101
++ 15 | 101
++ 16 | 101
++ 17 | 101
++ 18 | 101
++ 19 | 101
++ 20 | 101
++(14 rows)
++
++select id, js -> 200 from test_jsonxa_arr order by id;
++ id | ?column? 
++----+----------
++  7 | 
++  8 | 201
++  9 | 201
++ 10 | 201
++ 11 | 201
++ 12 | 201
++ 13 | 201
++ 14 | 201
++ 15 | 201
++ 16 | 201
++ 17 | 201
++ 18 | 201
++ 19 | 201
++ 20 | 201
++(14 rows)
++
++select id, js -> (jsonb_array_length(js) - 1) from test_jsonxa_arr order by id;
++ id | ?column? 
++----+----------
++  7 | 128
++  8 | 256
++  9 | 512
++ 10 | 1024
++ 11 | 2048
++ 12 | 4096
++ 13 | 8192
++ 14 | 16384
++ 15 | 32768
++ 16 | 65536
++ 17 | 131072
++ 18 | 262144
++ 19 | 524288
++ 20 | 1048576
++(14 rows)
++
++select id, json_query(js, '$[0 to 10]' with wrapper) from test_jsonxa_arr order by id;
++ id |             json_query              
++----+-------------------------------------
++  7 | [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
++  8 | [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
++  9 | [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
++ 10 | [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
++ 11 | [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
++ 12 | [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
++ 13 | [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
++ 14 | [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
++ 15 | [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
++ 16 | [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
++ 17 | [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
++ 18 | [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
++ 19 | [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
++ 20 | [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
++(14 rows)
++
++update test_jsonxa_arr set js = jsonb_set(js, '{0}', '0');
++select id, (select count(*) from jsonb_array_elements(js)) from test_jsonxa_arr order by id;
++ id |  count  
++----+---------
++  7 |     128
++  8 |     256
++  9 |     512
++ 10 |    1024
++ 11 |    2048
++ 12 |    4096
++ 13 |    8192
++ 14 |   16384
++ 15 |   32768
++ 16 |   65536
++ 17 |  131072
++ 18 |  262144
++ 19 |  524288
++ 20 | 1048576
++(14 rows)
++
++select id, js -> 0 from test_jsonxa_arr order by id;
++ id | ?column? 
++----+----------
++  7 | 0
++  8 | 0
++  9 | 0
++ 10 | 0
++ 11 | 0
++ 12 | 0
++ 13 | 0
++ 14 | 0
++ 15 | 0
++ 16 | 0
++ 17 | 0
++ 18 | 0
++ 19 | 0
++ 20 | 0
++(14 rows)
++
++select id, js -> 100 from test_jsonxa_arr order by id;
++ id | ?column? 
++----+----------
++  7 | 101
++  8 | 101
++  9 | 101
++ 10 | 101
++ 11 | 101
++ 12 | 101
++ 13 | 101
++ 14 | 101
++ 15 | 101
++ 16 | 101
++ 17 | 101
++ 18 | 101
++ 19 | 101
++ 20 | 101
++(14 rows)
++
++update test_jsonxa_arr set js = json_modify(js, set '$[0 to 3]' = '0');
++select id, json_query(js, '$[0 to 10]' with wrapper) from test_jsonxa_arr order by id;
++ id |                 json_query                  
++----+---------------------------------------------
++  7 | ["0", "0", "0", "0", 5, 6, 7, 8, 9, 10, 11]
++  8 | ["0", "0", "0", "0", 5, 6, 7, 8, 9, 10, 11]
++  9 | ["0", "0", "0", "0", 5, 6, 7, 8, 9, 10, 11]
++ 10 | ["0", "0", "0", "0", 5, 6, 7, 8, 9, 10, 11]
++ 11 | ["0", "0", "0", "0", 5, 6, 7, 8, 9, 10, 11]
++ 12 | ["0", "0", "0", "0", 5, 6, 7, 8, 9, 10, 11]
++ 13 | ["0", "0", "0", "0", 5, 6, 7, 8, 9, 10, 11]
++ 14 | ["0", "0", "0", "0", 5, 6, 7, 8, 9, 10, 11]
++ 15 | ["0", "0", "0", "0", 5, 6, 7, 8, 9, 10, 11]
++ 16 | ["0", "0", "0", "0", 5, 6, 7, 8, 9, 10, 11]
++ 17 | ["0", "0", "0", "0", 5, 6, 7, 8, 9, 10, 11]
++ 18 | ["0", "0", "0", "0", 5, 6, 7, 8, 9, 10, 11]
++ 19 | ["0", "0", "0", "0", 5, 6, 7, 8, 9, 10, 11]
++ 20 | ["0", "0", "0", "0", 5, 6, 7, 8, 9, 10, 11]
++(14 rows)
++
++update test_jsonxa_arr set js = json_modify(js, insert '$[200 to 203]' = '0');
++select id, json_query(js, '$[200 to 210]' with wrapper) from test_jsonxa_arr order by id;
++ id |                       json_query                        
++----+---------------------------------------------------------
++  7 | ["0", "0", "0", "0"]
++  8 | ["0", 201, "0", 202, "0", 203, "0", 204, 205, 206, 207]
++  9 | ["0", 201, "0", 202, "0", 203, "0", 204, 205, 206, 207]
++ 10 | ["0", 201, "0", 202, "0", 203, "0", 204, 205, 206, 207]
++ 11 | ["0", 201, "0", 202, "0", 203, "0", 204, 205, 206, 207]
++ 12 | ["0", 201, "0", 202, "0", 203, "0", 204, 205, 206, 207]
++ 13 | ["0", 201, "0", 202, "0", 203, "0", 204, 205, 206, 207]
++ 14 | ["0", 201, "0", 202, "0", 203, "0", 204, 205, 206, 207]
++ 15 | ["0", 201, "0", 202, "0", 203, "0", 204, 205, 206, 207]
++ 16 | ["0", 201, "0", 202, "0", 203, "0", 204, 205, 206, 207]
++ 17 | ["0", 201, "0", 202, "0", 203, "0", 204, 205, 206, 207]
++ 18 | ["0", 201, "0", 202, "0", 203, "0", 204, 205, 206, 207]
++ 19 | ["0", 201, "0", 202, "0", 203, "0", 204, 205, 206, 207]
++ 20 | ["0", 201, "0", 202, "0", 203, "0", 204, 205, 206, 207]
++(14 rows)
++
++update test_jsonxa_arr set js = json_modify(js, set '$[0 to 300]' = '0');
++select id, json_query(js, '$[290 to 310]' with wrapper) from test_jsonxa_arr order by id;
++ id |                                                json_query                                                 
++----+-----------------------------------------------------------------------------------------------------------
++  7 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0"]
++  8 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0"]
++  9 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 298, 299, 300, 301, 302, 303, 304, 305, 306, 307]
++ 10 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 298, 299, 300, 301, 302, 303, 304, 305, 306, 307]
++ 11 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 298, 299, 300, 301, 302, 303, 304, 305, 306, 307]
++ 12 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 298, 299, 300, 301, 302, 303, 304, 305, 306, 307]
++ 13 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 298, 299, 300, 301, 302, 303, 304, 305, 306, 307]
++ 14 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 298, 299, 300, 301, 302, 303, 304, 305, 306, 307]
++ 15 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 298, 299, 300, 301, 302, 303, 304, 305, 306, 307]
++ 16 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 298, 299, 300, 301, 302, 303, 304, 305, 306, 307]
++ 17 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 298, 299, 300, 301, 302, 303, 304, 305, 306, 307]
++ 18 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 298, 299, 300, 301, 302, 303, 304, 305, 306, 307]
++ 19 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 298, 299, 300, 301, 302, 303, 304, 305, 306, 307]
++ 20 | ["0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", 298, 299, 300, 301, 302, 303, 304, 305, 306, 307]
++(14 rows)
++
++update test_jsonxa_arr set js = json_modify(js, insert '$[1000003 to 1000005]' = '0');
++select id, json_query(js, '$[1000000 to 1000010]' with wrapper) from test_jsonxa_arr order by id;
++ id |                                      json_query                                      
++----+--------------------------------------------------------------------------------------
++  7 | [null, null, null, "0", "0", "0"]
++  8 | [null, null, null, "0", "0", "0"]
++  9 | [null, null, null, "0", "0", "0"]
++ 10 | [null, null, null, "0", "0", "0"]
++ 11 | [null, null, null, "0", "0", "0"]
++ 12 | [null, null, null, "0", "0", "0"]
++ 13 | [null, null, null, "0", "0", "0"]
++ 14 | [null, null, null, "0", "0", "0"]
++ 15 | [null, null, null, "0", "0", "0"]
++ 16 | [null, null, null, "0", "0", "0"]
++ 17 | [null, null, null, "0", "0", "0"]
++ 18 | [null, null, null, "0", "0", "0"]
++ 19 | [null, null, null, "0", "0", "0"]
++ 20 | [999997, 999998, 999999, "0", 1000000, "0", 1000001, "0", 1000002, 1000003, 1000004]
++(14 rows)
++
+diff --git a/contrib/jsonb_toaster/jsonb_toast_internals.c b/contrib/jsonb_toaster/jsonb_toast_internals.c
+index 8a38eda839..eb5dd7b915 100644
+--- a/contrib/jsonb_toaster/jsonb_toast_internals.c
++++ b/contrib/jsonb_toaster/jsonb_toast_internals.c
+@@ -998,7 +998,9 @@ jsonx_create_fetch_datum_iterator(struct varlena *attr, Oid toasterid,
+ 	iter->toasterid = toasterid;
+ 	iter->chunk_tids_inline_size = inline_size;
+ 
+-	if (inline_size <= 0 ||
++	if (type == JSONX_PLAIN_JSONB ||
++		type == JSONX_POINTER ||
++		type == JSONX_POINTER_COMPRESSED_CHUNKS ||
+ 		type == JSONX_POINTER_DIFF ||
+ 		type == JSONX_POINTER_DIFF_COMP)
+ 	{
+@@ -1009,8 +1011,11 @@ jsonx_create_fetch_datum_iterator(struct varlena *attr, Oid toasterid,
+ 			type == JSONX_POINTER_COMPRESSED_CHUNKS ||
+ 			type == JSONX_POINTER_DIFF_COMP;
+ 	}
+-	else
++	else if (type == JSONX_POINTER_DIRECT_TIDS_COMP ||
++			 type == JSONX_POINTER_DIRECT_TIDS)
+ 	{
++		Assert(inline_size > 0);
++
+ 		iter->nchunk_tids = header & ~JSONX_POINTER_TYPE_MASK;
+ 		iter->compressed_chunks = false;
+ 
+diff --git a/contrib/jsonb_toaster/jsonb_toaster.h b/contrib/jsonb_toaster/jsonb_toaster.h
+index 06ea830a59..189973ccae 100644
+--- a/contrib/jsonb_toaster/jsonb_toaster.h
++++ b/contrib/jsonb_toaster/jsonb_toaster.h
+@@ -24,6 +24,7 @@
+ #define JSONX_POINTER_COMPRESSED_CHUNKS		0x40000000
+ #define JSONX_POINTER_DIFF					0x50000000
+ #define JSONX_POINTER_DIFF_COMP				0x60000000
++#define JSONX_CHUCKED_ARRAY					0x70000000
+ 
+ #define JSONX_CUSTOM_PTR_HEADER_SIZE		(INTALIGN(VARATT_CUSTOM_SIZE(0)) + sizeof(uint32))
+ 
+@@ -119,6 +120,25 @@ typedef struct JsonxPointerDiff
+ 	char		data[FLEXIBLE_ARRAY_MEMBER];
+ } JsonxPointerDiff;
+ 
++#define JSONXA_INLINE_CHUNK 0x80000000
++
++typedef ItemPointerData JsonxArrayChunkPtr;
++typedef uint32 JsonxArrayChunkOffset;
++
++typedef struct JsonxArray
++{
++	int32		n_elems;
++	int32		n_chunks;
++	Oid			toastrelid;
++	JsonxArrayChunkOffset	chunk_offsets[FLEXIBLE_ARRAY_MEMBER];
++	/* JsonxArrayChunkPtr	chunk_ptrs[FLEXIBLE_ARRAY_MEMBER]; */
++} JsonxArray;
++
++#define JSONX_ARRAY_HDR_SIZE (JSONX_CUSTOM_PTR_HEADER_SIZE + offsetof(JsonxArray, chunk_offsets))
++
++extern JsonContainerOps jsonxaContainerOps;
++extern void jsonxaInit(JsonContainerData *jc, Datum value);
++
+ extern Datum jsonx_toast_save_datum(Relation rel, Datum value,
+ 									struct varlena *oldexternal,
+ 									int options);
+@@ -126,6 +146,7 @@ extern Datum
+ jsonx_toast_save_datum_ext(Relation rel, Oid toasterid, Datum value,
+ 					 struct varlena *oldexternal, int options,
+ 					 struct varlena **p_chunk_tids,
++					 ItemPointerData *chunk_tids,
+ 					 bool compress_chunks);
+ extern void jsonx_toast_delete_datum(Datum value, bool is_speculative);
+ 
+@@ -145,6 +166,17 @@ jsonx_toast_make_pointer_diff(Oid toasterid, struct varatt_external *ptr,
+ 							  int32 diff_offset, int32 diff_len,
+ 							  const void *diff_data);
+ 
++extern Datum jsonx_toast_array_chunks(Relation rel, Oid toastrelid,
++									  Oid toasterid, int options,
++									  int n_elems, int n_chunks,
++									  JsonxArrayChunkOffset *chunk_offsets,
++									  JsonxArrayChunkPtr *chunk_ptrs,
++									  Datum *chunk_jbs);
++
++extern struct varlena *
++jsonx_toast_wrap_array_into_pointer(Oid toasterid, JsonxArray *array,
++									int data_size);
++
+ extern struct varlena *
+ jsonx_toast_compress_tids(struct varlena *chunk_tids, int max_size);
+ 
+diff --git a/contrib/jsonb_toaster/sql/jsonb_toaster.sql b/contrib/jsonb_toaster/sql/jsonb_toaster.sql
+index 941932585b..33a1941b22 100644
+--- a/contrib/jsonb_toaster/sql/jsonb_toaster.sql
++++ b/contrib/jsonb_toaster/sql/jsonb_toaster.sql
+@@ -70,3 +70,49 @@ select id, js->'c'->0->>'a' from test_jsonbz_arr order by id;
+ 
+ update test_jsonbz_arr set js = jsonb_set(js, '{c,0,a}', to_jsonb(repeat('e', 65)));
+ select id, js->'c'->0->>'a' from test_jsonbz_arr order by id;
++
++
++create table test_jsonxa_arr (id int, js jsonb toaster jsonb_toaster);
++
++insert into test_jsonxa_arr
++select i, (select jsonb_agg(j) from generate_series(1, (2 ^ i)::int) j)
++from generate_series(7, 20) i;
++
++select id, pg_column_size(js) from test_jsonxa_arr order by id;
++select id, (select count(*) from jsonb_array_elements(js)) from test_jsonxa_arr order by id;
++
++select id, js -> 100 from test_jsonxa_arr order by id;
++select id, js -> 200 from test_jsonxa_arr order by id;
++select id, js -> (jsonb_array_length(js) - 1) from test_jsonxa_arr order by id;
++
++select id, json_query(js, '$[0 to 10]' with wrapper) from test_jsonxa_arr order by id;
++
++update test_jsonxa_arr set js = jsonb_set(js, '{0}', '0');
++
++select id, (select count(*) from jsonb_array_elements(js)) from test_jsonxa_arr order by id;
++select id, js -> 0 from test_jsonxa_arr order by id;
++select id, js -> 100 from test_jsonxa_arr order by id;
++
++update test_jsonxa_arr set js = json_modify(js, set '$[0 to 3]' = '0');
++select id, json_query(js, '$[0 to 10]' with wrapper) from test_jsonxa_arr order by id;
++
++update test_jsonxa_arr set js = json_modify(js, insert '$[200 to 203]' = '0');
++select id, json_query(js, '$[200 to 210]' with wrapper) from test_jsonxa_arr order by id;
++
++update test_jsonxa_arr set js = json_modify(js, set '$[0 to 300]' = '0');
++select id, json_query(js, '$[290 to 310]' with wrapper) from test_jsonxa_arr order by id;
++
++update test_jsonxa_arr set js = json_modify(js, set '$[100,500,1000]' = '0');
++select id, json_query(js, '$[95 to 105, 495 to 505, 995 to 1005]' with wrapper) from test_jsonxa_arr order by id;
++
++update test_jsonxa_arr set js = json_modify(js, insert '$[1000003 to 1000005]' = '0');
++select id, json_query(js, '$[1000000 to 1000010]' with wrapper) from test_jsonxa_arr order by id;
++
++update test_jsonxa_arr set js = json_modify(js, remove '$[0 to 10]');
++select id, json_query(js, '$[0 to 20]' with wrapper) from test_jsonxa_arr order by id;
++
++update test_jsonxa_arr set js = json_modify(js, remove '$[20 to 200]');
++select id, json_query(js, '$[0 to 30]' with wrapper) from test_jsonxa_arr order by id;
++
++update test_jsonxa_arr set js = json_modify(js, remove '$[30 to 100000]');
++select id, json_query(js, '$[0 to 40]' with wrapper) from test_jsonxa_arr order by id;
+-- 
+2.43.0
+

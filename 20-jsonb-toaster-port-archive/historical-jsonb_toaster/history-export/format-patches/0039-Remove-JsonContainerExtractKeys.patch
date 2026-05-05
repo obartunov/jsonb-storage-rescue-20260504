@@ -1,0 +1,62 @@
+From 1eb5b4fddb7b5153d1cc59699bc98211a8f95cbc Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Mon, 24 Jan 2022 21:42:32 +0300
+Subject: [PATCH 039/127] Remove JsonContainerExtractKeys()
+
+---
+ src/backend/utils/adt/json_generic.c | 28 ----------------------------
+ src/include/utils/json_generic.h     |  2 --
+ 2 files changed, 30 deletions(-)
+
+diff --git a/src/backend/utils/adt/json_generic.c b/src/backend/utils/adt/json_generic.c
+index 7012c75b7f..6fa273cd20 100644
+--- a/src/backend/utils/adt/json_generic.c
++++ b/src/backend/utils/adt/json_generic.c
+@@ -387,31 +387,3 @@ JsonCopyFlat(JsonContainer *jc)
+ 
+ 	return res;
+ }
+-
+-JsonValue *
+-JsonContainerExtractKeys(JsonContainer *jsc)
+-{
+-	JsonIterator	   *it;
+-	JsonbParseState	   *state = NULL;
+-	JsonValue		   *res = NULL;
+-	JsonValue			val;
+-	JsonIteratorToken	tok;
+-
+-	Assert(JsonContainerIsObject(jsc));
+-
+-	it = JsonIteratorInit(jsc);
+-
+-	while ((tok = JsonIteratorNext(&it, &val, false)) != WJB_DONE)
+-	{
+-		res = pushJsonbValue(&state, tok, tok < WJB_BEGIN_ARRAY ? &val : NULL);
+-
+-		if (tok == WJB_KEY)
+-		{
+-			tok = JsonIteratorNext(&it, &val, true);
+-			Assert(tok == WJB_VALUE);
+-			pushJsonbValueScalar(&state, tok, &val);
+-		}
+-	}
+-
+-	return res;
+-}
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index 4374573d5f..6a692ff1b8 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -284,8 +284,6 @@ extern int JsonCompareContainers(JsonContainer *a, JsonContainer *b);
+ 
+ extern bool JsonbDeepContains(JsonContainer *val, JsonContainer *mContained);
+ 
+-extern JsonValue *JsonContainerExtractKeys(JsonContainer *jsc);
+-
+ /* jsonb.c support functions */
+ extern JsonValue *JsonValueFromCString(char *json, int len, bool unique_keys);
+ 
+-- 
+2.43.0
+

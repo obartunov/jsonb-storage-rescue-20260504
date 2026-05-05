@@ -1,0 +1,36 @@
+From bb07860e50318881f686298b37c2f27e26763629 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Mon, 28 Feb 2022 16:26:16 +0300
+Subject: [PATCH 054/127] Add typedef JsonbContainerHdr
+
+---
+ src/include/utils/jsonb_internals.h | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/include/utils/jsonb_internals.h b/src/include/utils/jsonb_internals.h
+index fd661a59d1..2b84f0e238 100644
+--- a/src/include/utils/jsonb_internals.h
++++ b/src/include/utils/jsonb_internals.h
+@@ -121,6 +121,8 @@ typedef uint32 JEntry;
+  */
+ #define JB_OFFSET_STRIDE		32
+ 
++typedef uint32 JsonbContainerHdr;
++
+ /*
+  * A jsonb array or object node, within a Jsonb Datum.
+  *
+@@ -133,8 +135,8 @@ typedef uint32 JEntry;
+  */
+ typedef struct JsonbContainerHeader
+ {
+-	uint32		header;			/* number of elements or key/value pairs, and
+-								 * flags */
++	JsonbContainerHdr header;	/* number of elements or key/value
++								 * pairs, and flags */
+ 	JEntry		children[FLEXIBLE_ARRAY_MEMBER];
+ 
+ 	/* the data for each child node follows. */
+-- 
+2.43.0
+

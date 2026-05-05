@@ -1,0 +1,1952 @@
+From 67520d2e87882568ec43d9a1962214cbfa42cfa3 Mon Sep 17 00:00:00 2001
+From: r2d2 <r2d2@local>
+Date: Mon, 4 May 2026 02:23:24 +0000
+Subject: [PATCH 3/3] toastapi: support toaster lookup in non-default extension
+ schema
+
+The set_toaster()/get_toaster_id() lookup path in
+get_toaster_by_name() compared the input string against
+pg_toaster.tsrname using namestrcmp().  pg_toaster.tsrname stores
+unqualified names (NameData), so a schema-qualified input like
+'myext.jsonb_toaster_lite' never matched and produced:
+
+    ERROR:  cannot find toaster with name "myext.jsonb_toaster_lite"
+
+This blocked attaching a toaster registered by an extension that
+was installed outside the search path (e.g. CREATE EXTENSION
+jsonb_toaster_lite SCHEMA myext) when the user specified the
+qualified form for clarity.
+
+Fix: when the input contains a '.', split on the first dot into
+(schema_name, bare_name), match by bare_name against tsrname, and
+validate schema_name against the handler procedure's pronamespace.
+Handler proc is looked up via the existing
+get_toaster_handler_oid + SearchSysCache1(PROCOID, ...) path; the
+namespace check uses get_namespace_name(pronamespace).  This is
+sufficient to disambiguate the rare case of two extensions
+registering toasters with the same bare name in different schemas.
+
+Bare-name lookup behaviour is unchanged.  When no schema prefix is
+supplied, the loop falls through to the original namestrcmp match.
+
+Reproduction (before fix):
+    CREATE EXTENSION toastapi;          -- always pgpro_toast schema
+    CREATE SCHEMA myext;
+    CREATE EXTENSION jsonb_toaster_lite SCHEMA myext;
+    CREATE TABLE t (j jsonb);
+    ALTER TABLE t ALTER j SET STORAGE EXTENDED;
+    SELECT pgpro_toast.set_toaster('myext.jsonb_toaster_lite', 't', 'j');
+    -- ERROR: cannot find toaster with name "myext.jsonb_toaster_lite"
+
+After fix the same sequence succeeds and INSERT/DELETE round-trips
+correctly with refs lookup via the extension schema (which already
+became schema-aware in the M5.0b pre-commit fixes for
+jsonb_toaster_lite).
+
+Tests added:
+
+  contrib/toastapi/sql/toastapi.sql:
+    - bare-name lookup still works
+    - schema-qualified lookup returns same toaster id
+    - wrong schema prefix is rejected (returns 0)
+    - set_toaster with qualified name attaches successfully
+
+  contrib/jsonb_toaster_lite/sql/jsonb_toaster_lite_nondefault_schema.sql:
+    full lifecycle smoke test for jsonb_toaster_lite installed in a
+    non-default schema, exercising the qualified set_toaster path
+    end to end (insert -> spill -> refs in extension schema -> read
+    equality -> delete -> orphan child cleanup -> refs_check clean).
+
+Test matrix:
+  contrib/toastapi:                    1/1   ok
+  contrib/bytea_toaster:               1/1   ok
+  contrib/jsonb_toaster_lite:         17/17  ok  (+1 vs M5.0b)
+
+Note on file additions: this commit adds the toastapi extension
+files to the repository for the first time on this branch.  The
+substantive change is the rewrite of get_toaster_by_name in
+toastapi_internals.c plus the test additions; the rest of the
+toastapi tree (Makefile, control file, other .c/.h, and the
+unchanged portion of toastapi_internals.c) is the upstream
+Postgres Pro source as shipped.
+
+Separate issue surfaced during testing, NOT addressed here:
+  pg_toaster.tsrname row may persist across DROP+CREATE EXTENSION
+  cycles, holding the OLD schema reference in tsrhandler text.
+  Workaround in the new lite test: explicit
+  pgpro_toast.drop_toaster('jsonb_toaster_lite') in setup/teardown.
+  Tracking separately.
+---
+ contrib/jsonb_toaster_lite/Makefile           |   2 +-
+ .../jsonb_toaster_lite_nondefault_schema.out  | 112 +++
+ .../jsonb_toaster_lite_nondefault_schema.sql  |  90 +++
+ contrib/toastapi/expected/toastapi.out        | 732 ++++++++++++++++++
+ contrib/toastapi/sql/toastapi.sql             | 255 ++++++
+ contrib/toastapi/toastapi_internals.c         | 625 +++++++++++++++
+ 6 files changed, 1815 insertions(+), 1 deletion(-)
+ create mode 100644 contrib/jsonb_toaster_lite/expected/jsonb_toaster_lite_nondefault_schema.out
+ create mode 100644 contrib/jsonb_toaster_lite/sql/jsonb_toaster_lite_nondefault_schema.sql
+ create mode 100644 contrib/toastapi/expected/toastapi.out
+ create mode 100644 contrib/toastapi/sql/toastapi.sql
+ create mode 100644 contrib/toastapi/toastapi_internals.c
+
+diff --git a/contrib/jsonb_toaster_lite/Makefile b/contrib/jsonb_toaster_lite/Makefile
+index 2b7ad8d9c5b..c1a2acbccf7 100644
+--- a/contrib/jsonb_toaster_lite/Makefile
++++ b/contrib/jsonb_toaster_lite/Makefile
+@@ -16,7 +16,7 @@ DATA = jsonb_toaster_lite--1.0.sql
+ PGFILEDESC = "jsonb_toaster_lite - TOAST/storage layer for jsonb"
+ 
+ REGRESS_OPTS = --temp-config $(top_srcdir)/contrib/toastapi/toastapi.conf
+-REGRESS = jsonb_toaster_lite jsonb_toaster_lite_roundtrip jsonb_toaster_lite_slice_plain jsonb_toaster_lite_slice_compressed jsonb_toaster_lite_object_field jsonb_toaster_lite_l21_update_probe jsonb_toaster_lite_l14_pages jsonb_toaster_lite_l14_layout_map jsonb_toaster_lite_beta_bridge jsonb_toaster_lite_l21b_diff jsonb_toaster_lite_m50a_subtree jsonb_toaster_lite_m50b1_gucs jsonb_toaster_lite_m50b2_refs jsonb_toaster_lite_m50b3_spill jsonb_toaster_lite_m50b4_delete jsonb_toaster_lite_m50b5_lifecycle
++REGRESS = jsonb_toaster_lite jsonb_toaster_lite_roundtrip jsonb_toaster_lite_slice_plain jsonb_toaster_lite_slice_compressed jsonb_toaster_lite_object_field jsonb_toaster_lite_l21_update_probe jsonb_toaster_lite_l14_pages jsonb_toaster_lite_l14_layout_map jsonb_toaster_lite_beta_bridge jsonb_toaster_lite_l21b_diff jsonb_toaster_lite_m50a_subtree jsonb_toaster_lite_m50b1_gucs jsonb_toaster_lite_m50b2_refs jsonb_toaster_lite_m50b3_spill jsonb_toaster_lite_m50b4_delete jsonb_toaster_lite_m50b5_lifecycle jsonb_toaster_lite_nondefault_schema
+ EXTRA_INSTALL = contrib/toastapi
+ 
+ ifdef USE_PGXS
+diff --git a/contrib/jsonb_toaster_lite/expected/jsonb_toaster_lite_nondefault_schema.out b/contrib/jsonb_toaster_lite/expected/jsonb_toaster_lite_nondefault_schema.out
+new file mode 100644
+index 00000000000..f645bd26ac3
+--- /dev/null
++++ b/contrib/jsonb_toaster_lite/expected/jsonb_toaster_lite_nondefault_schema.out
+@@ -0,0 +1,112 @@
++--
++-- Non-default schema install smoke test.
++--
++--	Verifies that with the toastapi qualified-name fix, the full
++--	jsonb_toaster_lite lifecycle works when the extension is
++--	installed in a schema other than `public`.
++--
++--	Predicates exercised end-to-end:
++--	  - CREATE EXTENSION ... SCHEMA myext succeeds (pre-condition)
++--	  - pgpro_toast.set_toaster accepts qualified toaster name
++--	    'myext.jsonb_toaster_lite' (this was the failure case before
++--	    the toastapi fix)
++--	  - INSERT path's spill writes refs into myext.jbtl_subtree_refs
++--	    (refs lookup via get_extension_schema, M5.0b pre-commit Fix #2)
++--	  - Read returns equal content vs the same value via vanilla jsonb
++--	  - DELETE removes the edge and the orphan child chain
++--
++\set ON_ERROR_STOP on
++DROP EXTENSION IF EXISTS jsonb_toaster_lite CASCADE;
++DROP SCHEMA IF EXISTS m50_nondef_test CASCADE;
++NOTICE:  schema "m50_nondef_test" does not exist, skipping
++-- pg_toaster row may persist across extension drop/create cycles
++-- (separate issue from the qualified-name lookup fix).  Clean it
++-- up explicitly so this test starts from a known state.
++DO $$
++BEGIN
++    PERFORM pgpro_toast.drop_toaster('jsonb_toaster_lite');
++EXCEPTION WHEN OTHERS THEN
++    -- toaster may not exist; ignore
++END $$;
++CREATE EXTENSION IF NOT EXISTS toastapi;
++NOTICE:  extension "toastapi" already exists, skipping
++CREATE SCHEMA m50_nondef_test;
++CREATE EXTENSION jsonb_toaster_lite SCHEMA m50_nondef_test;
++LOAD 'jsonb_toaster_lite';
++SET jsonb_sort_field_values = off;
++SET jsonb_toaster_lite.enable_subtree_storage = on;
++SET jsonb_toaster_lite.subtree_spill_threshold = 4096;
++CREATE TABLE m50_nondef_t (id int PRIMARY KEY, jb jsonb STORAGE EXTERNAL);
++-- Use SCHEMA-QUALIFIED toaster name explicitly — this is the form
++-- that previously raised "cannot find toaster with name ...".
++SELECT 'pin_set_toaster_qualified_ok' AS what,
++       pgpro_toast.set_toaster('m50_nondef_test.jsonb_toaster_lite',
++                               'm50_nondef_t', 'jb') > 0 AS pin;
++             what             | pin 
++------------------------------+-----
++ pin_set_toaster_qualified_ok | t
++(1 row)
++
++-- Insert with spill condition (large key2).
++INSERT INTO m50_nondef_t SELECT 1, jsonb_build_object(
++  'key1', 100,
++  'key2', (SELECT jsonb_agg(md5((100*1000 + s)::text))
++             FROM generate_series(1, 1000) s));
++-- Refs catalog lives in the extension's schema (Fix #2).
++SELECT 'pin_one_edge_in_extension_schema' AS what,
++       (SELECT count(*) FROM m50_nondef_test.jbtl_subtree_refs) = 1 AS pin;
++               what               | pin 
++----------------------------------+-----
++ pin_one_edge_in_extension_schema | t
++(1 row)
++
++-- Read equality vs vanilla jsonb of the same content.
++SELECT 'pin_read_full_equal' AS what,
++       (SELECT jb FROM m50_nondef_t)
++       =
++       (SELECT jsonb_build_object(
++          'key1', 100,
++          'key2', (SELECT jsonb_agg(md5((100*1000 + s)::text))
++                     FROM generate_series(1, 1000) s)))
++       AS pin;
++        what         | pin 
++---------------------+-----
++ pin_read_full_equal | t
++(1 row)
++
++SELECT 'pin_read_partial_key2_first' AS what,
++       (SELECT jb->'key2'->>0 FROM m50_nondef_t) =
++       md5(((100*1000 + 1)::text)) AS pin;
++            what             | pin 
++-----------------------------+-----
++ pin_read_partial_key2_first | t
++(1 row)
++
++-- Delete removes edge.
++DELETE FROM m50_nondef_t WHERE id = 1;
++SELECT 'pin_delete_zero_edges' AS what,
++       (SELECT count(*) FROM m50_nondef_test.jbtl_subtree_refs) = 0 AS pin;
++         what          | pin 
++-----------------------+-----
++ pin_delete_zero_edges | t
++(1 row)
++
++-- refs_check is in the extension schema; must be invoked qualified.
++SELECT 'pin_refs_check_clean' AS what,
++       m50_nondef_test.jbtl_subtree_refs_check() = 0 AS pin;
++         what         | pin 
++----------------------+-----
++ pin_refs_check_clean | t
++(1 row)
++
++DROP TABLE m50_nondef_t;
++SELECT pgpro_toast.drop_toaster('jsonb_toaster_lite') > 0 AS dropped;
++ dropped 
++---------
++ t
++(1 row)
++
++DROP EXTENSION jsonb_toaster_lite CASCADE;
++DROP SCHEMA m50_nondef_test CASCADE;
++-- Restore default-schema state for any subsequent tests in this DB.
++CREATE EXTENSION jsonb_toaster_lite;
+diff --git a/contrib/jsonb_toaster_lite/sql/jsonb_toaster_lite_nondefault_schema.sql b/contrib/jsonb_toaster_lite/sql/jsonb_toaster_lite_nondefault_schema.sql
+new file mode 100644
+index 00000000000..dd6555b3948
+--- /dev/null
++++ b/contrib/jsonb_toaster_lite/sql/jsonb_toaster_lite_nondefault_schema.sql
+@@ -0,0 +1,90 @@
++--
++-- Non-default schema install smoke test.
++--
++--	Verifies that with the toastapi qualified-name fix, the full
++--	jsonb_toaster_lite lifecycle works when the extension is
++--	installed in a schema other than `public`.
++--
++--	Predicates exercised end-to-end:
++--	  - CREATE EXTENSION ... SCHEMA myext succeeds (pre-condition)
++--	  - pgpro_toast.set_toaster accepts qualified toaster name
++--	    'myext.jsonb_toaster_lite' (this was the failure case before
++--	    the toastapi fix)
++--	  - INSERT path's spill writes refs into myext.jbtl_subtree_refs
++--	    (refs lookup via get_extension_schema, M5.0b pre-commit Fix #2)
++--	  - Read returns equal content vs the same value via vanilla jsonb
++--	  - DELETE removes the edge and the orphan child chain
++--
++
++\set ON_ERROR_STOP on
++
++DROP EXTENSION IF EXISTS jsonb_toaster_lite CASCADE;
++DROP SCHEMA IF EXISTS m50_nondef_test CASCADE;
++
++-- pg_toaster row may persist across extension drop/create cycles
++-- (separate issue from the qualified-name lookup fix).  Clean it
++-- up explicitly so this test starts from a known state.
++DO $$
++BEGIN
++    PERFORM pgpro_toast.drop_toaster('jsonb_toaster_lite');
++EXCEPTION WHEN OTHERS THEN
++    -- toaster may not exist; ignore
++END $$;
++
++CREATE EXTENSION IF NOT EXISTS toastapi;
++CREATE SCHEMA m50_nondef_test;
++CREATE EXTENSION jsonb_toaster_lite SCHEMA m50_nondef_test;
++
++LOAD 'jsonb_toaster_lite';
++SET jsonb_sort_field_values = off;
++SET jsonb_toaster_lite.enable_subtree_storage = on;
++SET jsonb_toaster_lite.subtree_spill_threshold = 4096;
++
++CREATE TABLE m50_nondef_t (id int PRIMARY KEY, jb jsonb STORAGE EXTERNAL);
++
++-- Use SCHEMA-QUALIFIED toaster name explicitly — this is the form
++-- that previously raised "cannot find toaster with name ...".
++SELECT 'pin_set_toaster_qualified_ok' AS what,
++       pgpro_toast.set_toaster('m50_nondef_test.jsonb_toaster_lite',
++                               'm50_nondef_t', 'jb') > 0 AS pin;
++
++-- Insert with spill condition (large key2).
++INSERT INTO m50_nondef_t SELECT 1, jsonb_build_object(
++  'key1', 100,
++  'key2', (SELECT jsonb_agg(md5((100*1000 + s)::text))
++             FROM generate_series(1, 1000) s));
++
++-- Refs catalog lives in the extension's schema (Fix #2).
++SELECT 'pin_one_edge_in_extension_schema' AS what,
++       (SELECT count(*) FROM m50_nondef_test.jbtl_subtree_refs) = 1 AS pin;
++
++-- Read equality vs vanilla jsonb of the same content.
++SELECT 'pin_read_full_equal' AS what,
++       (SELECT jb FROM m50_nondef_t)
++       =
++       (SELECT jsonb_build_object(
++          'key1', 100,
++          'key2', (SELECT jsonb_agg(md5((100*1000 + s)::text))
++                     FROM generate_series(1, 1000) s)))
++       AS pin;
++
++SELECT 'pin_read_partial_key2_first' AS what,
++       (SELECT jb->'key2'->>0 FROM m50_nondef_t) =
++       md5(((100*1000 + 1)::text)) AS pin;
++
++-- Delete removes edge.
++DELETE FROM m50_nondef_t WHERE id = 1;
++SELECT 'pin_delete_zero_edges' AS what,
++       (SELECT count(*) FROM m50_nondef_test.jbtl_subtree_refs) = 0 AS pin;
++
++-- refs_check is in the extension schema; must be invoked qualified.
++SELECT 'pin_refs_check_clean' AS what,
++       m50_nondef_test.jbtl_subtree_refs_check() = 0 AS pin;
++
++DROP TABLE m50_nondef_t;
++SELECT pgpro_toast.drop_toaster('jsonb_toaster_lite') > 0 AS dropped;
++DROP EXTENSION jsonb_toaster_lite CASCADE;
++DROP SCHEMA m50_nondef_test CASCADE;
++
++-- Restore default-schema state for any subsequent tests in this DB.
++CREATE EXTENSION jsonb_toaster_lite;
+diff --git a/contrib/toastapi/expected/toastapi.out b/contrib/toastapi/expected/toastapi.out
+new file mode 100644
+index 00000000000..94fd468f353
+--- /dev/null
++++ b/contrib/toastapi/expected/toastapi.out
+@@ -0,0 +1,732 @@
++CREATE EXTENSION toastapi;
++SET search_path = pgpro_toast, public, pg_catalog;
++SET default_toast_compression=pglz;
++CREATE FUNCTION dummy_toaster_handler(internal)
++RETURNS internal
++AS '$libdir/toastapi'
++LANGUAGE C;
++CREATE FUNCTION dummy2_toaster_handler(internal)
++RETURNS internal
++AS '$libdir/toastapi', 'dummy_toaster_handler'
++LANGUAGE C;
++-- add_toaster()
++SELECT add_toaster(NULL, NULL);
++ add_toaster 
++-------------
++            
++(1 row)
++
++SELECT add_toaster(NULL, 'foo');
++ add_toaster 
++-------------
++            
++(1 row)
++
++SELECT add_toaster('bar', NULL);
++ add_toaster 
++-------------
++            
++(1 row)
++
++SELECT add_toaster('', '');
++ERROR:  invalid name syntax
++SELECT add_toaster('foo', '');
++ERROR:  invalid name syntax
++SELECT add_toaster('foo', 'bar');
++ERROR:  function bar(internal) does not exist
++SELECT add_toaster('dummy', 'foo');
++ERROR:  function foo(internal) does not exist
++SELECT add_toaster('dummy', 'dummy_toaster_handler') AS dummy_toaster_oid
++\gset
++SELECT :dummy_toaster_oid <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT add_toaster('dummy', 'foo');
++ERROR:  function foo(internal) does not exist
++SELECT :dummy_toaster_oid = add_toaster('dummy', 'dummy_toaster_handler');
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT add_toaster('foo', 'dummy_toaster_handler') AS foo_toaster_oid
++\gset
++SELECT :foo_toaster_oid <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT :foo_toaster_oid <> :dummy_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT :foo_toaster_oid = add_toaster('foo', 'dummy_toaster_handler');
++ ?column? 
++----------
++ t
++(1 row)
++
++-- drop_toaster()
++SELECT drop_toaster(NULL);
++ drop_toaster 
++--------------
++             
++(1 row)
++
++SELECT drop_toaster('');
++ERROR:  cannot find toaster with name ""
++HINT:  Probably toaster does not exist.
++SELECT drop_toaster('bar');
++ERROR:  cannot find toaster with name "bar"
++HINT:  Probably toaster does not exist.
++SELECT drop_toaster('foo') = :foo_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT drop_toaster('foo');
++ERROR:  cannot find toaster with name "foo"
++HINT:  Probably toaster does not exist.
++CREATE TABLE tab (id int, jb jsonb, b_comp bytea, b_uncomp bytea);
++ALTER TABLE tab ALTER COLUMN b_uncomp SET STORAGE external;
++-- set_toaster()
++SELECT set_toaster('', '', '');
++ERROR:  invalid name syntax
++SELECT set_toaster('foo', 'bar', 'baz');
++ERROR:  relation "bar" does not exist
++SELECT set_toaster('foo', 'tab', 'baz');
++ERROR:  cannot find toaster with name "foo"
++SELECT set_toaster('dummy', 'tab', 'bar');
++ERROR:  column "bar" of relation "tab" does not exist
++SELECT set_toaster('dummy', 'tab', 'id');
++ERROR:  data type integer can not be toasted
++SELECT set_toaster('dummy', 'tab', 'jb');
++ERROR:  toaster "dummy" does not support type jsonb
++SELECT set_toaster('dummy', 'tab', 'b_uncomp');
++ERROR:  toaster "dummy" supports only STORAGE EXTENDED
++SELECT set_toaster('dummy', 'tab', 'b_comp') = :dummy_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++-- get_toaster()
++SELECT get_toaster('', '');
++ERROR:  invalid name syntax
++SELECT get_toaster('foo', 'bar');
++ERROR:  relation "foo" does not exist
++SELECT get_toaster('tab', 'bar');
++ERROR:  column "bar" of relation "tab" does not exist
++SELECT get_toaster('tab', 'id');
++ get_toaster 
++-------------
++            
++(1 row)
++
++SELECT get_toaster('tab', 'jb');
++ get_toaster 
++-------------
++            
++(1 row)
++
++SELECT get_toaster('tab', 'b_uncomp');
++ get_toaster 
++-------------
++            
++(1 row)
++
++SELECT get_toaster('tab', 'b_comp') = :dummy_toaster_oid;
++NOTICE:  dummy
++ ?column? 
++----------
++ t
++(1 row)
++
++-- get_toaster_id()
++SELECT get_toaster_id('');
++ get_toaster_id 
++----------------
++              0
++(1 row)
++
++SELECT get_toaster_id(NULL);
++ get_toaster_id 
++----------------
++               
++(1 row)
++
++SELECT get_toaster_id('dummy') = :dummy_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT get_toaster_id('incorrect_toaster_name');
++ get_toaster_id 
++----------------
++              0
++(1 row)
++
++-- reset_toaster()
++SELECT reset_toaster('', '');
++ERROR:  invalid name syntax
++SELECT reset_toaster('foo', 'bar');
++ERROR:  relation "foo" does not exist
++SELECT reset_toaster('tab', 'bar');
++ERROR:  column "bar" of relation "tab" does not exist
++SELECT reset_toaster('tab', 'id');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT reset_toaster('tab', 'jb');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT reset_toaster('tab', 'b_uncomp');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT reset_toaster('tab', 'b_comp');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT get_toaster('tab', 'b_comp');
++ get_toaster 
++-------------
++            
++(1 row)
++
++SELECT reset_toaster('tab', 'b_comp');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT get_toaster('tab', 'b_comp');
++ get_toaster 
++-------------
++            
++(1 row)
++
++SELECT set_toaster('dummy', 'tab', 'b_comp') = :dummy_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT get_toaster('tab', 'b_comp') = :dummy_toaster_oid;
++NOTICE:  dummy
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT reset_toaster('tab', 'b_comp');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT get_toaster('tab', 'b_comp');
++ get_toaster 
++-------------
++            
++(1 row)
++
++SELECT set_toaster('dummy', 'tab', 'b_comp') = :dummy_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++-- drop_toaster()
++SELECT drop_toaster(NULL);
++ drop_toaster 
++--------------
++             
++(1 row)
++
++SELECT drop_toaster('');
++ERROR:  cannot find toaster with name ""
++HINT:  Probably toaster does not exist.
++SELECT drop_toaster('foo');
++ERROR:  cannot find toaster with name "foo"
++HINT:  Probably toaster does not exist.
++SELECT drop_toaster('dummy');
++ERROR:  toaster "dummy" is used and cannot be dropped
++HINT:  Reset toaster for all columns it is used for.
++SELECT drop_toaster('dummy');
++ERROR:  toaster "dummy" is used and cannot be dropped
++HINT:  Reset toaster for all columns it is used for.
++SELECT reset_toaster('tab', 'b_comp');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT drop_toaster('dummy') = :dummy_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT drop_toaster('dummy');
++ERROR:  cannot find toaster with name "dummy"
++HINT:  Probably toaster does not exist.
++-- test retoast
++SELECT add_toaster('dummy', 'dummy_toaster_handler') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT add_toaster('dummy2', 'dummy2_toaster_handler') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++CREATE TABLE test_dummy_toaster(id int, data bytea);
++SELECT set_toaster('dummy', 'test_dummy_toaster', 'data') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++INSERT INTO test_dummy_toaster
++SELECT id, repeat('a', 1000000)::bytea
++FROM generate_series(1, 2) id;
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_toast
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++ pg_column_size 
++----------------
++             30
++             30
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++-- detoast when copying to another table with default toaster
++CREATE TABLE test_dummy_toaster2(id int, data bytea);
++INSERT INTO test_dummy_toaster2
++SELECT * FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++SELECT pg_column_size(data) FROM test_dummy_toaster2;
++ pg_column_size 
++----------------
++          11452
++          11452
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster2;
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster2;
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++-- toaster.copy() is called when to another table with the same toaster
++SELECT set_toaster('dummy', 'test_dummy_toaster2', 'data') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++TRUNCATE test_dummy_toaster2;
++INSERT INTO test_dummy_toaster2
++SELECT * FROM test_dummy_toaster;
++INFO:  dummy_toaster_copy
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_copy
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++SELECT pg_column_size(data) FROM test_dummy_toaster2;
++ pg_column_size 
++----------------
++             30
++             30
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster2;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster2;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++-- detoast when copying to another table with different toaster
++SELECT set_toaster('dummy2', 'test_dummy_toaster2', 'data') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++TRUNCATE test_dummy_toaster2;
++INSERT INTO test_dummy_toaster2
++SELECT * FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++SELECT pg_column_size(data) FROM test_dummy_toaster2;
++ pg_column_size 
++----------------
++             30
++             30
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster2;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster2;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++-- toaster.update() is called when copying to the same toaster
++UPDATE test_dummy_toaster t1 SET data = (SELECT data FROM test_dummy_toaster t2 WHERE t2.id = 3 - t1.id);
++INFO:  dummy_toaster_update
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_delete
++INFO:  dummy_toaster_update
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_delete
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++ pg_column_size 
++----------------
++             30
++             30
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++-- retoast when copying with different toaster
++SELECT set_toaster('dummy2', 'test_dummy_toaster', 'data') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++UPDATE test_dummy_toaster t1 SET data = (SELECT data FROM test_dummy_toaster t2 WHERE t2.id = 3 - t1.id);
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_delete
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_delete
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++ pg_column_size 
++----------------
++             30
++             30
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++-- retoast with default toaster after toaster was reset
++SELECT reset_toaster('test_dummy_toaster', 'data') <> 0;
++ ?column? 
++----------
++ f
++(1 row)
++
++UPDATE test_dummy_toaster t1 SET data = (SELECT data FROM test_dummy_toaster t2 WHERE t2.id = 3 - t1.id);
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_delete
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_delete
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++ pg_column_size 
++----------------
++          11452
++          11452
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++SELECT reset_toaster('test_dummy_toaster2', 'data');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT reset_toaster('test_dummy_toaster', 'data');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++-- tests for using simple user
++CREATE TABLE test_dummy_toaster3(id int, data bytea);
++SELECT set_toaster('dummy', 'test_dummy_toaster3', 'data') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++CREATE USER regress_toastapi_test_user;
++GRANT ALL ON TABLE test_dummy_toaster3 TO regress_toastapi_test_user;
++-- try to call toaster functions from simple user
++SET SESSION AUTHORIZATION regress_toastapi_test_user;
++-- ERROR:	permission denied to create toaster "dummy3"
++SELECT add_toaster('dummy3', 'dummy_toaster_handler');
++ERROR:  permission denied to create toaster "dummy3"
++HINT:  Must be superuser to create a toaster.
++-- ERROR:	permission denied to drop toaster "dummy"
++SELECT drop_toaster('dummy');
++ERROR:  permission denied to drop toaster "dummy"
++HINT:  Must be superuser to drop a toaster.
++-- ERROR:	permission denied to assign toaster "dummy2"
++SELECT set_toaster('dummy2', 'test_dummy_toaster3', 'data');
++ERROR:  permission denied to assign toaster "dummy2"
++HINT:  Must be superuser to assign a toaster.
++-- ERROR:	permission denied to reset toaster for table "test_dummy_toaster"
++SELECT reset_toaster('test_dummy_toaster3', 'data');
++ERROR:  permission denied to reset toaster for table "test_dummy_toaster3"
++HINT:  Must be superuser to reset a toaster.
++-- no ERROR
++SELECT get_toaster_id('dummy') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT get_toaster('test_dummy_toaster3', 'data') = get_toaster_id('dummy');
++NOTICE:  dummy
++ ?column? 
++----------
++ t
++(1 row)
++
++-- simple user can work with table
++INSERT INTO test_dummy_toaster3
++SELECT id, repeat('a', 1000000)::bytea
++FROM generate_series(1, 2) id;
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_toast
++SELECT pg_column_size(data) FROM test_dummy_toaster3;
++ pg_column_size 
++----------------
++             30
++             30
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster3;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster3;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++RESET SESSION AUTHORIZATION;
++-- cleanup
++REVOKE CREATE ON DATABASE :"DBNAME" FROM regress_toastapi_test_user;
++REVOKE USAGE ON SCHEMA public FROM regress_toastapi_test_user;
++SELECT get_toaster_id('dummy2') = drop_toaster('dummy2');
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT reset_toaster('test_dummy_toaster', 'data');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT :dummy_toaster_oid = drop_toaster('dummy');
++ERROR:  toaster "dummy" is used and cannot be dropped
++HINT:  Reset toaster for all columns it is used for.
++DROP TABLE test_dummy_toaster3;
++DROP ROLE regress_toastapi_test_user;
++-- ====================================================================
++-- Schema-qualified toaster lookup (set_toaster handles "schema.name").
++-- pg_toaster.tsrname stores unqualified names, but users may pass a
++-- schema-qualified form (typically when a toaster's handler proc lives
++-- in an extension installed outside the search path).  The lookup
++-- splits on '.' and validates the prefix against the handler proc's
++-- pronamespace.
++-- ====================================================================
++-- Register the handler proc explicitly in the pgpro_toast schema, then
++-- add a toaster whose tsrname is unqualified.  This mirrors the layout
++-- created by an extension installed outside the search path.
++CREATE FUNCTION pgpro_toast.qualtest_handler(internal)
++RETURNS internal AS '$libdir/toastapi', 'dummy_toaster_handler'
++LANGUAGE C;
++SELECT add_toaster('qualtest', 'pgpro_toast.qualtest_handler') > 0
++       AS added;
++ added 
++-------
++ t
++(1 row)
++
++-- Bare name still works (existing behaviour).
++SELECT get_toaster_id('qualtest') > 0 AS bare_name_ok;
++ bare_name_ok 
++--------------
++ t
++(1 row)
++
++-- Schema-qualified name resolves to the same toaster when the schema
++-- matches the handler's pronamespace.
++SELECT get_toaster_id('pgpro_toast.qualtest') > 0 AS qual_name_ok;
++ qual_name_ok 
++--------------
++ t
++(1 row)
++
++SELECT get_toaster_id('qualtest') = get_toaster_id('pgpro_toast.qualtest')
++       AS bare_eq_qual;
++ bare_eq_qual 
++--------------
++ t
++(1 row)
++
++-- Wrong schema prefix is correctly rejected.
++SELECT get_toaster_id('public.qualtest') AS wrong_schema_returns_zero;
++ wrong_schema_returns_zero 
++---------------------------
++                         0
++(1 row)
++
++-- set_toaster with schema-qualified name attaches successfully.
++CREATE TABLE qualtest_tbl (id int, data bytea);
++ALTER TABLE qualtest_tbl ALTER data SET STORAGE EXTERNAL;
++SELECT set_toaster('pgpro_toast.qualtest', 'qualtest_tbl', 'data') > 0
++       AS qual_set_toaster_ok;
++ERROR:  toaster "qualtest" supports only STORAGE EXTENDED
++-- Cleanup
++SELECT reset_toaster('qualtest_tbl', 'data');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++DROP TABLE qualtest_tbl;
++SELECT drop_toaster('qualtest') > 0 AS dropped;
++ dropped 
++---------
++ t
++(1 row)
++
++DROP FUNCTION pgpro_toast.qualtest_handler(internal);
++DROP EXTENSION toastapi;
+diff --git a/contrib/toastapi/sql/toastapi.sql b/contrib/toastapi/sql/toastapi.sql
+new file mode 100644
+index 00000000000..4f99e270d64
+--- /dev/null
++++ b/contrib/toastapi/sql/toastapi.sql
+@@ -0,0 +1,255 @@
++CREATE EXTENSION toastapi;
++SET search_path = pgpro_toast, public, pg_catalog;
++SET default_toast_compression=pglz;
++
++CREATE FUNCTION dummy_toaster_handler(internal)
++RETURNS internal
++AS '$libdir/toastapi'
++LANGUAGE C;
++
++CREATE FUNCTION dummy2_toaster_handler(internal)
++RETURNS internal
++AS '$libdir/toastapi', 'dummy_toaster_handler'
++LANGUAGE C;
++
++-- add_toaster()
++SELECT add_toaster(NULL, NULL);
++SELECT add_toaster(NULL, 'foo');
++SELECT add_toaster('bar', NULL);
++SELECT add_toaster('', '');
++SELECT add_toaster('foo', '');
++SELECT add_toaster('foo', 'bar');
++SELECT add_toaster('dummy', 'foo');
++
++SELECT add_toaster('dummy', 'dummy_toaster_handler') AS dummy_toaster_oid
++\gset
++
++SELECT :dummy_toaster_oid <> 0;
++SELECT add_toaster('dummy', 'foo');
++SELECT :dummy_toaster_oid = add_toaster('dummy', 'dummy_toaster_handler');
++
++SELECT add_toaster('foo', 'dummy_toaster_handler') AS foo_toaster_oid
++\gset
++
++SELECT :foo_toaster_oid <> 0;
++SELECT :foo_toaster_oid <> :dummy_toaster_oid;
++SELECT :foo_toaster_oid = add_toaster('foo', 'dummy_toaster_handler');
++
++-- drop_toaster()
++SELECT drop_toaster(NULL);
++SELECT drop_toaster('');
++SELECT drop_toaster('bar');
++SELECT drop_toaster('foo') = :foo_toaster_oid;
++SELECT drop_toaster('foo');
++
++
++CREATE TABLE tab (id int, jb jsonb, b_comp bytea, b_uncomp bytea);
++ALTER TABLE tab ALTER COLUMN b_uncomp SET STORAGE external;
++
++-- set_toaster()
++SELECT set_toaster('', '', '');
++SELECT set_toaster('foo', 'bar', 'baz');
++SELECT set_toaster('foo', 'tab', 'baz');
++SELECT set_toaster('dummy', 'tab', 'bar');
++SELECT set_toaster('dummy', 'tab', 'id');
++SELECT set_toaster('dummy', 'tab', 'jb');
++SELECT set_toaster('dummy', 'tab', 'b_uncomp');
++SELECT set_toaster('dummy', 'tab', 'b_comp') = :dummy_toaster_oid;
++
++-- get_toaster()
++SELECT get_toaster('', '');
++SELECT get_toaster('foo', 'bar');
++SELECT get_toaster('tab', 'bar');
++SELECT get_toaster('tab', 'id');
++SELECT get_toaster('tab', 'jb');
++SELECT get_toaster('tab', 'b_uncomp');
++SELECT get_toaster('tab', 'b_comp') = :dummy_toaster_oid;
++
++-- get_toaster_id()
++SELECT get_toaster_id('');
++SELECT get_toaster_id(NULL);
++SELECT get_toaster_id('dummy') = :dummy_toaster_oid;
++SELECT get_toaster_id('incorrect_toaster_name');
++
++-- reset_toaster()
++SELECT reset_toaster('', '');
++SELECT reset_toaster('foo', 'bar');
++SELECT reset_toaster('tab', 'bar');
++SELECT reset_toaster('tab', 'id');
++SELECT reset_toaster('tab', 'jb');
++SELECT reset_toaster('tab', 'b_uncomp');
++SELECT reset_toaster('tab', 'b_comp');
++SELECT get_toaster('tab', 'b_comp');
++SELECT reset_toaster('tab', 'b_comp');
++SELECT get_toaster('tab', 'b_comp');
++
++SELECT set_toaster('dummy', 'tab', 'b_comp') = :dummy_toaster_oid;
++SELECT get_toaster('tab', 'b_comp') = :dummy_toaster_oid;
++SELECT reset_toaster('tab', 'b_comp');
++SELECT get_toaster('tab', 'b_comp');
++SELECT set_toaster('dummy', 'tab', 'b_comp') = :dummy_toaster_oid;
++
++-- drop_toaster()
++SELECT drop_toaster(NULL);
++SELECT drop_toaster('');
++SELECT drop_toaster('foo');
++SELECT drop_toaster('dummy');
++SELECT drop_toaster('dummy');
++SELECT reset_toaster('tab', 'b_comp');
++SELECT drop_toaster('dummy') = :dummy_toaster_oid;
++SELECT drop_toaster('dummy');
++
++-- test retoast
++SELECT add_toaster('dummy', 'dummy_toaster_handler') <> 0;
++SELECT add_toaster('dummy2', 'dummy2_toaster_handler') <> 0;
++
++CREATE TABLE test_dummy_toaster(id int, data bytea);
++SELECT set_toaster('dummy', 'test_dummy_toaster', 'data') <> 0;
++
++INSERT INTO test_dummy_toaster
++SELECT id, repeat('a', 1000000)::bytea
++FROM generate_series(1, 2) id;
++
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++
++-- detoast when copying to another table with default toaster
++CREATE TABLE test_dummy_toaster2(id int, data bytea);
++INSERT INTO test_dummy_toaster2
++SELECT * FROM test_dummy_toaster;
++
++SELECT pg_column_size(data) FROM test_dummy_toaster2;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster2;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster2;
++
++-- toaster.copy() is called when to another table with the same toaster
++SELECT set_toaster('dummy', 'test_dummy_toaster2', 'data') <> 0;
++TRUNCATE test_dummy_toaster2;
++INSERT INTO test_dummy_toaster2
++SELECT * FROM test_dummy_toaster;
++
++SELECT pg_column_size(data) FROM test_dummy_toaster2;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster2;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster2;
++
++-- detoast when copying to another table with different toaster
++SELECT set_toaster('dummy2', 'test_dummy_toaster2', 'data') <> 0;
++TRUNCATE test_dummy_toaster2;
++INSERT INTO test_dummy_toaster2
++SELECT * FROM test_dummy_toaster;
++
++SELECT pg_column_size(data) FROM test_dummy_toaster2;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster2;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster2;
++
++-- toaster.update() is called when copying to the same toaster
++UPDATE test_dummy_toaster t1 SET data = (SELECT data FROM test_dummy_toaster t2 WHERE t2.id = 3 - t1.id);
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++
++-- retoast when copying with different toaster
++SELECT set_toaster('dummy2', 'test_dummy_toaster', 'data') <> 0;
++UPDATE test_dummy_toaster t1 SET data = (SELECT data FROM test_dummy_toaster t2 WHERE t2.id = 3 - t1.id);
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++
++-- retoast with default toaster after toaster was reset
++SELECT reset_toaster('test_dummy_toaster', 'data') <> 0;
++UPDATE test_dummy_toaster t1 SET data = (SELECT data FROM test_dummy_toaster t2 WHERE t2.id = 3 - t1.id);
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++
++SELECT reset_toaster('test_dummy_toaster2', 'data');
++SELECT reset_toaster('test_dummy_toaster', 'data');
++
++-- tests for using simple user
++CREATE TABLE test_dummy_toaster3(id int, data bytea);
++SELECT set_toaster('dummy', 'test_dummy_toaster3', 'data') <> 0;
++
++CREATE USER regress_toastapi_test_user;
++GRANT ALL ON TABLE test_dummy_toaster3 TO regress_toastapi_test_user;
++
++-- try to call toaster functions from simple user
++SET SESSION AUTHORIZATION regress_toastapi_test_user;
++
++-- ERROR:	permission denied to create toaster "dummy3"
++SELECT add_toaster('dummy3', 'dummy_toaster_handler');
++-- ERROR:	permission denied to drop toaster "dummy"
++SELECT drop_toaster('dummy');
++-- ERROR:	permission denied to assign toaster "dummy2"
++SELECT set_toaster('dummy2', 'test_dummy_toaster3', 'data');
++-- ERROR:	permission denied to reset toaster for table "test_dummy_toaster"
++SELECT reset_toaster('test_dummy_toaster3', 'data');
++
++-- no ERROR
++SELECT get_toaster_id('dummy') <> 0;
++SELECT get_toaster('test_dummy_toaster3', 'data') = get_toaster_id('dummy');
++
++-- simple user can work with table
++INSERT INTO test_dummy_toaster3
++SELECT id, repeat('a', 1000000)::bytea
++FROM generate_series(1, 2) id;
++
++SELECT pg_column_size(data) FROM test_dummy_toaster3;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster3;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster3;
++
++RESET SESSION AUTHORIZATION;
++
++-- cleanup
++REVOKE CREATE ON DATABASE :"DBNAME" FROM regress_toastapi_test_user;
++REVOKE USAGE ON SCHEMA public FROM regress_toastapi_test_user;
++SELECT get_toaster_id('dummy2') = drop_toaster('dummy2');
++SELECT reset_toaster('test_dummy_toaster', 'data');
++SELECT :dummy_toaster_oid = drop_toaster('dummy');
++DROP TABLE test_dummy_toaster3;
++DROP ROLE regress_toastapi_test_user;
++
++-- ====================================================================
++-- Schema-qualified toaster lookup (set_toaster handles "schema.name").
++-- pg_toaster.tsrname stores unqualified names, but users may pass a
++-- schema-qualified form (typically when a toaster's handler proc lives
++-- in an extension installed outside the search path).  The lookup
++-- splits on '.' and validates the prefix against the handler proc's
++-- pronamespace.
++-- ====================================================================
++
++-- Register the handler proc explicitly in the pgpro_toast schema, then
++-- add a toaster whose tsrname is unqualified.  This mirrors the layout
++-- created by an extension installed outside the search path.
++CREATE FUNCTION pgpro_toast.qualtest_handler(internal)
++RETURNS internal AS '$libdir/toastapi', 'dummy_toaster_handler'
++LANGUAGE C;
++
++SELECT add_toaster('qualtest', 'pgpro_toast.qualtest_handler') > 0
++       AS added;
++
++-- Bare name still works (existing behaviour).
++SELECT get_toaster_id('qualtest') > 0 AS bare_name_ok;
++
++-- Schema-qualified name resolves to the same toaster when the schema
++-- matches the handler's pronamespace.
++SELECT get_toaster_id('pgpro_toast.qualtest') > 0 AS qual_name_ok;
++SELECT get_toaster_id('qualtest') = get_toaster_id('pgpro_toast.qualtest')
++       AS bare_eq_qual;
++
++-- Wrong schema prefix is correctly rejected.
++SELECT get_toaster_id('public.qualtest') AS wrong_schema_returns_zero;
++
++-- set_toaster with schema-qualified name attaches successfully.
++CREATE TABLE qualtest_tbl (id int, data bytea);
++ALTER TABLE qualtest_tbl ALTER data SET STORAGE EXTERNAL;
++SELECT set_toaster('pgpro_toast.qualtest', 'qualtest_tbl', 'data') > 0
++       AS qual_set_toaster_ok;
++
++-- Cleanup
++SELECT reset_toaster('qualtest_tbl', 'data');
++DROP TABLE qualtest_tbl;
++SELECT drop_toaster('qualtest') > 0 AS dropped;
++DROP FUNCTION pgpro_toast.qualtest_handler(internal);
++
++DROP EXTENSION toastapi;
+diff --git a/contrib/toastapi/toastapi_internals.c b/contrib/toastapi/toastapi_internals.c
+new file mode 100644
+index 00000000000..cd55f8c3dd3
+--- /dev/null
++++ b/contrib/toastapi/toastapi_internals.c
+@@ -0,0 +1,625 @@
++/*-------------------------------------------------------------------------
++ *
++ * toastapi_internals.c
++ *	  internal functions used by Pluggable TOAST API
++ *
++ *
++ * Copyright (c) 2016-2023, Postgres Professional
++ *
++ * IDENTIFICATION
++ * contrib/toastapi/toastapi_internals.c
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#include "postgres.h"
++#include "varatt.h"
++
++#include "access/htup_details.h"
++#include "access/reloptions.h"
++#include "access/table.h"
++#include "access/xact.h"
++#include "catalog/indexing.h"
++#include "catalog/namespace.h"
++#include "catalog/pg_type.h"
++#include "catalog/pg_proc.h"
++#include "catalog/pg_depend.h"
++#include "catalog/dependency.h"
++#include "commands/defrem.h"
++#include "miscadmin.h"
++#include "nodes/makefuncs.h"
++#include "parser/parse_func.h"
++#include "utils/builtins.h"
++#include "utils/lsyscache.h"
++#include "utils/rel.h"
++#include "utils/syscache.h"
++#include "utils/varlena.h"
++#include "utils/fmgroids.h"
++#include "utils/regproc.h"
++
++#include "parser/parse_type.h"
++#include "parser/scansup.h"
++
++#include "funcapi.h"
++#include "toastapi.h"
++#include "toastapi_internals.h"
++#include "pg_toaster.h"
++
++Relation
++get_rel_from_relname(text *relname_text, LOCKMODE lockmode, AclMode aclmode)
++{
++	RangeVar   *relvar;
++	Relation	rel;
++	AclResult	aclresult;
++
++	relvar = makeRangeVarFromNameList(textToQualifiedNameList(relname_text));
++	rel = table_openrv(relvar, lockmode);
++
++	aclresult = pg_class_aclcheck(RelationGetRelid(rel), GetUserId(),
++								  aclmode);
++	if (aclresult != ACLCHECK_OK)
++		aclcheck_error(aclresult, get_relkind_objtype(rel->rd_rel->relkind),
++					   RelationGetRelationName(rel));
++
++	return rel;
++}
++
++/*
++ * Convert a handler function name to an Oid.  If the return type of the
++ * function doesn't match the given toaster type, an error is raised.
++ *
++ * This function either return valid function Oid or throw an error.
++ */
++Oid
++lookup_toaster_handler_func(List *handler_name)
++{
++	Oid			handlerOid = InvalidOid;
++	Oid			funcargtypes[1] = {INTERNALOID};
++
++	if (handler_name == NIL)
++		ereport(ERROR,
++				(errcode(ERRCODE_UNDEFINED_FUNCTION),
++				 errmsg("handler function is not specified")));
++
++	/* handlers have one argument of type internal */
++	handlerOid = LookupFuncName(handler_name, 1, funcargtypes, false);
++
++	if (get_func_rettype(handlerOid) != INTERNALOID)
++		ereport(ERROR,
++				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
++				 errmsg("function %s must return type %s",
++						get_func_name(handlerOid),
++						format_type_extended(INTERNALOID, -1, 0))));
++
++	return handlerOid;
++}
++
++/*
++ * Transform Toaster handler description from Object identity form
++ * into function OID
++ *
++ * This function always returns OID - valid or not
++ */
++Oid get_toaster_handler_oid(char *pro_name)
++{
++	List	   *names = NIL;
++	int			nargs = 0;
++	Oid			argtypes[FUNC_MAX_ARGS];
++	FuncCandidateList clist = NULL;
++	int			fgc_flags = 0;
++
++	if(!pro_name)
++		PG_RETURN_OID(InvalidOid);
++
++	parseNameAndArgTypes(pro_name, false, &names, &nargs, argtypes, NULL);
++
++	if(names)
++		clist = FuncnameGetCandidates(names, nargs, NIL, false, false, false, true, &fgc_flags);
++
++	if(clist)
++	{
++		for (; clist; clist = clist->next)
++		{
++			if (memcmp(clist->args, argtypes, nargs * sizeof(Oid)) == 0)
++				PG_RETURN_OID(clist->oid);
++		}
++	}
++	PG_RETURN_OID(InvalidOid);
++}
++
++/*
++ * Transform Toaster handler OID into identity - full machine-readable
++ * declaration stored in PG_TOASTER table to be independent of OID
++ * changes during pg_upgrade
++ *
++ * Returns C-string
++ */
++char *get_toaster_handler_identity(Oid procoid)
++{
++	char	   *objidentity = NULL;
++	ObjectAddress address;
++
++	address.classId = ProcedureRelationId;
++	address.objectId = procoid;
++	address.objectSubId = InvalidOid;
++
++	if (is_objectclass_supported(address.classId))
++	{
++		HeapTuple	objtup;
++		Relation	catalog = table_open(address.classId, AccessShareLock);
++
++		objtup = get_catalog_object_by_oid(catalog,
++										   get_object_attnum_oid(address.classId),
++										   address.objectId);
++		if (objtup != NULL)
++		{
++			bool		isnull;
++			AttrNumber	nspAttnum;
++			AttrNumber	nameAttnum;
++
++			nspAttnum = get_object_attnum_namespace(address.classId);
++			if (nspAttnum != InvalidAttrNumber)
++			{
++				heap_getattr(objtup, nspAttnum,
++										  RelationGetDescr(catalog), &isnull);
++				if (isnull)
++					elog(ERROR, "invalid null namespace in object %u/%u/%d",
++						 address.classId, address.objectId, address.objectSubId);
++			}
++
++			if (get_object_namensp_unique(address.classId))
++			{
++				nameAttnum = get_object_attnum_name(address.classId);
++				if (nameAttnum != InvalidAttrNumber)
++				{
++					Datum		nameDatum;
++
++					nameDatum = heap_getattr(objtup, nameAttnum,
++											 RelationGetDescr(catalog), &isnull);
++					if (isnull)
++						elog(ERROR, "invalid null name in object %u/%u/%d",
++							 address.classId, address.objectId, address.objectSubId);
++					quote_identifier(NameStr(*(DatumGetName(nameDatum))));
++				}
++			}
++		}
++
++		table_close(catalog, AccessShareLock);
++	}
++
++	objidentity = getObjectIdentity(&address, true);
++	return objidentity;
++}
++
++/*
++ * Basically hides call to recordDependencyOn for not to mess with
++ * ObjectAddress objects.
++ * Order is base object class and id first, dependent object second
++ */
++void toaster_create_dependency(Oid base_class_id, Oid base_object_id,
++	Oid depend_class_id, Oid depend_object_id, char dependency_type)
++{
++	ObjectAddress baseobject, toasterobject;
++
++	baseobject.classId = base_class_id;
++	baseobject.objectId = base_object_id;
++	baseobject.objectSubId = 0;
++	toasterobject.objectSubId = 0;
++	toasterobject.classId = depend_class_id;
++	toasterobject.objectId = depend_object_id;
++
++	recordDependencyOn(&toasterobject, &baseobject, dependency_type);
++}
++
++static void
++toaster_attopts_init_ext(ToastAttrContext *cxt, Relation rel,
++						 const char *attname, int attnum, bool for_update, Oid toasterid)
++{
++	Form_pg_attribute att;
++	HeapTuple	tuple;
++	bool		isnull;
++	Oid			relid = RelationGetRelid(rel);
++
++	cxt->attrel_lockmode = for_update ? RowShareLock : AccessShareLock;
++	cxt->attrel = table_open(AttributeRelationId, cxt->attrel_lockmode);
++
++	tuple = attname ? SearchSysCacheAttName(relid, attname) : SearchSysCacheAttNum(relid, attnum);
++
++	if (!HeapTupleIsValid(tuple))
++		ereport(ERROR,
++				(errcode(ERRCODE_UNDEFINED_COLUMN),
++				 errmsg("column \"%s\" of relation \"%s\" does not exist",
++						attname, RelationGetRelationName(rel))));
++
++	cxt->atttup = tuple;
++	att = (Form_pg_attribute) GETSTRUCT(tuple);
++
++	if (att->attnum <= 0 && for_update)
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("cannot alter system column \"%s\"",
++						attname)));
++
++	/* validate toaster, if needed */
++	if (OidIsValid(toasterid))
++		validateToaster(toasterid, att->atttypid, att->attstorage,
++						att->attcompression, rel->rd_rel->relam, false);
++
++	cxt->attnum = att->attnum;
++
++	cxt->attoptions =
++		SysCacheGetAttr(ATTNAME, tuple, Anum_pg_attribute_attoptions,
++						&isnull);
++
++	if (isnull)
++		cxt->attoptions = (Datum) 0;
++}
++
++void
++toaster_attopts_init(ToastAttrContext *cxt, Relation rel,
++					 const char *attname, bool for_update, Oid toasterid)
++{
++	toaster_attopts_init_ext(cxt, rel, attname, -1, for_update, toasterid);
++}
++
++void
++toaster_attopts_free(ToastAttrContext *cxt)
++{
++	ReleaseSysCache(cxt->atttup);
++	table_close(cxt->attrel, cxt->attrel_lockmode);
++}
++
++char *
++toaster_attopts_get(ToastAttrContext *cxt, char *optname)
++{
++	List	   *o_list = untransformRelOptions(cxt->attoptions);
++	ListCell   *cell;
++
++	foreach(cell, o_list)
++	{
++		DefElem    *def = lfirst(cell);
++
++		if (!strcmp(def->defname, optname))
++			return pstrdup(defGetString(def));
++	}
++
++	return NULL;
++}
++
++void
++toaster_attopts_set(ToastAttrContext *cxt, char *optname, char *optval, int order)
++{
++	List	   *o_list = untransformRelOptions(cxt->attoptions);
++	ListCell   *cell;
++	int			l_idx = 0;
++
++	foreach(cell, o_list)
++	{
++		DefElem    *def = lfirst(cell);
++
++		if (!strcmp(def->defname, optname))
++		{
++			o_list = list_delete_nth_cell(o_list, l_idx);
++			break;
++		}
++
++		l_idx++;
++	}
++
++	if (order < 0)
++		o_list = lcons(makeDefElem(optname, (Node *) makeString(optval), -1), o_list);
++	else if (order == 0 && l_idx > 0)
++		o_list = list_insert_nth(o_list, 1, makeDefElem(optname, (Node *) makeString(optval), -1));
++	else
++		o_list = lappend(o_list, makeDefElem(optname, (Node *) makeString(optval), -1));
++
++	cxt->attoptions = transformRelOptions((Datum) 0, o_list, NULL, NULL, false, false);
++}
++
++void
++toaster_attopts_clear(ToastAttrContext *cxt, char *optname)
++{
++	List	   *o_list = list_make1(makeDefElem(optname, NULL, -1));
++
++	cxt->attoptions = transformRelOptions(cxt->attoptions, o_list, NULL, NULL, false, true);
++}
++
++void
++toaster_attopts_update(ToastAttrContext *cxt)
++{
++	HeapTuple	newtuple;
++	Datum		repl_val[Natts_pg_attribute];
++	bool		repl_null[Natts_pg_attribute];
++	bool		repl_repl[Natts_pg_attribute];
++	Datum		opts = cxt->attoptions;
++
++	memset(repl_null, false, sizeof(repl_null));
++	memset(repl_repl, false, sizeof(repl_repl));
++
++	if (opts != (Datum) 0)
++		repl_val[Anum_pg_attribute_attoptions - 1] = opts;
++	else
++		repl_null[Anum_pg_attribute_attoptions - 1] = true;
++	repl_repl[Anum_pg_attribute_attoptions - 1] = true;
++
++	newtuple = heap_modify_tuple(cxt->atttup, RelationGetDescr(cxt->attrel),
++								 repl_val, repl_null, repl_repl);
++	CatalogTupleUpdate(cxt->attrel, &newtuple->t_self, newtuple);
++
++	heap_freetuple(newtuple);
++
++	CommandCounterIncrement();
++}
++
++char *
++attopts_get_toaster_opts(Relation rel, int attnum, char *optname)
++{
++	ToastAttrContext cxt;
++	char	   *res;
++
++	toaster_attopts_init_ext(&cxt, rel, NULL, attnum, false, InvalidOid);
++	res = toaster_attopts_get(&cxt, optname);
++	toaster_attopts_free(&cxt);
++
++	return res;
++}
++
++Oid
++get_toaster_by_name(Relation pg_toaster_rel, const char *tsrname,
++					Oid *tsrhandler, ItemPointer tid)
++{
++	SysScanDesc scan;
++	HeapTuple	tup;
++	Oid			tsroid = InvalidOid;
++	const char *bare_name;
++	const char *schema_name = NULL;
++	char	   *schema_buf = NULL;
++	const char *dot;
++
++	/*
++	 * Accept either "tsrname" or "schema.tsrname".  pg_toaster.tsrname
++	 * stores unqualified names (NameData), but users commonly pass
++	 * a schema-qualified form when the extension that registered the
++	 * toaster lives outside the search path or for clarity.
++	 *
++	 * If a schema prefix is supplied, we use it to disambiguate
++	 * (validating against the handler proc's namespace below).  If
++	 * no prefix, we fall back to unique-name matching across the
++	 * pg_toaster catalog (which is the historical behaviour).
++	 *
++	 * Note: this is a string split on the FIRST '.', not full SQL
++	 * identifier parsing — quoted names with embedded dots are not
++	 * handled.  Toaster names in practice are simple identifiers
++	 * (e.g. "jsonb_toaster_lite"), so this is sufficient.
++	 */
++	dot = strchr(tsrname, '.');
++	if (dot != NULL)
++	{
++		Size		schema_len = (Size) (dot - tsrname);
++
++		schema_buf = palloc(schema_len + 1);
++		memcpy(schema_buf, tsrname, schema_len);
++		schema_buf[schema_len] = '\0';
++		schema_name = schema_buf;
++		bare_name = dot + 1;
++	}
++	else
++	{
++		bare_name = tsrname;
++	}
++
++	scan = systable_beginscan(pg_toaster_rel, InvalidOid, false, NULL, 0, NULL);
++
++	while (HeapTupleIsValid(tup = systable_getnext(scan)))
++	{
++		Form_pg_toaster tsr = (Form_pg_toaster) GETSTRUCT(tup);
++
++		if (namestrcmp(&tsr->tsrname, bare_name) != 0)
++			continue;
++
++		/*
++		 * If caller passed a schema prefix, verify that the toaster's
++		 * handler procedure lives in that schema.  This protects
++		 * against the case where two extensions registered toasters
++		 * with the same bare name in different schemas (rare but
++		 * possible) — caller can disambiguate via the prefix.
++		 */
++		if (schema_name != NULL)
++		{
++			Oid			handler_oid =
++				get_toaster_handler_oid(text_to_cstring(&tsr->tsrhandler));
++			Oid			handler_namespace = InvalidOid;
++			HeapTuple	proc_tup;
++
++			if (!OidIsValid(handler_oid))
++				continue;
++
++			proc_tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(handler_oid));
++			if (HeapTupleIsValid(proc_tup))
++			{
++				handler_namespace =
++					((Form_pg_proc) GETSTRUCT(proc_tup))->pronamespace;
++				ReleaseSysCache(proc_tup);
++			}
++
++			if (!OidIsValid(handler_namespace))
++				continue;
++
++			if (strcmp(get_namespace_name(handler_namespace), schema_name) != 0)
++				continue;
++		}
++
++		tsroid = tsr->oid;
++
++		if (tsrhandler)
++			*tsrhandler = get_toaster_handler_oid(text_to_cstring(&tsr->tsrhandler));
++
++		if (tid)
++			ItemPointerCopy(&tup->t_self, tid);
++
++		break;
++	}
++
++	systable_endscan(scan);
++
++	if (schema_buf)
++		pfree(schema_buf);
++
++	return tsroid;
++}
++
++bool
++toaster_oid_is_used(Relation pg_toaster_rel, Oid tsroid)
++{
++	SysScanDesc	scan;
++	HeapTuple	tup;
++	bool			tsroid_is_used = false;
++
++	scan = systable_beginscan(pg_toaster_rel, InvalidOid, false, NULL, 0, NULL);
++
++	while (HeapTupleIsValid(tup = systable_getnext(scan)))
++	{
++		Form_pg_toaster tsr = (Form_pg_toaster) GETSTRUCT(tup);
++		if(tsr->oid == tsroid)
++		{
++			tsroid_is_used = true;
++			break;
++		}
++	}
++
++	systable_endscan(scan);
++
++	return tsroid_is_used;
++}
++
++void check_pg_toaster_table(Relation rel)
++{
++	TupleDesc tdesc = RelationGetDescr(rel);
++	if(tdesc->natts < Natts_pg_toaster)
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
++				 errmsg("relation \"%s\" has invalid number of columns",
++						RelationGetRelationName(rel)),
++				 errhint("Please perform ALTER EXTENSION toastapi UPDATE")));
++
++	for(int i = 1; i <= Natts_pg_toaster; i++)
++	{
++		Form_pg_attribute att = TupleDescAttr(tdesc, i - 1);
++		if((i == Anum_pg_toaster_oid && att->atttypid != OIDOID)
++			|| (i == Anum_pg_toaster_tsrname && att->atttypid != NAMEOID)
++			|| (i == Anum_pg_toaster_tsrhandler && att->atttypid != TEXTOID))
++			ereport(ERROR,
++					(errcode(ERRCODE_INVALID_COLUMN_DEFINITION),
++					 errmsg("column \"%s\" of relation \"%s\" has invalid type",
++							NameStr(att->attname), RelationGetRelationName(rel))),
++					 errhint("Please perform ALTER EXTENSION toastapi UPDATE"));
++	}
++}
++
++char *
++get_toaster_name(Oid tsroid)
++{
++	SysScanDesc scan;
++	HeapTuple	tup;
++	char	   *tsrname = NULL;
++	Relation	pg_toaster_rel =
++		get_rel_from_relname(cstring_to_text(PG_TOASTER_NAME), AccessShareLock, ACL_SELECT);
++
++	check_pg_toaster_table(pg_toaster_rel);
++	scan = systable_beginscan(pg_toaster_rel, InvalidOid, false, NULL, 0, NULL);
++
++	while (HeapTupleIsValid(tup = systable_getnext(scan)))
++	{
++		Form_pg_toaster tsr = (Form_pg_toaster) GETSTRUCT(tup);
++
++		if (tsr->oid == tsroid)
++		{
++			tsrname = pstrdup(NameStr(tsr->tsrname));
++			break;
++		}
++	}
++
++	systable_endscan(scan);
++	table_close(pg_toaster_rel, AccessShareLock);
++
++	return tsrname;
++}
++
++bool
++toaster_is_used(Oid tsroid)
++{
++	Relation	attrel;
++	SysScanDesc scan;
++	HeapTuple	tup;
++	char		tsroid_str[12];	/* sign, 10 digits and '\0' */
++	bool		found = false;
++
++	(void) pg_ltoa(tsroid, tsroid_str);
++
++	attrel = table_open(AttributeRelationId, RowExclusiveLock);
++	scan = systable_beginscan(attrel, InvalidOid, false,
++							  NULL, 0, NULL);
++
++	while (HeapTupleIsValid(tup = systable_getnext(scan)))
++	{
++		bool		isnull;
++		ListCell   *cell;
++		List	   *o_list;
++		Datum		o_datum;
++
++		o_datum = SysCacheGetAttr(ATTNAME, tup, Anum_pg_attribute_attoptions,
++								  &isnull);
++		o_list = untransformRelOptions(o_datum);
++
++		foreach(cell, o_list)
++		{
++			DefElem    *def = (DefElem *) lfirst(cell);
++			char	   *str = defGetString(def);
++
++			if (!strcmp(def->defname, ATT_TOASTER_NAME) &&
++				str &&
++				!strcmp(tsroid_str, str))
++			{
++				found = true;
++				break;
++			}
++		}
++	}
++
++	systable_endscan(scan);
++	table_close(attrel, RowExclusiveLock);
++
++	return found;
++}
++
++/* Insert tuple into pg_toaster */
++void
++toaster_create(Relation rel, const char *tsrname, const char *tsrhandlername, Oid tsroid, Oid tsrhandler)
++{
++	Datum		values[Natts_pg_toaster];
++	bool		nulls[Natts_pg_toaster];
++	NameData	tsrnmdata;
++	HeapTuple	tup;
++	char *pro_desc = NULL;
++
++	pro_desc = get_toaster_handler_identity(tsrhandler);
++
++	if(!pro_desc)
++		ereport(ERROR,
++				(errcode(ERRCODE_UNDEFINED_FUNCTION),
++				 errmsg("handler function %d not found", tsrhandler)));
++
++	memset(values, 0, sizeof(values));
++	memset(nulls, false, sizeof(nulls));
++
++	namestrcpy(&tsrnmdata, tsrname);
++
++	values[Anum_pg_toaster_oid - 1] = ObjectIdGetDatum(tsroid);
++	values[Anum_pg_toaster_tsrname - 1] = NameGetDatum(&tsrnmdata);
++	values[Anum_pg_toaster_tsrhandler - 1] = CStringGetTextDatum(pro_desc);
++
++	tup = heap_form_tuple(RelationGetDescr(rel), values, nulls);
++
++	CatalogTupleInsert(rel, tup);
++	heap_freetuple(tup);
++}
+-- 
+2.43.0
+

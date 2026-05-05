@@ -1,0 +1,66 @@
+From 8e9a0cf35bcccf0c30e4eccc3a2d34b9381da491 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Tue, 22 Feb 2022 21:00:57 +0300
+Subject: [PATCH 059/127] Add context to JsonValueFlatten()
+
+---
+ src/backend/utils/adt/jsonb_util.c | 4 ++--
+ src/include/utils/json_generic.h   | 6 +++---
+ 2 files changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 048e180954..e3da45b4af 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -165,7 +165,7 @@ JsonContainerFlatten(JsonContainer *jc, JsonValueEncoder encoder,
+  */
+ void *
+ JsonValueFlatten(const JsonValue *val, JsonValueEncoder encoder,
+-				 JsonContainerOps *ops)
++				 JsonContainerOps *ops, void *cxt)
+ {
+ 	if (val->type == jbvBinary)
+ 		return JsonContainerFlatten(val->val.binary.data, encoder, ops, val);
+@@ -180,7 +180,7 @@ JsonValueFlatten(const JsonValue *val, JsonValueEncoder encoder,
+ 		Assert(val->type == jbvObject || val->type == jbvArray);
+ 	}
+ 
+-	return JsonEncode(val, encoder, NULL);
++	return JsonEncode(val, encoder, cxt);
+ }
+ 
+ /*
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index 69748f21d5..709a9fd1dc 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -92,7 +92,7 @@ typedef JsonContainer JsonbContainer;
+ 		PointerGetDatum(JsonFlatten(json, JsonbEncode, &jsonbContainerOps))
+ 
+ #define JsonValueToJsonbDatum(jv) \
+-	PointerGetDatum(JsonValueFlatten(jv, JsonbEncode, &jsonbContainerOps))
++	PointerGetDatum(JsonValueFlatten(jv, JsonbEncode, &jsonbContainerOps, NULL))
+ 
+ #define JsonbPGetDatum(json)		JsonFlattenToJsonbDatum(json)
+ 
+@@ -294,7 +294,7 @@ extern void *JsonContainerFlatten(JsonContainer *jc, JsonValueEncoder encoder,
+ 								  JsonContainerOps *ops, const JsonValue *binary);
+ 
+ extern void *JsonValueFlatten(const JsonValue *val, JsonValueEncoder encoder,
+-							  JsonContainerOps *ops);
++							  JsonContainerOps *ops, void *cxt);
+ extern void *JsonEncode(const JsonbValue *val, JsonValueEncoder encoder, void *cxt);
+ 
+ static inline void *
+@@ -306,7 +306,7 @@ JsonFlatten(Json *json, JsonValueEncoder encoder, JsonContainerOps *ops)
+ extern void JsonbEncode(StringInfo, const JsonValue *, void *cxt);
+ 
+ #define JsonValueToJsonb(val) \
+-		JsonValueFlatten(val, JsonbEncode, &jsonbContainerOps)
++		JsonValueFlatten(val, JsonbEncode, &jsonbContainerOps, NULL)
+ 
+ extern int lengthCompareJsonbStringValue(const void *a, const void *b);
+ extern int lengthCompareJsonbString(const char *val1, int len1,
+-- 
+2.43.0
+

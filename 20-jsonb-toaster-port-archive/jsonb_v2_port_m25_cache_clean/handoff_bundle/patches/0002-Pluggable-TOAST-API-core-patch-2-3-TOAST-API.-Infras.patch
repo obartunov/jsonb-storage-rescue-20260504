@@ -1,0 +1,3934 @@
+From 5aed9e9d43703566e3a8078fa9ed8a523a6cafa6 Mon Sep 17 00:00:00 2001
+From: Nikita Malakhov <n.malakhov@postgrespro.ru>
+Date: Fri, 24 Apr 2026 23:47:11 +0300
+Subject: [PATCH 02/10] Pluggable TOAST API - core patch [2/3] - TOAST API.
+ Infrastructure for custom TOAST facilities
+
+---
+ contrib/Makefile                        |   2 +
+ contrib/toastapi/Makefile               |  29 ++
+ contrib/toastapi/README.toastapi        | 614 ++++++++++++++++++++++
+ contrib/toastapi/dummy_toaster.c        | 150 ++++++
+ contrib/toastapi/expected/toastapi.out  | 661 ++++++++++++++++++++++++
+ contrib/toastapi/meson.build            |  29 ++
+ contrib/toastapi/pg_toaster.h           |  42 ++
+ contrib/toastapi/pg_toastrel.h          |  61 +++
+ contrib/toastapi/sql/toastapi.sql       | 211 ++++++++
+ contrib/toastapi/toastapi--1.0--1.1.sql |  22 +
+ contrib/toastapi/toastapi--1.0.sql      |  42 ++
+ contrib/toastapi/toastapi.c             | 365 +++++++++++++
+ contrib/toastapi/toastapi.conf          |   1 +
+ contrib/toastapi/toastapi.control       |   6 +
+ contrib/toastapi/toastapi.h             | 174 +++++++
+ contrib/toastapi/toastapi_internals.c   | 554 ++++++++++++++++++++
+ contrib/toastapi/toastapi_internals.h   |  65 +++
+ contrib/toastapi/toastapi_sqlfuncs.c    | 287 ++++++++++
+ contrib/toastapi/toastapi_sqlfuncs.h    |  31 ++
+ contrib/toastapi/toaster_cache.c        | 277 ++++++++++
+ contrib/toastapi/toaster_cache.h        |  32 ++
+ contrib/toastapi/varatt_custom.h        |  78 +++
+ 22 files changed, 3733 insertions(+)
+ create mode 100644 contrib/toastapi/Makefile
+ create mode 100644 contrib/toastapi/README.toastapi
+ create mode 100644 contrib/toastapi/dummy_toaster.c
+ create mode 100644 contrib/toastapi/expected/toastapi.out
+ create mode 100644 contrib/toastapi/meson.build
+ create mode 100644 contrib/toastapi/pg_toaster.h
+ create mode 100644 contrib/toastapi/pg_toastrel.h
+ create mode 100644 contrib/toastapi/sql/toastapi.sql
+ create mode 100644 contrib/toastapi/toastapi--1.0--1.1.sql
+ create mode 100644 contrib/toastapi/toastapi--1.0.sql
+ create mode 100644 contrib/toastapi/toastapi.c
+ create mode 100644 contrib/toastapi/toastapi.conf
+ create mode 100644 contrib/toastapi/toastapi.control
+ create mode 100644 contrib/toastapi/toastapi.h
+ create mode 100644 contrib/toastapi/toastapi_internals.c
+ create mode 100644 contrib/toastapi/toastapi_internals.h
+ create mode 100644 contrib/toastapi/toastapi_sqlfuncs.c
+ create mode 100644 contrib/toastapi/toastapi_sqlfuncs.h
+ create mode 100644 contrib/toastapi/toaster_cache.c
+ create mode 100644 contrib/toastapi/toaster_cache.h
+ create mode 100644 contrib/toastapi/varatt_custom.h
+
+diff --git a/contrib/Makefile b/contrib/Makefile
+index 7d91fe77..1c9f7856 100644
+--- a/contrib/Makefile
++++ b/contrib/Makefile
+@@ -13,6 +13,7 @@ SUBDIRS = \
+ 		bloom		\
+ 		btree_gin	\
+ 		btree_gist	\
++		bytea_toaster	\
+ 		citext		\
+ 		cube		\
+ 		dblink		\
+@@ -50,6 +51,7 @@ SUBDIRS = \
+ 		tablefunc	\
+ 		tcn		\
+ 		test_decoding	\
++		toastapi		\
+ 		tsm_system_rows \
+ 		tsm_system_time \
+ 		unaccent	\
+diff --git a/contrib/toastapi/Makefile b/contrib/toastapi/Makefile
+new file mode 100644
+index 00000000..a8d614ea
+--- /dev/null
++++ b/contrib/toastapi/Makefile
+@@ -0,0 +1,29 @@
++# contrib/toastapi/Makefile
++
++MODULE_big = toastapi
++EXTVERSION = 1.1
++OBJS = \
++	$(WIN32RES) \
++	toastapi_internals.o \
++	toastapi_sqlfuncs.o \
++	toaster_cache.o \
++	toastapi.o \
++	dummy_toaster.o
++
++EXTENSION = toastapi
++DATA = toastapi--1.0.sql toastapi--1.0--1.1.sql
++PGFILEDESC = "toastapi - Pluggable TOAST API"
++
++REGRESS_OPTS = --temp-config $(top_srcdir)/contrib/toastapi/toastapi.conf
++REGRESS = toastapi
++
++ifdef USE_PGXS
++PG_CONFIG = pg_config
++PGXS := $(shell $(PG_CONFIG) --pgxs)
++include $(PGXS)
++else
++subdir = contrib/toastapi
++top_builddir = ../..
++include $(top_builddir)/src/Makefile.global
++include $(top_srcdir)/contrib/contrib-global.mk
++endif
+diff --git a/contrib/toastapi/README.toastapi b/contrib/toastapi/README.toastapi
+new file mode 100644
+index 00000000..bc61bd3f
+--- /dev/null
++++ b/contrib/toastapi/README.toastapi
+@@ -0,0 +1,614 @@
++Pluggable TOAST
++
++I. What is Pluggable TOAST
++
++TOAST is slicing and storing an oversized value externally to Tuple.
++Currently TOAST is a part of Heap AM (Core). Not extensible, has
++same strategy for all datatypes, and not effective for structured
++data (json) or data required special workflow (bytea).
++
++Pluggable TOAST propose storing a value outside Tuple, with means
++and storage depending on a specific entity incapsulating all storage
++mechanics and hiding it from Table AM which calls it. Pluggable TOAST
++consists of TOAST API which allows calling custom value processing
++routines, and the mentioned routines - the entities we call Toasters.
++
++In short:
++How TOAST Works
++- When tuple size exceeds some internal limit (usually page size,
++  because a tuple must fit to a page) - Heap AM decides to TOAST
++  large attributes of a tuple;
++- Attribute is stored in TOAST relation. Attribute value is replaced
++  with Toast Pointer containing TOAST relation OID and value ID in
++  TOAST table;
++- 4 strategies depending on storage type;
++- TOAST does not know anything about data being TOASTed;
++
++How Pluggable TOAST Works
++- When tuple size exceeds some internal limit Heap decides to TOAST
++  large attributes. As an option we suggest special flag to force
++  value to be TOASTed despite of its size;
++- Table AM searches for implementation of TOAST according to OID
++  assigned to table's column (the Toaster).
++- Attribute is replaced with Custom Toast Pointer created by specific
++  Toaster. Custom TOAST Pointer contains information required by
++  specific Toaster to retrieve TOASTed data - Toaster OID, etc;
++- TOAST and storage details are implemented in custom Toaster and
++  are hidden from AM behind the Toaster;
++- Toaster can use any knowledge of data structure and workflow;
++- Same data could be TOASTed with different Toasters;
++
++II. The Pluggable TOAST
++
++Pluggable TOAST proposes an open API allowing to develop and plug in
++custom Toasters for table column and data types. Toaster could process
++TOASTed data using knowledge about internal data structure and workflow.
++
++Toasters could use any storage, advanced compression, encryption, and
++other functionality internally, without aware TAM that calls Toaster.
++
++Pluggable TOAST consists of the core - the TOAST API, and custom Toasters
++plugged into PostgreSQL with this API.
++
++TOAST API does not possess any logic regarding TOAST functionality, it is
++just a wraparound that allow to register, call and drop plugged Toasters.
++
++To be able to use custom TOAST implementations the TOAST API defines new
++type of TOAST pointer - in addition to External (varatt_external) and
++Extended (varatt_extended) it defines Custom Toast Pointer as varatt_custom,
++and adds macros to use with it alike to varatt_external.
++
++This version of TOAST API uses hooks and SQL functions as interface instead
++of heavy core modification. Custom TOAST implementations are called via hooks
++in 'toastapi' extension. Thus, any custom Toaster requires toastapi extension
++to be installed beforehand.
++
++III. The Default and Pluggable TOAST
++
++And how we'll look how the Pluggable TOAST works with the default TOAST.
++The default TOAST mechanics uses a special kind of structure to substitute
++the original value in the base table - the External TOAST Pointer. It is
++defined by the header of the VARLENA:
++
++typedef struct
++{
++	uint8		va_header;		/* Always 0x80 or 0x01 */
++	uint8		va_tag;			/* Type of datum */
++	char		va_data[FLEXIBLE_ARRAY_MEMBER]; /* Type-specific data */
++} varattrib_1b_e;
++
++Field VA_HEADER stands for regular VARLENA header and defines whether it is
++TOAST pointer or other kind of data. For TOAST pointers field VA_TAG defines
++kind of pointer - Ondisk, Indirect, Expanded and External and field VA_DATA
++contains the TOAST pointer data.
++Current tags are:
++	VARTAG_INDIRECT = 1,
++	VARTAG_EXPANDED_RO = 2,
++	VARTAG_EXPANDED_RW = 3,
++	VARTAG_ONDISK = 18
++
++We add here one more tag for new custom TOAST pointer structure:
++	VARTAG_CUSTOM = 4
++
++By using VARLENA structure we could use Custom TOAST pointers along with the
++default ones, in the same tables, without affecting already-existing data.
++
++The default TOAST pointer - the VARATT_EXTERNAL has the following structure:
++
++typedef struct varatt_external
++{
++	int32		va_rawsize;		/* Original data size (includes header) */
++	uint32		va_extinfo;		/* External saved size (without header) and
++								 * compression method */
++	Oid			va_valueid;		/* Unique ID of value within TOAST table */
++	Oid			va_toastrelid;	/* RelID of TOAST table containing it */
++}			varatt_external;
++
++The Pluggable TOAST defines new kind of TOAST Pointer - the Custom Pointer.
++The Custom Pointer has different internal structure from the defult one:
++
++typedef struct varatt_custom
++{
++	uint32align16	va_toasterdatalen;/* total size of toast pointer, < BLCKSZ */
++	uint32align16	va_rawsize;	/* Original data size (includes header) */
++	uint32align16	va_toasterid;	/* Toaster ID, actually Oid */
++	char		va_toasterdata[FLEXIBLE_ARRAY_MEMBER];	/* Custom toaster data */
++}			varatt_custom;
++
++The Custom TOAST pointer is used instead of External one, and unlike External
++has extensible structure - it allows to use the same Custom pointer by different
++Custom Toasters.
++
++Because custom TOAST pointers could exist along with the default ones custom
++Toasters could be safely assigned and de-assigned to regular tables. See p.VI
++for examples.
++
++IV. The Limitations of the Pluggable TOAST
++
++Currently the Pluggable TOAST has several limitations:
++
++1) Custom Toasters must be assigned only to a columns with the External storage
++mode;
++
++2) Custom TOAST pointers are not logically replicated because replication engine
++require some improvements;
++
++3) Custom Toasters are not restored from dumps, and require manual actions to be
++restored and data to be TOASTed with custom Toasters;
++
++4) When Custom Toaster is assigned to a table column all the following transactions
++after the Toaster assignment data being stored into the TOAST tables is processed
++with the Toaster assigned to a column.
++
++5) When Custom Toaster is assigned to a table column old data values left as-is
++and are not re-toasted. Although while being updated the old data value is TOASTed
++with the assigned Toaster because of workflow of the default TOAST mechanics.
++
++6) If the Toaster is somehow dropped the data toasted with it will be not
++accessible by any standard means and considered to be lost. To protect TOASTed values
++the API creates some dependencies in the system (PG_DEPEND table):
++- when the Toaster is added to a system a Toaster-Extension dependency is created;
++- when the Toaster is assigned to a column a Toaster-Relation dependency is created;
++- when the Toaster is de-assigned from a column Toaster-Relation dependency is deleted;
++- when the Toaster is dropped from a system Toaster-Extension dependency is deleted;
++
++V. The TOAST API
++
++TOAST API is a hook-based interface that allows to call custom TOAST
++implementations. TOAST API consists of 2 parts:
++
++1) PostgreSQL core patch that installs necessary hooks, new flag that
++is used to distinguish custom TOAST pointers from regular ones and macros
++wrapping this flag and size calculation for custom pointer;
++2) toastapi extension that
++   - defines custom toast pointer - varatt_custom;
++   - creates special schema pgpro_toast containing table PG_TOASTER that
++   holds all plugged in Toasters and is used by TOAST API internal services
++   for Toasters handling;
++   - contains hooks implementation (looking up for a Toaster if needed
++   and calling corresponding function);
++   - contains SQL interface for adding, dropping and assigning Toasters
++   to a table columns.
++
++Internal table PGPRO_TOAST.PG_TOASTER contains Toaster OID, name and handler
++function:
++select * from PG_TOASTER;
++  oid  |    tsrname    |       tsrhandler
++-------+---------------+-------------------------
++  9864 | deftoaster    | default_toaster_handler
++(1 rows)
++
++Toasters assigned to a table columns are stored in columnd options -
++attoptions field. TOAST API does this automatically. When custom TOAST
++function is called TOAST API retrieves Toaster reference from attoptions
++and calls corresponding Toaster.
++
++Custom TOAST pointer
++VARATT_CUSTOM is an extensible Custom TOAST pointer format:
++typedef struct varatt_custom
++{
++	uint32align16	va_toasterdatalen;/* total size of toast pointer, < BLCKSZ */
++	uint32align16	va_rawsize;		/* Original data size (includes header) */
++	uint32align16	va_toasterid;	/* Toaster ID, actually Oid */
++	char		va_toasterdata[FLEXIBLE_ARRAY_MEMBER];	/* Custom toaster data */
++}			varatt_custom;
++
++where fixed fields are required for TOAST wrapping functions, and flexible
++member holds any custom data stored by a specific Toaster.
++
++TOAST API installs the following hooks in PostgreSQL core:
++The main TOAST entry point - calls Toaster toast function (mandatory) which
++stores given value, returns TOAST pointer.
++typedef Datum (*Toastapi_toast_hook_type) (Relation rel,
++										   int attnum,
++										   Datum value,
++										   int max_length,
++										   int am_options);
++
++Update TOASTed value hook entry point - calls Toaster Update routine,
++if it has one, and returns TOAST pointer returned.
++typedef Datum (*Toastapi_update_hook_type) (Relation rel,
++											int attnum,
++											Datum new_value,
++											Datum old_value,
++											int am_options);
++
++Copy TOASTed value hook entry point - calls Toaster routine responsible
++for copying existing TOASTed object.
++typedef Datum (*Toastapi_copy_hook_type) (Relation rel,
++										  int attnum,
++										  Datum value,
++										  int am_options);
++
++Delete TOASTed value hook entry point calls Toaster delete TOASTed value
++function, if it has any. Does not return a value.
++typedef void (*Toastapi_delete_hook_type) (Relation rel,
++										   int attnum,
++										   Datum value,
++										   bool is_speculative);
++
++Restore TOASTed value to it's original state entry point - the second
++mandatory function any Toaster must implement. Returns restored value as
++varlena Datum.
++typedef Datum (*Toastapi_detoast_hook_type) (Datum value,
++											 int offset,
++											 int length);
++
++Replicate TOASTed value - currently unused, preserved for further development.
++typedef Datum (*Toastapi_repl_hook_type) (Oid, Datum,
++											 int, int);
++
++Vacuum TOASTed value - currently unused, preserved for further development.
++typedef Datum (*Toastapi_vacuum_hook_type) (Oid, Datum,
++											 int, int);
++
++Retrieve Toaster virtual functions table - used to call extended Toaster functions.
++typedef void *(*Toastapi_vtable_hook_type) (Datum value);
++
++Retrieve additional properties of TOAST table for Toaster if it has tsr_relinfo
++function implemented.
++typedef int (*Toastapi_relinfo_hook_type) (Relation main_rel,
++										   Relation toast_rel);
++
++This hook allows passing size calculation for Custom TOAST pointer to toastapi
++extension, along with the definition of Custom Pointer itself, instead of
++defining Custom pointer in the core.
++typedef Size (*Toastapi_size_hook_type) (const void *ptr,
++										 ToastPtrSizeType sz_type);
++
++VI. The SQL Interface
++
++TOAST API provides simple SQL interface for adding, assigning and dropping
++Toasters:
++
++add_toaster(toaster_name text, toaster_handler_func text)
++- plug in new Toaster (added before as an extension). This function also creates
++a dependency in PG_DEPEND for Toaster OID to its extension OID, which is used to
++protect Toaster from being dropped by dropping the Toaster extension.
++Input:
++toaster_name text       - Toaster name to be stored in PG_TOASTER. Must be unique.
++toaster_handler_func text - Toaster handler function name (automatically added as
++                        a regproc when the Toaster extension is installed)
++Output:
++integer                 - OID assigned to a new Toaster
++
++set_toaster(toaster_name text, tab_name text, col_name text)
++- assign Toaster to a table column.  This function also creates a dependency in
++PG_DEPEND for Toaster OID to the Relation OID. This dependency is used to protect
++the TOASTed data by restricting to drop the Toaster if it is assigned to a column.
++Input:
++toaster_name text       - Name of Toaster assigned to a table column
++tab_name text           - Table name
++col_name text           - Table column name
++Output:
++integer                 - OID of a Toaster assigned to a column
++
++reset_toaster(tab_name text, col_name text)
++- reset TOAST mechanism to a default one for a table column. This function drops
++Toaster-Relation dependency allowing to drop the Toaster later when all depencencies
++will be dropped.
++Input:
++tab_name text           - Table name
++col_name text           - Table column name
++Output:
++integer                 - always 0
++
++
++drop_toaster(toaster_name text)
++- drop Toaster from a system. Only unused Toasters that does not have any data
++TOASTed with them could be dropped! This case is protected by the dependencies
++created by add_toaster and set_toaster functions (see above). If a dependency
++still exists Toaster would not be dropped.
++Input:
++toaster_name text       - Name of Toaster to be dropped
++Output:
++integer                 - dropped Toaster OID if success, 0 if Toaster is used
++
++get_toaster(tab_name text, col_name text)
++- get Toaster OID assigned to a table column
++Input:
++tab_name text           - Table name
++col_name text           - Table column name
++Output:
++integer                 - OID of Toaster assigned to a Column, 0 if none
++
++get_toaster_id(toaster_name text)
++- get Toaster OID by toaster name;
++Input:
++toaster_name text		- Toaster name
++Output:
++integer					- OID of Toaster with given name, 0 if none
++
++The example below shows usage flow for the Custom Toaster. Also it shows how the
++TOASTed values are being protected by tracking dependencies:
++
++-- create new Toaster extension
++CREATE EXTENSION bytea_toaster;
++CREATE EXTENSION
++Time: 3.637 ms
++
++-- add newly created Toaster to a system if it is not done by the Toaster initialization
++SELECT add_toaster('bytea_toaster', 'bytea_toaster_handler');
++
++-- create new table
++CREATE TABLE t (id int, b bytea);
++CREATE TABLE
++Time: 8.504 ms
++
++-- set storage mode = EXTERNAL to a column before assigning a Toaster
++ALTER TABLE t ALTER COLUMN b SET STORAGE external;
++ALTER TABLE
++Time: 3.563 ms
++
++postgres@postgres=# INSERT into t values (1, repeat('a',3000)::bytea);
++INSERT 0 1
++Time: 7.077 ms
++
++-- set Toaster to a table column
++postgres@postgres=# SELECT pgpro_toast.set_toaster('bytea_toaster','t','b');
++ set_toaster
++-------------
++       16408
++(1 row)
++
++postgres@postgres=# insert into t values (2, repeat('b',3000)::bytea);
++INSERT 0 1
++Time: 4.397 ms
++
++-- unset Toaster to use the default one
++postgres@postgres=# SELECT pgpro_toast.reset_toaster('t','b');
++ reset_toaster
++---------------
++             0
++(1 row)
++-- drop existing Toaster from system
++postgres@postgres=# SELECT pgpro_toast.drop_toaster('bytea_toaster');
++ drop_toaster
++--------------
++
++(1 row)
++
++postgres@postgres=# drop extension bytea_toaster;
++ERROR:  cannot drop extension bytea_toaster because other objects depend on it
++DETAIL:  table t depends on extension bytea_toaster
++HINT:  Use DROP ... CASCADE to drop the dependent objects too.
++Time: 0.682 ms
++
++postgres@postgres=# drop extension bytea_toaster cascade;
++ERROR:  cache lookup failed for function 16408
++Time: 0.541 ms
++
++postgres@postgres=# select * from t;
++ id |                                                                                                                  >
++----+------------------------------------------------------------------------------------------------------------------>
++  1 | \x616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616>
++  2 | \x626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626>
++(2 rows)
++
++Time: 0.822 ms
++
++VII. The Toaster
++
++Custom Toaster should be defined and included as an PostgreSQL Extension
++via standard PostgreSQL Extension mechanics. Although any Custom Toaster
++could be plugged in only with toastapi extension installed, so it should
++either have
++requires = 'toastapi'
++directive in its control file, or be manually controlled to have toastapi
++extension pre-installed.
++
++Any custom Toaster should have a handler and pre-defined method set.
++Toaster header must be defined according to toastapi.h and must have
++several mandatory methods to be implemented to toast and detoast
++(store and retrieve) data.
++
++TOAST API interface is defined with TsrRoutine structure with pre-defined
++set of methods (check contrib/toastapi/toastapi.h):
++typedef struct TsrRoutine
++{
++	/* mandatory interface functions */
++	toaster_validate_function tsr_validate;
++	toaster_toast_function tsr_toast;
++	toaster_detoast_function tsr_detoast;
++	/* optional interface functions */
++	toaster_update_function tsr_update;
++	toaster_copy_function tsr_copy;
++	toaster_delete_function tsr_delete;
++	toaster_vtable_function tsr_vtable;
++	toaster_relinfo_function tsr_relinfo;
++} TsrRoutine;
++
++TOAST API method description:
++
++typedef Datum (*toaster_toast_function) (ToasterContext tcxt,
++										 Datum value,
++										 Datum old_value,
++										 int max_inline_size,
++										 int am_options,
++										 char att_storage,
++										 ToastCompressionId cmid);
++- (!) mandatory function, TOASTs incoming value - actual external storage
++is done here. Returns TOAST pointer referencing original value that was
++TOASTed.
++
++Input:
++ToasterContext tcxt     - structure containing TOAST storage reference, Toaster OID,
++                        TOASTed attribute number, TOAST options;
++Datum value             - original value to be TOASTed;
++Datum oldvalue          - TOASTed value in old TOAST table for rewrite case;
++int max_inline_size     - maximum chunk size that could be stored directly in TOAST pointer;
++int am_options          - access method options
++char att_storage        - attribute STORAGE option
++ToastCompressionId cmid - TOAST compression method ID
++Output:
++Datum - TOAST pointer structure referencing value stored externally.
++This TOAST pointer is stored in original table instead of original data.
++
++typedef Datum (*toaster_update_function) (ToasterContext tcxt,
++										  Datum new_value,
++										  Datum old_value,
++										  int am_options);
++Update TOASTed value. Returns TOAST pointer to an updated value;
++
++Input:
++ToasterContext tcxt     - structure containing TOAST storage reference, Toaster OID,
++                        TOASTed attribute number, TOAST options;
++Datum value             - TOAST pointer to value to be updated;
++Datum oldvalue          - TOAST pointer to new value;
++int am_options          - Access method options
++Output:
++Datum - TOAST pointer structure referencing updated value.
++
++typedef Datum (*toaster_copy_function) (ToasterContext tcxt,
++										Datum value,
++										int am_options);
++Create copy of an existing TOASTed value. Returns TOAST pointer to a new value.
++
++Input:
++ToasterContext tcxt     - structure containing TOAST storage reference, Toaster OID,
++                        TOASTed attribute number, TOAST options;
++Datum value             - TOASTed value to be copied;
++int am_options          - Access method options
++Output:
++Datum - TOAST pointer structure referencing value stored externally.
++This TOAST pointer is stored in given TOAST table instead of original data.
++
++typedef Datum (*toaster_detoast_function) (ToasterContext tcxt,
++										   Datum toast_ptr,
++										   int offset,
++										   int length);
++- (!) mandatory function, recovers toasted data from external storage
++into original data (regular varlena). Returns original value as Datum
++casted from varlena.
++
++Input:
++ToasterContext tcxt     - structure containing TOAST storage reference, Toaster OID,
++                        TOASTed attribute number, TOAST options;
++Datum toast_ptr         - TOAST pointer referencing TOASTed value to recover;
++int offset              - Data offset in original value if we have to recover not
++                        all value but slice;
++int length              - Slice length to recover;
++Output:
++Datum - original value recovered from TOAST table. For regular use
++must be of varlena type, but casting to Datum allows to return pointer
++to any kind of structure.
++
++typedef void (*toaster_delete_function) (ToasterContext tcxt,
++										 Datum value,
++										 bool is_speculative);
++- Deletes TOASTed value from TOAST storage. Does not return a value.
++Input:
++ToasterContext tcxt     - structure containing TOAST storage reference, Toaster OID,
++                        TOASTed attribute number, TOAST options;
++Datum value             - TOASTed value to delete;
++bool is_speculative     - flag for tuple inserted by the same command that deletes it;
++Output:
++void
++
++typedef void *(*toaster_vtable_function) (ToasterContext tcxt,
++										  Datum toast_ptr);
++- returns virtual functions table - structure containing pointers to functions
++extending pre-defined function set. See III for more detailed virtual functions
++table explanation.
++
++Input:
++ToasterContext tcxt     - structure containing TOAST storage reference, Toaster OID,
++                        TOASTed attribute number, TOAST options;
++Datum value             - TOASTed value;
++Output:
++void *                  - pointer to a table of virtual functions
++
++typedef bool (*toaster_validate_function) (Oid toasteroid, Oid typeoid,
++										   char storage, char compression,
++										   Oid amoid, bool false_ok);
++- validates given data type for current Toaster.
++
++Input:
++Oid toasteroid          - Toaster OID to validate;
++Oid typeoid             - Data type OID to validate;
++char storage            - STORAGE parameter from table column, see SET STORAGE;
++char compression        - COMPRESSION parameter from table column, see SET COMPRESSION;
++Oid amoid               - Access method OID - is provided for future use, in case of
++                        some other AM is used instead of Heap;
++bool false_ok           - Sets validation method behavior in case of validation
++                        has not passed - should it fail or just return false;
++Output:
++bool - is passed type valid for current Toaster (true) or not (false).
++
++Please note: functions highlighted with "(!)" are mandatory and
++must be implemented. Other functions are optional.
++
++IIX. Extending the TOAST
++
++An important part of the Pluggable TOAST API is its extensibility.
++TOAST API provides an interface for using user-defined functions
++in addition to pre-defined TOAST API functions set.
++
++In addition to pre-defined functions like toast, detoast, etc.,
++TOAST API provides special function "get_vtable":
++
++typedef void * (*get_vtable_function) (Datum toast_ptr);
++
++This function is intended to return virtual table of user-defined
++functions which could be used by developer, for example adding
++iterators to the default Toaster.
++
++An example of get_vtable extended method set:
++/* Virtual functions table in Generic Toaster */
++static void *
++generic_toaster_vtable(Datum toast_ptr)
++{
++	GenericToastRoutine *routine = palloc0(sizeof(*routine));
++
++	routine->iterator_init = generic_iterator_init;
++        routine->detoast_next = generic_detoast_iterate;
++
++	return routine;
++}
++
++Datum
++default_toaster_handler(PG_FUNCTION_ARGS)
++{
++	TsrRoutine *tsrroutine = makeNode(TsrRoutine);
++
++        ...
++	tsrroutine->get_vtable = generic_toaster_vtable;
++        ...
++
++	PG_RETURN_POINTER(tsrroutine);
++}
++
++
++/* Using virtual functions table */
++TsrRoutine *toaster = SearchTsrCache(DEFAULT_TOASTER_OID);
++GenericToastRoutine *r = (GenericToastRoutine *) toaster->get_vtable(PointerGetDatum(attr));
++r->iterator_init(...);
++r->detoast_next(...);
++
++IX. Tests
++
++Functional Tests
++
++Regular regression tests are fully suitable for testing Default (Generic)
++Toaster, no special tests are needed because it replaces standard TOAST mechanics.
++
++Performance Tests
++
++To test TOAST API overhead over master (current) TOAST implementation the
++following test was used:
++
++        /* CREATE TABLE test_toast_p (id int, jb jsonb); */
++        select pg_column_size(jb ) into t_size FROM test_toast_p WHERE id = k;
++		StartTime := clock_timestamp();
++        /* One of the three following queries was ised in separate cycle, to
++         * test INSERT, UPDATE and SELECT operations execution time, on master
++         * and patched versions */
++        INSERT into test_toast_p values (k,  repeat('a', i*j));
++        UPDATE test_toast_p set jb = repeat('b', pg_column_size(jb)+1) where id=k;
++        PERFORM jb from test_toast_p where id=k;
++
++        EndTime := clock_timestamp();
++        Delta := 1000 * ( extract(epoch from EndTime) - extract(epoch from StartTime) );
++
++Tests show that TOAST API does not have any overhead in means of performance over
++standard implementation.
+diff --git a/contrib/toastapi/dummy_toaster.c b/contrib/toastapi/dummy_toaster.c
+new file mode 100644
+index 00000000..f4e326c2
+--- /dev/null
++++ b/contrib/toastapi/dummy_toaster.c
+@@ -0,0 +1,150 @@
++/*-------------------------------------------------------------------------
++ *
++ * dummy_toaster.c
++ *		Dummy toaster for tests
++ *
++ * Portions Copyright (c) 2023, Postgres Professional
++ *
++ * IDENTIFICATION
++ *	  contrib/toastapi/dummy_toaster.c
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#include "postgres.h"
++
++#include "access/detoast.h"
++#include "access/toast_compression.h"
++#include "access/toast_internals.h"
++#include "fmgr.h"
++#include "catalog/pg_type.h"
++#include "utils/builtins.h"
++
++#include "toastapi.h"
++#include "toastapi_internals.h"
++
++static bool
++dummy_toaster_validate(Oid toasteroid, Oid typeoid,
++					   char storage, char compression,
++					   Oid amoid, bool false_ok)
++{
++	if (typeoid != BYTEAOID)
++	{
++		if (false_ok)
++			return false;
++
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("toaster \"%s\" does not support type %s",
++						get_toaster_name(toasteroid),
++						format_type_be(typeoid))));
++	}
++
++	if (storage != TYPSTORAGE_EXTENDED)
++	{
++		if (false_ok)
++			return false;
++
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("toaster \"%s\" supports only %s",
++						get_toaster_name(toasteroid), "STORAGE EXTENDED")));
++	}
++
++	if (compression != TOAST_PGLZ_COMPRESSION_ID)
++	{
++		if (false_ok)
++			return false;
++
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("toaster \"%s\" supports only pglz compression",
++						get_toaster_name(toasteroid))));
++	}
++
++	return true;
++}
++
++static void
++dummy_toaster_delete(ToasterContext tcxt, Datum oldval, bool is_speculative)
++{
++	void	   *ptr = VARATT_CUSTOM_GET_DATA(DatumGetPointer(oldval));
++
++	elog(INFO, "dummy_toaster_delete");
++
++	toast_delete_datum(tcxt->rel, PointerGetDatum(ptr), is_speculative);
++}
++
++static Datum
++dummy_toaster_copy(ToasterContext tcxt, Datum newval, int options)
++{
++	elog(INFO, "dummy_toaster_copy");
++	return (Datum) 0;
++}
++
++static Datum
++dummy_toaster_toast(ToasterContext tcxt, Datum newval, Datum oldval,
++					int max_inline_size, int options,
++					char attstorage, ToastCompressionId cmid)
++{
++	Datum		toasted;
++	void	   *res;
++	int			size = VARATT_CUSTOM_SIZE(TOAST_POINTER_SIZE);
++
++	elog(INFO, "dummy_toaster_toast");
++
++	if (size > max_inline_size)
++		return (Datum) 0;
++
++	res = palloc(size);
++
++	toasted = toast_save_datum(tcxt->rel, newval,
++							   (struct varlena *) DatumGetPointer(oldval),
++							   options);
++	Assert(VARSIZE_ANY(DatumGetPointer(toasted)) == TOAST_POINTER_SIZE);
++
++	SET_VARTAG_EXTERNAL(res, VARTAG_CUSTOM);
++	VARATT_CUSTOM_SET_TOASTERID(res, tcxt->toasterid);
++	VARATT_CUSTOM_SET_DATA_RAW_SIZE(res, VARSIZE_ANY(DatumGetPointer(newval)));
++	VARATT_CUSTOM_SET_DATA_SIZE(res, TOAST_POINTER_SIZE);
++	memcpy(VARATT_CUSTOM_GET_DATA(res), DatumGetPointer(toasted),
++		   VARSIZE_ANY(DatumGetPointer(toasted)));
++
++	return PointerGetDatum(res);
++}
++
++static Datum
++dummy_toaster_update(ToasterContext tcxt, Datum newval, Datum oldval, int options)
++{
++	elog(INFO, "dummy_toaster_update");
++	return (Datum) 0;
++}
++
++static Datum
++dummy_toaster_detoast(ToasterContext tcxt, Datum toastptr,
++					  int sliceoffset, int slicelength)
++{
++	void	   *ptr = VARATT_CUSTOM_GET_DATA(DatumGetPointer(toastptr));
++
++	elog(INFO, "dummy_toaster_detoast");
++
++	return PointerGetDatum(detoast_attr_slice(ptr, sliceoffset, slicelength));
++}
++
++PG_FUNCTION_INFO_V1(dummy_toaster_handler);
++
++Datum
++dummy_toaster_handler(PG_FUNCTION_ARGS)
++{
++	TsrRoutine *tsr = MakeTsrRoutine();
++
++	tsr->tsr_toast = dummy_toaster_toast;
++	tsr->tsr_delete = dummy_toaster_delete;
++	tsr->tsr_copy = dummy_toaster_copy;
++	tsr->tsr_update = dummy_toaster_update;
++	tsr->tsr_detoast = dummy_toaster_detoast;
++	tsr->tsr_validate = dummy_toaster_validate;
++	tsr->tsr_vtable = NULL;
++
++	PG_RETURN_POINTER(tsr);
++}
+diff --git a/contrib/toastapi/expected/toastapi.out b/contrib/toastapi/expected/toastapi.out
+new file mode 100644
+index 00000000..c8242c20
+--- /dev/null
++++ b/contrib/toastapi/expected/toastapi.out
+@@ -0,0 +1,661 @@
++CREATE EXTENSION toastapi;
++SET search_path = pgpro_toast, public, pg_catalog;
++SET default_toast_compression=pglz;
++CREATE FUNCTION dummy_toaster_handler(internal)
++RETURNS internal
++AS '$libdir/toastapi'
++LANGUAGE C;
++CREATE FUNCTION dummy2_toaster_handler(internal)
++RETURNS internal
++AS '$libdir/toastapi', 'dummy_toaster_handler'
++LANGUAGE C;
++-- add_toaster()
++SELECT add_toaster(NULL, NULL);
++ add_toaster 
++-------------
++            
++(1 row)
++
++SELECT add_toaster(NULL, 'foo');
++ add_toaster 
++-------------
++            
++(1 row)
++
++SELECT add_toaster('bar', NULL);
++ add_toaster 
++-------------
++            
++(1 row)
++
++SELECT add_toaster('', '');
++ERROR:  invalid name syntax
++SELECT add_toaster('foo', '');
++ERROR:  invalid name syntax
++SELECT add_toaster('foo', 'bar');
++ERROR:  function bar(internal) does not exist
++SELECT add_toaster('dummy', 'foo');
++ERROR:  function foo(internal) does not exist
++SELECT add_toaster('dummy', 'dummy_toaster_handler') AS dummy_toaster_oid
++\gset
++SELECT :dummy_toaster_oid <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT add_toaster('dummy', 'foo');
++ERROR:  function foo(internal) does not exist
++SELECT :dummy_toaster_oid = add_toaster('dummy', 'dummy_toaster_handler');
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT add_toaster('foo', 'dummy_toaster_handler') AS foo_toaster_oid
++\gset
++SELECT :foo_toaster_oid <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT :foo_toaster_oid <> :dummy_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT :foo_toaster_oid = add_toaster('foo', 'dummy_toaster_handler');
++ ?column? 
++----------
++ t
++(1 row)
++
++-- drop_toaster()
++SELECT drop_toaster(NULL);
++ drop_toaster 
++--------------
++             
++(1 row)
++
++SELECT drop_toaster('');
++ERROR:  cannot find toaster with name ""
++HINT:  Probably toaster does not exist.
++SELECT drop_toaster('bar');
++ERROR:  cannot find toaster with name "bar"
++HINT:  Probably toaster does not exist.
++SELECT drop_toaster('foo') = :foo_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT drop_toaster('foo');
++ERROR:  cannot find toaster with name "foo"
++HINT:  Probably toaster does not exist.
++CREATE TABLE tab (id int, jb jsonb, b_comp bytea, b_uncomp bytea);
++ALTER TABLE tab ALTER COLUMN b_uncomp SET STORAGE external;
++-- set_toaster()
++SELECT set_toaster('', '', '');
++ERROR:  invalid name syntax
++SELECT set_toaster('foo', 'bar', 'baz');
++ERROR:  relation "bar" does not exist
++SELECT set_toaster('foo', 'tab', 'baz');
++ERROR:  cannot find toaster with name "foo"
++SELECT set_toaster('dummy', 'tab', 'bar');
++ERROR:  column "bar" of relation "tab" does not exist
++SELECT set_toaster('dummy', 'tab', 'id');
++ERROR:  data type integer can not be toasted
++SELECT set_toaster('dummy', 'tab', 'jb');
++ERROR:  toaster "dummy" does not support type jsonb
++SELECT set_toaster('dummy', 'tab', 'b_uncomp');
++ERROR:  toaster "dummy" supports only STORAGE EXTENDED
++SELECT set_toaster('dummy', 'tab', 'b_comp') = :dummy_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++-- get_toaster()
++SELECT get_toaster('', '');
++ERROR:  invalid name syntax
++SELECT get_toaster('foo', 'bar');
++ERROR:  relation "foo" does not exist
++SELECT get_toaster('tab', 'bar');
++ERROR:  column "bar" of relation "tab" does not exist
++SELECT get_toaster('tab', 'id');
++ get_toaster 
++-------------
++            
++(1 row)
++
++SELECT get_toaster('tab', 'jb');
++ get_toaster 
++-------------
++            
++(1 row)
++
++SELECT get_toaster('tab', 'b_uncomp');
++ get_toaster 
++-------------
++            
++(1 row)
++
++SELECT get_toaster('tab', 'b_comp') = :dummy_toaster_oid;
++NOTICE:  dummy
++ ?column? 
++----------
++ t
++(1 row)
++
++-- get_toaster_id()
++SELECT get_toaster_id('');
++ get_toaster_id 
++----------------
++              0
++(1 row)
++
++SELECT get_toaster_id(NULL);
++ get_toaster_id 
++----------------
++               
++(1 row)
++
++SELECT get_toaster_id('dummy') = :dummy_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT get_toaster_id('incorrect_toaster_name');
++ get_toaster_id 
++----------------
++              0
++(1 row)
++
++-- reset_toaster()
++SELECT reset_toaster('', '');
++ERROR:  invalid name syntax
++SELECT reset_toaster('foo', 'bar');
++ERROR:  relation "foo" does not exist
++SELECT reset_toaster('tab', 'bar');
++ERROR:  column "bar" of relation "tab" does not exist
++SELECT reset_toaster('tab', 'id');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT reset_toaster('tab', 'jb');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT reset_toaster('tab', 'b_uncomp');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT reset_toaster('tab', 'b_comp');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT get_toaster('tab', 'b_comp');
++ get_toaster 
++-------------
++            
++(1 row)
++
++SELECT reset_toaster('tab', 'b_comp');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT get_toaster('tab', 'b_comp');
++ get_toaster 
++-------------
++            
++(1 row)
++
++SELECT set_toaster('dummy', 'tab', 'b_comp') = :dummy_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT get_toaster('tab', 'b_comp') = :dummy_toaster_oid;
++NOTICE:  dummy
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT reset_toaster('tab', 'b_comp');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT get_toaster('tab', 'b_comp');
++ get_toaster 
++-------------
++            
++(1 row)
++
++SELECT set_toaster('dummy', 'tab', 'b_comp') = :dummy_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++-- drop_toaster()
++SELECT drop_toaster(NULL);
++ drop_toaster 
++--------------
++             
++(1 row)
++
++SELECT drop_toaster('');
++ERROR:  cannot find toaster with name ""
++HINT:  Probably toaster does not exist.
++SELECT drop_toaster('foo');
++ERROR:  cannot find toaster with name "foo"
++HINT:  Probably toaster does not exist.
++SELECT drop_toaster('dummy');
++ERROR:  toaster "dummy" is used and cannot be dropped
++HINT:  Reset toaster for all columns it is used for.
++SELECT drop_toaster('dummy');
++ERROR:  toaster "dummy" is used and cannot be dropped
++HINT:  Reset toaster for all columns it is used for.
++SELECT reset_toaster('tab', 'b_comp');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT drop_toaster('dummy') = :dummy_toaster_oid;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT drop_toaster('dummy');
++ERROR:  cannot find toaster with name "dummy"
++HINT:  Probably toaster does not exist.
++-- test retoast
++SELECT add_toaster('dummy', 'dummy_toaster_handler') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT add_toaster('dummy2', 'dummy2_toaster_handler') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++CREATE TABLE test_dummy_toaster(id int, data bytea);
++SELECT set_toaster('dummy', 'test_dummy_toaster', 'data') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++INSERT INTO test_dummy_toaster
++SELECT id, repeat('a', 1000000)::bytea
++FROM generate_series(1, 2) id;
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_toast
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++ pg_column_size 
++----------------
++             30
++             30
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++-- detoast when copying to another table with default toaster
++CREATE TABLE test_dummy_toaster2(id int, data bytea);
++INSERT INTO test_dummy_toaster2
++SELECT * FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++SELECT pg_column_size(data) FROM test_dummy_toaster2;
++ pg_column_size 
++----------------
++          11452
++          11452
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster2;
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster2;
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++-- toaster.copy() is called when to another table with the same toaster
++SELECT set_toaster('dummy', 'test_dummy_toaster2', 'data') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++TRUNCATE test_dummy_toaster2;
++INSERT INTO test_dummy_toaster2
++SELECT * FROM test_dummy_toaster;
++INFO:  dummy_toaster_copy
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_copy
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++SELECT pg_column_size(data) FROM test_dummy_toaster2;
++ pg_column_size 
++----------------
++             30
++             30
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster2;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster2;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++-- detoast when copying to another table with different toaster
++SELECT set_toaster('dummy2', 'test_dummy_toaster2', 'data') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++TRUNCATE test_dummy_toaster2;
++INSERT INTO test_dummy_toaster2
++SELECT * FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++SELECT pg_column_size(data) FROM test_dummy_toaster2;
++ pg_column_size 
++----------------
++             30
++             30
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster2;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster2;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++-- toaster.update() is called when copying to the same toaster
++UPDATE test_dummy_toaster t1 SET data = (SELECT data FROM test_dummy_toaster t2 WHERE t2.id = 3 - t1.id);
++INFO:  dummy_toaster_update
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_delete
++INFO:  dummy_toaster_update
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_delete
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++ pg_column_size 
++----------------
++             30
++             30
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++-- retoast when copying with different toaster
++SELECT set_toaster('dummy2', 'test_dummy_toaster', 'data') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++UPDATE test_dummy_toaster t1 SET data = (SELECT data FROM test_dummy_toaster t2 WHERE t2.id = 3 - t1.id);
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_delete
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_delete
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++ pg_column_size 
++----------------
++             30
++             30
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++-- retoast with default toaster after toaster was reset
++SELECT reset_toaster('test_dummy_toaster', 'data') <> 0;
++ ?column? 
++----------
++ f
++(1 row)
++
++UPDATE test_dummy_toaster t1 SET data = (SELECT data FROM test_dummy_toaster t2 WHERE t2.id = 3 - t1.id);
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_delete
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_delete
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++ pg_column_size 
++----------------
++          11452
++          11452
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++SELECT reset_toaster('test_dummy_toaster2', 'data');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT reset_toaster('test_dummy_toaster', 'data');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++-- tests for using simple user
++CREATE TABLE test_dummy_toaster3(id int, data bytea);
++SELECT set_toaster('dummy', 'test_dummy_toaster3', 'data') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++CREATE USER regress_toastapi_test_user;
++GRANT ALL ON TABLE test_dummy_toaster3 TO regress_toastapi_test_user;
++-- try to call toaster functions from simple user
++SET SESSION AUTHORIZATION regress_toastapi_test_user;
++-- ERROR:	permission denied to create toaster "dummy3"
++SELECT add_toaster('dummy3', 'dummy_toaster_handler');
++ERROR:  permission denied to create toaster "dummy3"
++HINT:  Must be superuser to create a toaster.
++-- ERROR:	permission denied to drop toaster "dummy"
++SELECT drop_toaster('dummy');
++ERROR:  permission denied to drop toaster "dummy"
++HINT:  Must be superuser to drop a toaster.
++-- ERROR:	permission denied to assign toaster "dummy2"
++SELECT set_toaster('dummy2', 'test_dummy_toaster3', 'data');
++ERROR:  permission denied to assign toaster "dummy2"
++HINT:  Must be superuser to assign a toaster.
++-- ERROR:	permission denied to reset toaster for table "test_dummy_toaster"
++SELECT reset_toaster('test_dummy_toaster3', 'data');
++ERROR:  permission denied to reset toaster for table "test_dummy_toaster3"
++HINT:  Must be superuser to reset a toaster.
++-- no ERROR
++SELECT get_toaster_id('dummy') <> 0;
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT get_toaster('test_dummy_toaster3', 'data') = get_toaster_id('dummy');
++NOTICE:  dummy
++ ?column? 
++----------
++ t
++(1 row)
++
++-- simple user can work with table
++INSERT INTO test_dummy_toaster3
++SELECT id, repeat('a', 1000000)::bytea
++FROM generate_series(1, 2) id;
++INFO:  dummy_toaster_toast
++INFO:  dummy_toaster_toast
++SELECT pg_column_size(data) FROM test_dummy_toaster3;
++ pg_column_size 
++----------------
++             30
++             30
++(2 rows)
++
++SELECT pg_column_size(data::text) FROM test_dummy_toaster3;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++ pg_column_size 
++----------------
++        2000006
++        2000006
++(2 rows)
++
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster3;
++INFO:  dummy_toaster_detoast
++INFO:  dummy_toaster_detoast
++        substring         
++--------------------------
++ \x6161616161616161616161
++ \x6161616161616161616161
++(2 rows)
++
++RESET SESSION AUTHORIZATION;
++-- cleanup
++REVOKE CREATE ON DATABASE :"DBNAME" FROM regress_toastapi_test_user;
++REVOKE USAGE ON SCHEMA public FROM regress_toastapi_test_user;
++SELECT get_toaster_id('dummy2') = drop_toaster('dummy2');
++ ?column? 
++----------
++ t
++(1 row)
++
++SELECT reset_toaster('test_dummy_toaster', 'data');
++ reset_toaster 
++---------------
++             0
++(1 row)
++
++SELECT :dummy_toaster_oid = drop_toaster('dummy');
++ERROR:  toaster "dummy" is used and cannot be dropped
++HINT:  Reset toaster for all columns it is used for.
++DROP TABLE test_dummy_toaster3;
++DROP ROLE regress_toastapi_test_user;
++DROP EXTENSION toastapi;
+diff --git a/contrib/toastapi/meson.build b/contrib/toastapi/meson.build
+new file mode 100644
+index 00000000..1f741328
+--- /dev/null
++++ b/contrib/toastapi/meson.build
+@@ -0,0 +1,29 @@
++toastapi = shared_module('toastapi',
++  files(
++    'toastapi.c',
++    'toastapi_internals.c',
++    'toastapi_sqlfuncs.c',
++    'toaster_cache.c',
++    'dummy_toaster.c'
++  ),
++  kwargs: contrib_mod_args,
++)
++contrib_targets += toastapi
++
++install_data(
++  'toastapi.control',
++  'toastapi--1.0.sql',
++  'toastapi--1.0--1.1.sql',
++  kwargs: contrib_data_args,
++)
++
++tests += {
++  'name': 'toastapi',
++  'sd': meson.current_source_dir(),
++  'bd': meson.current_build_dir(),
++  'regress': {
++    'sql': [
++      'toastapi',
++    ],
++  },
++}
+diff --git a/contrib/toastapi/pg_toaster.h b/contrib/toastapi/pg_toaster.h
+new file mode 100644
+index 00000000..19cc3114
+--- /dev/null
++++ b/contrib/toastapi/pg_toaster.h
+@@ -0,0 +1,42 @@
++/*-------------------------------------------------------------------------
++ *
++ * pg_toaster.h
++ *	  definition of the "generalized toaster" system catalog (pg_toaster)
++ *	  alike system catalog - for convenience
++ *
++ *
++ * Copyright (c) 2016-2023, Postgres Professional
++ *
++ * IDENTIFICATION
++ * contrib/toastapi/pg_toaster.h
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#ifndef PG_TOASTER_H
++#define PG_TOASTER_H
++
++#include "postgres.h"
++
++#define Anum_pg_toaster_oid 1
++#define Anum_pg_toaster_tsrname 2
++#define Anum_pg_toaster_tsrhandler 3
++
++#define Natts_pg_toaster 3
++
++#define DEFAULT_TOASTER_OID 9864
++
++typedef struct FormData_pg_toaster
++{
++	Oid			oid;			/* oid */
++
++	/* toaster name */
++	NameData	tsrname;
++
++	/* handler function */
++	text		tsrhandler;
++} FormData_pg_toaster;
++
++typedef FormData_pg_toaster *Form_pg_toaster;
++
++#endif							/* PG_TOASTER_H */
+diff --git a/contrib/toastapi/pg_toastrel.h b/contrib/toastapi/pg_toastrel.h
+new file mode 100644
+index 00000000..7586868c
+--- /dev/null
++++ b/contrib/toastapi/pg_toastrel.h
+@@ -0,0 +1,61 @@
++/*-------------------------------------------------------------------------
++ *
++ * pg_toastrel.h
++ *	  definition of the "generalized toaster" system catalog (pg_toastrel)
++ *	  alike system catalog - for convenience
++ *
++ *
++ * Copyright (c) 2016-2023, Postgres Professional
++ *
++ * IDENTIFICATION
++ * contrib/toastapi/pg_toastrel.h
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#ifndef PG_TOASTREL_H
++#define PG_TOASTREL_H
++
++#include "postgres.h"
++
++#define ToastrelRelationId 9881
++#define ToastrelOidIndexId 9882
++#define ToastrelKeyIndexId 9883
++#define ToastrelRelIndexId 9884
++#define ToastrelTsrIndexId 9885
++
++#define Anum_pg_toastrel_oid 1
++#define Anum_pg_toastrel_toasteroid 2
++#define Anum_pg_toastrel_relid 3
++#define Anum_pg_toastrel_toastentid 4
++#define Anum_pg_toastrel_attnum 5
++#define Anum_pg_toastrel_version 6
++#define Anum_pg_toastrel_flag 7
++#define Anum_pg_toastrel_toastoptions 8
++
++#define Natts_pg_toastrel 8
++
++/* ----------------
++ *		pg_toastrel definition.  cpp turns this into
++ *		typedef struct FormData_pg_toastrel
++ * ----------------
++ */
++typedef struct FormData_pg_toastrel
++{
++	Oid			oid;			   /* oid */
++   Oid			toasteroid;		/* oid */
++   Oid			relid;		   /* oid */
++   Oid			toastentid;		/* oid */
++   int16			attnum;		   /* oid */
++   int16       version;
++   char		   flag;	         /* Cleanup flag */
++	char		   toastoptions;	/* Toast options */
++} FormData_pg_toastrel;
++
++/* ----------------
++ *		Form_pg_toastrel corresponds to a pointer to a tuple with
++ *		the format of pg_toastrel relation.
++ * ----------------
++ */
++typedef FormData_pg_toastrel *Form_pg_toastrel;
++#endif							/* PG_TOASTREL_H */
+diff --git a/contrib/toastapi/sql/toastapi.sql b/contrib/toastapi/sql/toastapi.sql
+new file mode 100644
+index 00000000..0b283391
+--- /dev/null
++++ b/contrib/toastapi/sql/toastapi.sql
+@@ -0,0 +1,211 @@
++CREATE EXTENSION toastapi;
++SET search_path = pgpro_toast, public, pg_catalog;
++SET default_toast_compression=pglz;
++
++CREATE FUNCTION dummy_toaster_handler(internal)
++RETURNS internal
++AS '$libdir/toastapi'
++LANGUAGE C;
++
++CREATE FUNCTION dummy2_toaster_handler(internal)
++RETURNS internal
++AS '$libdir/toastapi', 'dummy_toaster_handler'
++LANGUAGE C;
++
++-- add_toaster()
++SELECT add_toaster(NULL, NULL);
++SELECT add_toaster(NULL, 'foo');
++SELECT add_toaster('bar', NULL);
++SELECT add_toaster('', '');
++SELECT add_toaster('foo', '');
++SELECT add_toaster('foo', 'bar');
++SELECT add_toaster('dummy', 'foo');
++
++SELECT add_toaster('dummy', 'dummy_toaster_handler') AS dummy_toaster_oid
++\gset
++
++SELECT :dummy_toaster_oid <> 0;
++SELECT add_toaster('dummy', 'foo');
++SELECT :dummy_toaster_oid = add_toaster('dummy', 'dummy_toaster_handler');
++
++SELECT add_toaster('foo', 'dummy_toaster_handler') AS foo_toaster_oid
++\gset
++
++SELECT :foo_toaster_oid <> 0;
++SELECT :foo_toaster_oid <> :dummy_toaster_oid;
++SELECT :foo_toaster_oid = add_toaster('foo', 'dummy_toaster_handler');
++
++-- drop_toaster()
++SELECT drop_toaster(NULL);
++SELECT drop_toaster('');
++SELECT drop_toaster('bar');
++SELECT drop_toaster('foo') = :foo_toaster_oid;
++SELECT drop_toaster('foo');
++
++
++CREATE TABLE tab (id int, jb jsonb, b_comp bytea, b_uncomp bytea);
++ALTER TABLE tab ALTER COLUMN b_uncomp SET STORAGE external;
++
++-- set_toaster()
++SELECT set_toaster('', '', '');
++SELECT set_toaster('foo', 'bar', 'baz');
++SELECT set_toaster('foo', 'tab', 'baz');
++SELECT set_toaster('dummy', 'tab', 'bar');
++SELECT set_toaster('dummy', 'tab', 'id');
++SELECT set_toaster('dummy', 'tab', 'jb');
++SELECT set_toaster('dummy', 'tab', 'b_uncomp');
++SELECT set_toaster('dummy', 'tab', 'b_comp') = :dummy_toaster_oid;
++
++-- get_toaster()
++SELECT get_toaster('', '');
++SELECT get_toaster('foo', 'bar');
++SELECT get_toaster('tab', 'bar');
++SELECT get_toaster('tab', 'id');
++SELECT get_toaster('tab', 'jb');
++SELECT get_toaster('tab', 'b_uncomp');
++SELECT get_toaster('tab', 'b_comp') = :dummy_toaster_oid;
++
++-- get_toaster_id()
++SELECT get_toaster_id('');
++SELECT get_toaster_id(NULL);
++SELECT get_toaster_id('dummy') = :dummy_toaster_oid;
++SELECT get_toaster_id('incorrect_toaster_name');
++
++-- reset_toaster()
++SELECT reset_toaster('', '');
++SELECT reset_toaster('foo', 'bar');
++SELECT reset_toaster('tab', 'bar');
++SELECT reset_toaster('tab', 'id');
++SELECT reset_toaster('tab', 'jb');
++SELECT reset_toaster('tab', 'b_uncomp');
++SELECT reset_toaster('tab', 'b_comp');
++SELECT get_toaster('tab', 'b_comp');
++SELECT reset_toaster('tab', 'b_comp');
++SELECT get_toaster('tab', 'b_comp');
++
++SELECT set_toaster('dummy', 'tab', 'b_comp') = :dummy_toaster_oid;
++SELECT get_toaster('tab', 'b_comp') = :dummy_toaster_oid;
++SELECT reset_toaster('tab', 'b_comp');
++SELECT get_toaster('tab', 'b_comp');
++SELECT set_toaster('dummy', 'tab', 'b_comp') = :dummy_toaster_oid;
++
++-- drop_toaster()
++SELECT drop_toaster(NULL);
++SELECT drop_toaster('');
++SELECT drop_toaster('foo');
++SELECT drop_toaster('dummy');
++SELECT drop_toaster('dummy');
++SELECT reset_toaster('tab', 'b_comp');
++SELECT drop_toaster('dummy') = :dummy_toaster_oid;
++SELECT drop_toaster('dummy');
++
++-- test retoast
++SELECT add_toaster('dummy', 'dummy_toaster_handler') <> 0;
++SELECT add_toaster('dummy2', 'dummy2_toaster_handler') <> 0;
++
++CREATE TABLE test_dummy_toaster(id int, data bytea);
++SELECT set_toaster('dummy', 'test_dummy_toaster', 'data') <> 0;
++
++INSERT INTO test_dummy_toaster
++SELECT id, repeat('a', 1000000)::bytea
++FROM generate_series(1, 2) id;
++
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++
++-- detoast when copying to another table with default toaster
++CREATE TABLE test_dummy_toaster2(id int, data bytea);
++INSERT INTO test_dummy_toaster2
++SELECT * FROM test_dummy_toaster;
++
++SELECT pg_column_size(data) FROM test_dummy_toaster2;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster2;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster2;
++
++-- toaster.copy() is called when to another table with the same toaster
++SELECT set_toaster('dummy', 'test_dummy_toaster2', 'data') <> 0;
++TRUNCATE test_dummy_toaster2;
++INSERT INTO test_dummy_toaster2
++SELECT * FROM test_dummy_toaster;
++
++SELECT pg_column_size(data) FROM test_dummy_toaster2;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster2;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster2;
++
++-- detoast when copying to another table with different toaster
++SELECT set_toaster('dummy2', 'test_dummy_toaster2', 'data') <> 0;
++TRUNCATE test_dummy_toaster2;
++INSERT INTO test_dummy_toaster2
++SELECT * FROM test_dummy_toaster;
++
++SELECT pg_column_size(data) FROM test_dummy_toaster2;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster2;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster2;
++
++-- toaster.update() is called when copying to the same toaster
++UPDATE test_dummy_toaster t1 SET data = (SELECT data FROM test_dummy_toaster t2 WHERE t2.id = 3 - t1.id);
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++
++-- retoast when copying with different toaster
++SELECT set_toaster('dummy2', 'test_dummy_toaster', 'data') <> 0;
++UPDATE test_dummy_toaster t1 SET data = (SELECT data FROM test_dummy_toaster t2 WHERE t2.id = 3 - t1.id);
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++
++-- retoast with default toaster after toaster was reset
++SELECT reset_toaster('test_dummy_toaster', 'data') <> 0;
++UPDATE test_dummy_toaster t1 SET data = (SELECT data FROM test_dummy_toaster t2 WHERE t2.id = 3 - t1.id);
++SELECT pg_column_size(data) FROM test_dummy_toaster;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster;
++
++SELECT reset_toaster('test_dummy_toaster2', 'data');
++SELECT reset_toaster('test_dummy_toaster', 'data');
++
++-- tests for using simple user
++CREATE TABLE test_dummy_toaster3(id int, data bytea);
++SELECT set_toaster('dummy', 'test_dummy_toaster3', 'data') <> 0;
++
++CREATE USER regress_toastapi_test_user;
++GRANT ALL ON TABLE test_dummy_toaster3 TO regress_toastapi_test_user;
++
++-- try to call toaster functions from simple user
++SET SESSION AUTHORIZATION regress_toastapi_test_user;
++
++-- ERROR:	permission denied to create toaster "dummy3"
++SELECT add_toaster('dummy3', 'dummy_toaster_handler');
++-- ERROR:	permission denied to drop toaster "dummy"
++SELECT drop_toaster('dummy');
++-- ERROR:	permission denied to assign toaster "dummy2"
++SELECT set_toaster('dummy2', 'test_dummy_toaster3', 'data');
++-- ERROR:	permission denied to reset toaster for table "test_dummy_toaster"
++SELECT reset_toaster('test_dummy_toaster3', 'data');
++
++-- no ERROR
++SELECT get_toaster_id('dummy') <> 0;
++SELECT get_toaster('test_dummy_toaster3', 'data') = get_toaster_id('dummy');
++
++-- simple user can work with table
++INSERT INTO test_dummy_toaster3
++SELECT id, repeat('a', 1000000)::bytea
++FROM generate_series(1, 2) id;
++
++SELECT pg_column_size(data) FROM test_dummy_toaster3;
++SELECT pg_column_size(data::text) FROM test_dummy_toaster3;
++SELECT substring(data, 999990, 20) FROM test_dummy_toaster3;
++
++RESET SESSION AUTHORIZATION;
++
++-- cleanup
++REVOKE CREATE ON DATABASE :"DBNAME" FROM regress_toastapi_test_user;
++REVOKE USAGE ON SCHEMA public FROM regress_toastapi_test_user;
++SELECT get_toaster_id('dummy2') = drop_toaster('dummy2');
++SELECT reset_toaster('test_dummy_toaster', 'data');
++SELECT :dummy_toaster_oid = drop_toaster('dummy');
++DROP TABLE test_dummy_toaster3;
++DROP ROLE regress_toastapi_test_user;
++DROP EXTENSION toastapi;
+diff --git a/contrib/toastapi/toastapi--1.0--1.1.sql b/contrib/toastapi/toastapi--1.0--1.1.sql
+new file mode 100644
+index 00000000..2ac892b0
+--- /dev/null
++++ b/contrib/toastapi/toastapi--1.0--1.1.sql
+@@ -0,0 +1,22 @@
++/* contrib/toastapi/toastapi--1.0--1.1.sql */
++
++-- complain if script is sourced in psql, rather than via ALTER EXTENSION
++\echo Use "ALTER EXTENSION toastapi UPDATE TO '1.1'" to load this file. \quit
++
++WITH thndl as (
++   SELECT p.oid as thoid, r.routine_name as thname
++   FROM information_schema.routines r, pg_proc p
++   where p.proname=r.routine_name
++      and routine_type='FUNCTION'
++)
++UPDATE pg_toaster
++SET   tsroid = thoid
++FROM  thndl
++WHERE thndl.thoid = pg_toaster.tsrhandler::oid;
++
++alter table pg_toaster alter column tsrhandler type text;
++
++UPDATE pg_toaster SET tsrhandler = (pg_identify_object('pg_proc'::regclass::oid, pg_toaster.tsroid, 0)).identity;
++
++GRANT USAGE ON SCHEMA @extschema@ TO public;
++GRANT SELECT ON pg_toaster TO public;
+diff --git a/contrib/toastapi/toastapi--1.0.sql b/contrib/toastapi/toastapi--1.0.sql
+new file mode 100644
+index 00000000..600a21c8
+--- /dev/null
++++ b/contrib/toastapi/toastapi--1.0.sql
+@@ -0,0 +1,42 @@
++/* contrib/toastapi/toastapi--1.0.sql */
++
++-- complain if script is sourced in psql, rather than via CREATE EXTENSION
++\echo Use "CREATE EXTENSION toastapi" to load this file. \quit
++
++CREATE TABLE pg_toaster (
++	tsroid oid PRIMARY KEY,
++	trsname name UNIQUE,
++	tsrhandler regproc
++);
++
++CREATE INDEX pg_toaster_index ON pg_toaster USING btree (tsroid);
++
++CREATE FUNCTION set_toaster(toaster_name text, tab_name text, col_name text)
++RETURNS integer
++AS 'MODULE_PATHNAME'
++LANGUAGE C STRICT;
++
++CREATE FUNCTION reset_toaster(tab_name text, col_name text)
++RETURNS integer
++AS 'MODULE_PATHNAME'
++LANGUAGE C STRICT;
++
++CREATE FUNCTION add_toaster(toaster_name text, toaster_handler_func text)
++RETURNS integer
++AS 'MODULE_PATHNAME'
++LANGUAGE C STRICT;
++
++CREATE FUNCTION drop_toaster(toaster_name text)
++RETURNS integer
++AS 'MODULE_PATHNAME'
++LANGUAGE C STRICT;
++
++CREATE FUNCTION get_toaster(tab_name text, col_name text)
++RETURNS integer
++AS 'MODULE_PATHNAME'
++LANGUAGE C STRICT;
++
++CREATE FUNCTION get_toaster_id(tsr_name text)
++RETURNS integer
++AS 'MODULE_PATHNAME'
++LANGUAGE C STRICT;
+\ No newline at end of file
+diff --git a/contrib/toastapi/toastapi.c b/contrib/toastapi/toastapi.c
+new file mode 100644
+index 00000000..7b1be11f
+--- /dev/null
++++ b/contrib/toastapi/toastapi.c
+@@ -0,0 +1,365 @@
++/*-------------------------------------------------------------------------
++ *
++ * toastapi.c
++ *	  Pluggable TOAST API hooks implementations
++ *
++ *
++ * Copyright (c) 2016-2023, Postgres Professional
++ *
++ * IDENTIFICATION
++ * contrib/toastapi/toastapi.c
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#include "postgres.h"
++#include "varatt.h"
++#include "fmgr.h"
++#include "access/toast_hook.h"
++#include "access/genam.h"
++#include "access/table.h"
++#include "catalog/dependency.h"
++#include "catalog/indexing.h"
++#include "catalog/pg_proc.h"
++#include "catalog/pg_depend.h"
++#include "miscadmin.h"
++#include "toastapi.h"
++#include "pg_toaster.h"
++#include "toastapi_internals.h"
++#include "utils/fmgroids.h"
++#include "utils/varlena.h"
++#include "access/xact.h"
++#include "catalog/pg_type.h"
++#include "commands/defrem.h"
++#include "nodes/makefuncs.h"
++#include "parser/parse_func.h"
++#include "utils/builtins.h"
++#include "utils/lsyscache.h"
++#include "utils/rel.h"
++#include "utils/syscache.h"
++
++PG_MODULE_MAGIC;
++
++static Toastapi_toast_hook_type toastapi_toast_hook = NULL;
++static Toastapi_detoast_hook_type toastapi_detoast_hook = NULL;
++static Toastapi_size_hook_type toastapi_size_hook = NULL;
++static Toastapi_copy_hook_type toastapi_copy_hook = NULL;
++static Toastapi_update_hook_type toastapi_update_hook = NULL;
++static Toastapi_delete_hook_type toastapi_delete_hook = NULL;
++static Toastapi_vtable_hook_type toastapi_vtable_hook = NULL;
++static Toastapi_relinfo_hook_type toastapi_relinfo_hook = NULL;
++
++/* FIXME handler oid stored instead of toaster oid in custom pointers */
++/*
++ *	TOAST API v1.1 uses TOASTER_ID and stores Toaster handler name instead of OID
++ *	instead of OID. v1.2 would change TOASTER_ID to sequential numbering instead
++ * of getting new system Object ID, to avoid problems with dump and logical replication
++ */
++/* #define TOASTER_HANDLER_OID_IS_TOASTER_ID */
++
++typedef struct RelToastCache
++{
++	TsrRoutine	routine;
++	Oid			toasterid;
++	/* char toaster_options[FLEXIBLE_ARRAY_MEMBER]; */
++} RelToastCache;
++
++/* Placeholder for attributes without custom toasters */
++static RelToastCache invalid_toast_cache;
++
++static RelToastCache *
++init_toaster_cache(Relation rel, Oid toasterid)
++{
++#ifdef TOASTER_HANDLER_OID_IS_TOASTER_ID
++	TsrRoutine *toaster = SearchTsrHandlerCache(toasterid);
++#else
++	TsrRoutine *toaster = SearchTsrCache(toasterid);
++#endif
++	RelToastCache *cache = RelationToastCacheAlloc(rel, sizeof(RelToastCache));
++
++	memcpy(&cache->routine, toaster, sizeof(*toaster));
++	cache->toasterid = toasterid;
++
++	return cache;
++}
++
++static RelToastCache *
++get_toaster_cache_for_attr(Relation rel, int attnum)
++{
++	void	  **rd_toastcache = RelationGetToastCache(rel);
++	RelToastCache *cache = rd_toastcache[attnum];
++
++	if (!cache)
++	{
++		char	   *toasterid_str =
++#ifdef TOASTER_HANDLER_OID_IS_TOASTER_ID
++			attopts_get_toaster_opts(rel, attnum + 1, ATT_HANDLER_NAME);
++#else
++			attopts_get_toaster_opts(rel, attnum + 1, ATT_TOASTER_NAME);
++#endif
++
++		if (!toasterid_str)
++			cache = &invalid_toast_cache;
++		else
++		{
++			Oid toasterid = atoi(toasterid_str);
++
++			if (OidIsValid(toasterid))
++				cache = init_toaster_cache(rel, toasterid);
++			else
++				cache = &invalid_toast_cache;
++		}
++
++		/* reread rd_toastcache after possible relcache invalidations */
++		rd_toastcache = RelationGetToastCache(rel);
++		rd_toastcache[attnum] = cache;
++	}
++
++	if (cache == &invalid_toast_cache)
++		return NULL;
++	/* copy cache into current memory context, referencing rd_toastcache is unsafe */
++	return memcpy(palloc(sizeof(*cache)), cache, sizeof(*cache));
++}
++
++static TsrRoutine *
++get_toaster_for_attr(Relation rel, int attnum, ToasterContext cxt)
++{
++	RelToastCache *cache = get_toaster_cache_for_attr(rel, attnum);
++
++	if (!cache)
++		return NULL;
++
++	if (cxt)
++	{
++		cxt->rel = rel;
++		cxt->toastreloid = rel->rd_rel->reltoastrelid;
++		cxt->toasterid = cache->toasterid;
++		cxt->toaster = &cache->routine;
++		cxt->attnum = attnum + 1;
++	}
++
++	return &cache->routine;
++}
++
++static Datum
++toastapi_toast(Relation rel, int attnum, Datum value, int max_inline_len, int options)
++{
++	ToasterContextData tcxt;
++	TsrRoutine *toaster = get_toaster_for_attr(rel, attnum, &tcxt);
++	TupleDesc	tupdesc = RelationGetDescr(rel);
++	Form_pg_attribute att = TupleDescAttr(tupdesc, attnum);
++	ToastCompressionId cmid;
++
++	if (!toaster)
++		return (Datum) 0;
++
++	if (!OidIsValid(rel->rd_rel->reltoastrelid))
++		elog(ERROR, "toast relation is missing for toasted attribute %d of relation %u",
++			 attnum, RelationGetRelid(rel));
++
++	if (att->attstorage == TYPSTORAGE_PLAIN ||
++		att->attstorage == TYPSTORAGE_EXTERNAL)
++	{
++		cmid = TOAST_INVALID_COMPRESSION_ID;
++	}
++	else
++	{
++		switch (att->attcompression != InvalidCompressionMethod ? att->attcompression : default_toast_compression)
++		{
++			case TOAST_PGLZ_COMPRESSION:
++				cmid = TOAST_PGLZ_COMPRESSION_ID;
++				break;
++			case TOAST_LZ4_COMPRESSION:
++				cmid = TOAST_LZ4_COMPRESSION_ID;
++				break;
++			default:
++				Assert(false);
++				cmid = TOAST_INVALID_COMPRESSION_ID;
++				break;
++		}
++	}
++
++	return toaster->tsr_toast(&tcxt, value, value,
++							  max_inline_len, options,
++							  att->attstorage, cmid);
++}
++
++static Size
++toastapi_size(const void *ptr, ToastPtrSizeType sz_type)
++{
++	if (sz_type == TPTR_DATUM_SIZE ||
++		sz_type == TPTR_STORAGE_SIZE) /* FIXME */
++		return offsetof(varatt_custom, va_toasterdata) + VARATT_CUSTOM_GET_DATA_SIZE(ptr);
++	else if (sz_type == TPTR_RAW_SIZE)
++		return VARATT_CUSTOM_GET_DATA_RAW_SIZE(ptr);
++	else
++		elog(ERROR, "invalid toastapi_size() request");
++
++	return 0; /* avoid warning */
++}
++
++static TsrRoutine *
++get_toaster_for_ptr(Relation rel, int attnum, Datum toast_ptr, ToasterContext tcxt)
++{
++	struct varlena *custom_toast_ptr = (struct varlena *) DatumGetPointer(toast_ptr);
++	Oid			toasterid;
++	TsrRoutine *toaster = NULL;
++	RelToastCache *cache;
++
++	Assert(VARATT_IS_CUSTOM(custom_toast_ptr));
++	toasterid = VARATT_CUSTOM_GET_TOASTERID(custom_toast_ptr);
++
++	if (rel && attnum >= 0 &&
++		(cache = get_toaster_cache_for_attr(rel, attnum)) &&
++		cache->toasterid == toasterid)
++		toaster = &cache->routine;
++	else
++#ifdef TOASTER_HANDLER_OID_IS_TOASTER_ID
++		toaster = SearchTsrHandlerCache(toasterid);
++#else
++		toaster = SearchTsrCache(toasterid);
++#endif
++
++	if (tcxt)
++	{
++		tcxt->rel = rel;
++		tcxt->toasterid = toasterid;
++		tcxt->toastreloid = rel ? rel->rd_rel->reltoastrelid : InvalidOid;
++		tcxt->toaster = toaster;
++		tcxt->attnum = attnum + 1;
++	}
++
++	return toaster;
++}
++
++static Datum
++toastapi_detoast(Datum toast_ptr, int offset, int length)
++{
++	ToasterContextData tcxt;
++	TsrRoutine *toaster;
++
++#if 0 /* TODO */
++	if (VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(toast_ptr)))
++		return custom_detoast(toast_ptr, offset, length);
++#endif
++
++	toaster = get_toaster_for_ptr(NULL, -1, toast_ptr, &tcxt);
++
++	return toaster->tsr_detoast(&tcxt, toast_ptr, offset, length);
++}
++
++static Datum
++toastapi_update(Relation rel, int attnum,
++				Datum new_value, Datum old_value, int am_options)
++{
++	struct varlena *new_val = (struct varlena *) DatumGetPointer(new_value);
++	struct varlena *old_val = (struct varlena *) DatumGetPointer(old_value);
++	ToasterContextData tcxt;
++	TsrRoutine *toaster;
++	Oid			old_toasterid;
++	Oid			new_toasterid;
++
++	Assert(VARATT_IS_CUSTOM(new_val) && VARATT_IS_CUSTOM(old_val));
++
++	old_toasterid = VARATT_CUSTOM_GET_TOASTERID(old_val);
++	new_toasterid = VARATT_CUSTOM_GET_TOASTERID(new_val);
++
++	/* toasters do no match, retoast value */
++	if (new_toasterid != old_toasterid)
++		return (Datum) 0;
++
++	toaster = get_toaster_for_attr(rel, attnum, &tcxt);
++
++	/* toaster was reset or another toaster was set, retoast value */
++	if (!toaster || tcxt.toasterid != new_toasterid)
++		return (Datum) 0;
++
++	/* toaster does not support custom updates, retoast value */
++	if (!toaster->tsr_update)
++		return (Datum) 0;
++
++	return toaster->tsr_update(&tcxt, new_value, old_value, am_options);
++}
++
++static Datum
++toastapi_copy(Relation rel, int attnum, Datum value, int am_options)
++{
++	ToasterContextData tcxt;
++	TsrRoutine *toaster = get_toaster_for_attr(rel, attnum, &tcxt);
++	Oid			toasterid = VARATT_CUSTOM_GET_TOASTERID(DatumGetPointer(value));
++
++	/* detoast value, if toaster was changed or tsr_copy() is not defined */
++	if (!toaster || toasterid != tcxt.toasterid || !toaster->tsr_copy)
++		return (Datum) 0;
++
++	return toaster->tsr_copy(&tcxt, value, am_options);
++}
++
++static void
++toastapi_delete(Relation rel, int attnum, Datum value, bool is_speculative)
++{
++	ToasterContextData tcxt;
++	TsrRoutine *toaster = get_toaster_for_ptr(rel, attnum, value, &tcxt);
++
++	if (!toaster->tsr_delete)
++		return;
++
++	toaster->tsr_delete(&tcxt, value, is_speculative);
++}
++
++static void *
++toastapi_vtable(Datum value)
++{
++	ToasterContextData tcxt;
++	TsrRoutine *toaster = get_toaster_for_ptr(NULL, -1, value, &tcxt);
++
++	return toaster->tsr_vtable ? toaster->tsr_vtable(&tcxt, value) : NULL;
++}
++
++static int
++toastapi_relinfo(Relation main_rel, Relation toast_rel)
++{
++	int			natts = RelationGetNumberOfAttributes(main_rel);
++	int			res = 0;
++
++	for (int i = 0; i < natts; i++)
++	{
++		TsrRoutine *toaster = get_toaster_for_attr(main_rel, i, NULL);
++
++		if (toaster && toaster->tsr_relinfo)
++			res |= toaster->tsr_relinfo(toast_rel);
++	}
++
++	return res;
++}
++
++void _PG_init(void)
++{
++	/*
++	 * In order to create our shared memory area, we have to be loaded via
++	 * shared_preload_libraries. If not, report an ERROR.
++	 */
++	if (!process_shared_preload_libraries_in_progress)
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("TOASTAPI module must be loaded as shared library."),
++				 errdetail("Add 'toastapi' into the shared_preload_libraries list.")));
++
++	toastapi_toast_hook = Toastapi_toast_hook;
++	toastapi_detoast_hook = Toastapi_detoast_hook;
++	toastapi_size_hook = Toastapi_size_hook;
++	toastapi_copy_hook = Toastapi_copy_hook;
++	toastapi_update_hook = Toastapi_update_hook;
++	toastapi_delete_hook = Toastapi_delete_hook;
++	toastapi_vtable_hook = Toastapi_vtable_hook;
++	toastapi_relinfo_hook = Toastapi_relinfo_hook;
++
++	Toastapi_toast_hook = toastapi_toast;
++	Toastapi_detoast_hook = toastapi_detoast;
++	Toastapi_size_hook = toastapi_size;
++	Toastapi_copy_hook = toastapi_copy;
++	Toastapi_update_hook = toastapi_update;
++	Toastapi_delete_hook = toastapi_delete;
++	Toastapi_vtable_hook = toastapi_vtable;
++	Toastapi_relinfo_hook = toastapi_relinfo;
++}
+diff --git a/contrib/toastapi/toastapi.conf b/contrib/toastapi/toastapi.conf
+new file mode 100644
+index 00000000..75448098
+--- /dev/null
++++ b/contrib/toastapi/toastapi.conf
+@@ -0,0 +1 @@
++shared_preload_libraries = 'toastapi'
+diff --git a/contrib/toastapi/toastapi.control b/contrib/toastapi/toastapi.control
+new file mode 100644
+index 00000000..96e18613
+--- /dev/null
++++ b/contrib/toastapi/toastapi.control
+@@ -0,0 +1,6 @@
++# toastapi extension
++comment = 'toastapi - Pluggable TOAST API'
++default_version = '1.1'
++module_pathname = '$libdir/toastapi'
++schema = pgpro_toast
++relocatable = false
+diff --git a/contrib/toastapi/toastapi.h b/contrib/toastapi/toastapi.h
+new file mode 100644
+index 00000000..a6941129
+--- /dev/null
++++ b/contrib/toastapi/toastapi.h
+@@ -0,0 +1,174 @@
++/*-------------------------------------------------------------------------
++ *
++ * toastapi.h
++ *	  Pluggable TOAST API definitions and Toaster routine definition
++ *
++ *
++ * Copyright (c) 2016-2023, Postgres Professional
++ *
++ * IDENTIFICATION
++ * contrib/toastapi/toastapi.h
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#ifndef TOASTAPI_H
++#define TOASTAPI_H
++
++#include "postgres.h"
++#include "varatt.h"
++#include "fmgr.h"
++#include "access/toast_compression.h"
++#include "utils/relcache.h"
++#include "varatt_custom.h"
++
++#define TOASTER_HANDLEROID 8888
++
++#define PG_TOASTER_NAME "pgpro_toast.pg_toaster"
++#define PG_TOASTREL_NAME "pgpro_toast.pg_toastrel"
++
++#define REL_TOASTER_NAME "pgpro_toasteroid"
++#define REL_BASEREL_NAME "pgpro_basereloid"
++
++#define ATT_TOASTER_NAME "pgpro_toasteroid"
++#define ATT_HANDLER_NAME "pgpro_toasthandler"
++#define ATT_TOASTREL_NAME "pgpro_toastreloid"
++#define ATT_NTOASTERS_NAME "pgpro_ntoasters"
++
++/*
++ * Macro to fetch the possibly-unaligned contents of an EXTERNAL datum
++ * into a local "struct varatt_external" toast pointer.  This should be
++ * just a memcpy, but some versions of gcc seem to produce broken code
++ * that assumes the datum contents are aligned.  Introducing an explicit
++ * intermediate "varattrib_1b_e *" variable seems to fix it.
++ */
++#define VARATT_EXTERNAL_GET_POINTER(toast_pointer, attr) \
++do { \
++	varattrib_1b_e *attre = (varattrib_1b_e *) (attr); \
++	Assert(VARATT_IS_EXTERNAL(attre)); \
++	Assert(VARSIZE_EXTERNAL(attre) == sizeof(toast_pointer) + VARHDRSZ_EXTERNAL); \
++	memcpy(&(toast_pointer), VARDATA_EXTERNAL(attre), sizeof(toast_pointer)); \
++} while (0)
++
++/* Size of an EXTERNAL datum that contains a standard TOAST pointer */
++#define TOAST_POINTER_SIZE (VARHDRSZ_EXTERNAL + sizeof(varatt_external))
++
++/* Size of an EXTERNAL datum that contains an indirection pointer */
++#define INDIRECT_POINTER_SIZE (VARHDRSZ_EXTERNAL + sizeof(varatt_indirect))
++
++#define VARATT_TOASTER_GET_POINTER(toast_pointer, attr) \
++do { \
++	varattrib_1b_e *attre = (varattrib_1b_e *) (attr); \
++	Assert(VARATT_IS_TOASTER(attre)); \
++	Assert(VARSIZE_TOASTER(attre) == sizeof(toast_pointer) + VARHDRSZ_EXTERNAL); \
++	memcpy(&(toast_pointer), VARDATA_TOASTER(attre), sizeof(toast_pointer)); \
++} while (0)
++
++/* Size of an EXTERNAL datum that contains a custom TOAST pointer */
++#define TOASTER_POINTER_SIZE (VARHDRSZ_EXTERNAL + sizeof(varatt_custom))
++
++typedef struct TsrRoutine TsrRoutine;
++
++typedef struct ToasterContextData
++{
++	TsrRoutine *toaster;
++	Relation	rel;
++	Oid			toasterid;
++	Oid			toastreloid;
++	int			attnum;
++	int			options;
++} ToasterContextData;
++
++typedef ToasterContextData *ToasterContext;
++
++/*
++ * Callback function signatures --- see toaster.sgml for more info.
++ */
++
++/* Toaster function */
++typedef Datum (*toaster_toast_function) (ToasterContext tcxt,
++										 Datum value,
++										 Datum old_value,
++										 int max_inline_size,
++										 int am_options,
++										 char att_storage,
++										 ToastCompressionId cmid);
++
++/* Update toast function, optional */
++typedef Datum (*toaster_update_function) (ToasterContext tcxt,
++										  Datum new_value,
++										  Datum old_value,
++										  int am_options);
++
++/* Copy toast function, optional */
++typedef Datum (*toaster_copy_function) (ToasterContext tcxt,
++										Datum value,
++										int am_options);
++
++/* Delete toast function, optional */
++typedef void (*toaster_delete_function) (ToasterContext tcxt,
++										 Datum value,
++										 bool is_speculative);
++
++/* Detoast function */
++typedef Datum (*toaster_detoast_function) (ToasterContext tcxt,
++										   Datum toast_ptr,
++										   int offset,
++										   int length);
++
++/* Return virtual table of functions, optional */
++typedef void *(*toaster_vtable_function) (ToasterContext tcxt,
++										  Datum toast_ptr);
++
++/* validate definition of a toaster Oid */
++typedef bool (*toaster_validate_function) (Oid toasteroid, Oid typeoid,
++										   char storage, char compression,
++										   Oid amoid, bool false_ok);
++
++#define TOASTREL_VACUUM_FULL_DISABLED 0x01
++typedef int (*toaster_relinfo_function) (Relation toast_rel);
++
++/*
++ * API struct for Toaster.
++ *
++ * Note this must be stored in a single palloc'd chunk of memory.
++ */
++
++#define TSR_ROUTINE_MAGIC	0x54747252	/* "TsrR" */
++
++struct TsrRoutine
++{
++	uint32		tsr_magic;
++
++	/* mandatory interface functions */
++	toaster_validate_function tsr_validate;
++	toaster_toast_function tsr_toast;
++	toaster_detoast_function tsr_detoast;
++	/* optional interface functions */
++	toaster_update_function tsr_update;
++	toaster_copy_function tsr_copy;
++	toaster_delete_function tsr_delete;
++	toaster_vtable_function tsr_vtable;
++	toaster_relinfo_function tsr_relinfo;
++};
++
++static inline TsrRoutine *
++MakeTsrRoutine(void)
++{
++	TsrRoutine *tsr = palloc0(sizeof(*tsr));
++
++	tsr->tsr_magic = TSR_ROUTINE_MAGIC;
++
++	return tsr;
++}
++
++/* Functions in toastapi.c */
++extern PGDLLEXPORT void _PG_init(void);
++extern PGDLLEXPORT TsrRoutine *GetTsrRoutine(Oid tsrhandler);
++extern PGDLLEXPORT TsrRoutine *GetTsrRoutineByOid(Oid tsroid, bool noerror);
++extern PGDLLEXPORT TsrRoutine *SearchTsrCache(Oid tsroid);
++extern PGDLLEXPORT TsrRoutine *SearchTsrHandlerCache(Oid tsrhandleroid);
++extern PGDLLEXPORT bool	validateToaster(Oid toasteroid, Oid typeoid, char storage,
++							char compression, Oid amoid, bool false_ok);
++
++#endif							/* TOASTAPI_H */
+diff --git a/contrib/toastapi/toastapi_internals.c b/contrib/toastapi/toastapi_internals.c
+new file mode 100644
+index 00000000..851667a9
+--- /dev/null
++++ b/contrib/toastapi/toastapi_internals.c
+@@ -0,0 +1,554 @@
++/*-------------------------------------------------------------------------
++ *
++ * toastapi_internals.c
++ *	  internal functions used by Pluggable TOAST API
++ *
++ *
++ * Copyright (c) 2016-2023, Postgres Professional
++ *
++ * IDENTIFICATION
++ * contrib/toastapi/toastapi_internals.c
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#include "postgres.h"
++#include "varatt.h"
++
++#include "access/htup_details.h"
++#include "access/reloptions.h"
++#include "access/table.h"
++#include "access/xact.h"
++#include "catalog/indexing.h"
++#include "catalog/namespace.h"
++#include "catalog/pg_type.h"
++#include "catalog/pg_proc.h"
++#include "catalog/pg_depend.h"
++#include "catalog/dependency.h"
++#include "commands/defrem.h"
++#include "miscadmin.h"
++#include "nodes/makefuncs.h"
++#include "parser/parse_func.h"
++#include "utils/builtins.h"
++#include "utils/lsyscache.h"
++#include "utils/rel.h"
++#include "utils/syscache.h"
++#include "utils/varlena.h"
++#include "utils/fmgroids.h"
++#include "utils/regproc.h"
++
++#include "parser/parse_type.h"
++#include "parser/scansup.h"
++
++#include "funcapi.h"
++#include "toastapi.h"
++#include "toastapi_internals.h"
++#include "pg_toaster.h"
++
++Relation
++get_rel_from_relname(text *relname_text, LOCKMODE lockmode, AclMode aclmode)
++{
++	RangeVar   *relvar;
++	Relation	rel;
++	AclResult	aclresult;
++
++	relvar = makeRangeVarFromNameList(textToQualifiedNameList(relname_text));
++	rel = table_openrv(relvar, lockmode);
++
++	aclresult = pg_class_aclcheck(RelationGetRelid(rel), GetUserId(),
++								  aclmode);
++	if (aclresult != ACLCHECK_OK)
++		aclcheck_error(aclresult, get_relkind_objtype(rel->rd_rel->relkind),
++					   RelationGetRelationName(rel));
++
++	return rel;
++}
++
++/*
++ * Convert a handler function name to an Oid.  If the return type of the
++ * function doesn't match the given toaster type, an error is raised.
++ *
++ * This function either return valid function Oid or throw an error.
++ */
++Oid
++lookup_toaster_handler_func(List *handler_name)
++{
++	Oid			handlerOid = InvalidOid;
++	Oid			funcargtypes[1] = {INTERNALOID};
++
++	if (handler_name == NIL)
++		ereport(ERROR,
++				(errcode(ERRCODE_UNDEFINED_FUNCTION),
++				 errmsg("handler function is not specified")));
++
++	/* handlers have one argument of type internal */
++	handlerOid = LookupFuncName(handler_name, 1, funcargtypes, false);
++
++	if (get_func_rettype(handlerOid) != INTERNALOID)
++		ereport(ERROR,
++				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
++				 errmsg("function %s must return type %s",
++						get_func_name(handlerOid),
++						format_type_extended(INTERNALOID, -1, 0))));
++
++	return handlerOid;
++}
++
++/*
++ * Transform Toaster handler description from Object identity form
++ * into function OID
++ *
++ * This function always returns OID - valid or not
++ */
++Oid get_toaster_handler_oid(char *pro_name)
++{
++	List	   *names = NIL;
++	int			nargs = 0;
++	Oid			argtypes[FUNC_MAX_ARGS];
++	FuncCandidateList clist = NULL;
++	int			fgc_flags = 0;
++
++	if(!pro_name)
++		PG_RETURN_OID(InvalidOid);
++
++	parseNameAndArgTypes(pro_name, false, &names, &nargs, argtypes, NULL);
++
++	if(names)
++		clist = FuncnameGetCandidates(names, nargs, NIL, false, false, false, true, &fgc_flags);
++
++	if(clist)
++	{
++		for (; clist; clist = clist->next)
++		{
++			if (memcmp(clist->args, argtypes, nargs * sizeof(Oid)) == 0)
++				PG_RETURN_OID(clist->oid);
++		}
++	}
++	PG_RETURN_OID(InvalidOid);
++}
++
++/*
++ * Transform Toaster handler OID into identity - full machine-readable
++ * declaration stored in PG_TOASTER table to be independent of OID
++ * changes during pg_upgrade
++ *
++ * Returns C-string
++ */
++char *get_toaster_handler_identity(Oid procoid)
++{
++	char	   *objidentity = NULL;
++	ObjectAddress address;
++
++	address.classId = ProcedureRelationId;
++	address.objectId = procoid;
++	address.objectSubId = InvalidOid;
++
++	if (is_objectclass_supported(address.classId))
++	{
++		HeapTuple	objtup;
++		Relation	catalog = table_open(address.classId, AccessShareLock);
++
++		objtup = get_catalog_object_by_oid(catalog,
++										   get_object_attnum_oid(address.classId),
++										   address.objectId);
++		if (objtup != NULL)
++		{
++			bool		isnull;
++			AttrNumber	nspAttnum;
++			AttrNumber	nameAttnum;
++
++			nspAttnum = get_object_attnum_namespace(address.classId);
++			if (nspAttnum != InvalidAttrNumber)
++			{
++				heap_getattr(objtup, nspAttnum,
++										  RelationGetDescr(catalog), &isnull);
++				if (isnull)
++					elog(ERROR, "invalid null namespace in object %u/%u/%d",
++						 address.classId, address.objectId, address.objectSubId);
++			}
++
++			if (get_object_namensp_unique(address.classId))
++			{
++				nameAttnum = get_object_attnum_name(address.classId);
++				if (nameAttnum != InvalidAttrNumber)
++				{
++					Datum		nameDatum;
++
++					nameDatum = heap_getattr(objtup, nameAttnum,
++											 RelationGetDescr(catalog), &isnull);
++					if (isnull)
++						elog(ERROR, "invalid null name in object %u/%u/%d",
++							 address.classId, address.objectId, address.objectSubId);
++					quote_identifier(NameStr(*(DatumGetName(nameDatum))));
++				}
++			}
++		}
++
++		table_close(catalog, AccessShareLock);
++	}
++
++	objidentity = getObjectIdentity(&address, true);
++	return objidentity;
++}
++
++/*
++ * Basically hides call to recordDependencyOn for not to mess with
++ * ObjectAddress objects.
++ * Order is base object class and id first, dependent object second
++ */
++void toaster_create_dependency(Oid base_class_id, Oid base_object_id,
++	Oid depend_class_id, Oid depend_object_id, char dependency_type)
++{
++	ObjectAddress baseobject, toasterobject;
++
++	baseobject.classId = base_class_id;
++	baseobject.objectId = base_object_id;
++	baseobject.objectSubId = 0;
++	toasterobject.objectSubId = 0;
++	toasterobject.classId = depend_class_id;
++	toasterobject.objectId = depend_object_id;
++
++	recordDependencyOn(&toasterobject, &baseobject, dependency_type);
++}
++
++static void
++toaster_attopts_init_ext(ToastAttrContext *cxt, Relation rel,
++						 const char *attname, int attnum, bool for_update, Oid toasterid)
++{
++	Form_pg_attribute att;
++	HeapTuple	tuple;
++	bool		isnull;
++	Oid			relid = RelationGetRelid(rel);
++
++	cxt->attrel_lockmode = for_update ? RowShareLock : AccessShareLock;
++	cxt->attrel = table_open(AttributeRelationId, cxt->attrel_lockmode);
++
++	tuple = attname ? SearchSysCacheAttName(relid, attname) : SearchSysCacheAttNum(relid, attnum);
++
++	if (!HeapTupleIsValid(tuple))
++		ereport(ERROR,
++				(errcode(ERRCODE_UNDEFINED_COLUMN),
++				 errmsg("column \"%s\" of relation \"%s\" does not exist",
++						attname, RelationGetRelationName(rel))));
++
++	cxt->atttup = tuple;
++	att = (Form_pg_attribute) GETSTRUCT(tuple);
++
++	if (att->attnum <= 0 && for_update)
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("cannot alter system column \"%s\"",
++						attname)));
++
++	/* validate toaster, if needed */
++	if (OidIsValid(toasterid))
++		validateToaster(toasterid, att->atttypid, att->attstorage,
++						att->attcompression, rel->rd_rel->relam, false);
++
++	cxt->attnum = att->attnum;
++
++	cxt->attoptions =
++		SysCacheGetAttr(ATTNAME, tuple, Anum_pg_attribute_attoptions,
++						&isnull);
++
++	if (isnull)
++		cxt->attoptions = (Datum) 0;
++}
++
++void
++toaster_attopts_init(ToastAttrContext *cxt, Relation rel,
++					 const char *attname, bool for_update, Oid toasterid)
++{
++	toaster_attopts_init_ext(cxt, rel, attname, -1, for_update, toasterid);
++}
++
++void
++toaster_attopts_free(ToastAttrContext *cxt)
++{
++	ReleaseSysCache(cxt->atttup);
++	table_close(cxt->attrel, cxt->attrel_lockmode);
++}
++
++char *
++toaster_attopts_get(ToastAttrContext *cxt, char *optname)
++{
++	List	   *o_list = untransformRelOptions(cxt->attoptions);
++	ListCell   *cell;
++
++	foreach(cell, o_list)
++	{
++		DefElem    *def = lfirst(cell);
++
++		if (!strcmp(def->defname, optname))
++			return pstrdup(defGetString(def));
++	}
++
++	return NULL;
++}
++
++void
++toaster_attopts_set(ToastAttrContext *cxt, char *optname, char *optval, int order)
++{
++	List	   *o_list = untransformRelOptions(cxt->attoptions);
++	ListCell   *cell;
++	int			l_idx = 0;
++
++	foreach(cell, o_list)
++	{
++		DefElem    *def = lfirst(cell);
++
++		if (!strcmp(def->defname, optname))
++		{
++			o_list = list_delete_nth_cell(o_list, l_idx);
++			break;
++		}
++
++		l_idx++;
++	}
++
++	if (order < 0)
++		o_list = lcons(makeDefElem(optname, (Node *) makeString(optval), -1), o_list);
++	else if (order == 0 && l_idx > 0)
++		o_list = list_insert_nth(o_list, 1, makeDefElem(optname, (Node *) makeString(optval), -1));
++	else
++		o_list = lappend(o_list, makeDefElem(optname, (Node *) makeString(optval), -1));
++
++	cxt->attoptions = transformRelOptions((Datum) 0, o_list, NULL, NULL, false, false);
++}
++
++void
++toaster_attopts_clear(ToastAttrContext *cxt, char *optname)
++{
++	List	   *o_list = list_make1(makeDefElem(optname, NULL, -1));
++
++	cxt->attoptions = transformRelOptions(cxt->attoptions, o_list, NULL, NULL, false, true);
++}
++
++void
++toaster_attopts_update(ToastAttrContext *cxt)
++{
++	HeapTuple	newtuple;
++	Datum		repl_val[Natts_pg_attribute];
++	bool		repl_null[Natts_pg_attribute];
++	bool		repl_repl[Natts_pg_attribute];
++	Datum		opts = cxt->attoptions;
++
++	memset(repl_null, false, sizeof(repl_null));
++	memset(repl_repl, false, sizeof(repl_repl));
++
++	if (opts != (Datum) 0)
++		repl_val[Anum_pg_attribute_attoptions - 1] = opts;
++	else
++		repl_null[Anum_pg_attribute_attoptions - 1] = true;
++	repl_repl[Anum_pg_attribute_attoptions - 1] = true;
++
++	newtuple = heap_modify_tuple(cxt->atttup, RelationGetDescr(cxt->attrel),
++								 repl_val, repl_null, repl_repl);
++	CatalogTupleUpdate(cxt->attrel, &newtuple->t_self, newtuple);
++
++	heap_freetuple(newtuple);
++
++	CommandCounterIncrement();
++}
++
++char *
++attopts_get_toaster_opts(Relation rel, int attnum, char *optname)
++{
++	ToastAttrContext cxt;
++	char	   *res;
++
++	toaster_attopts_init_ext(&cxt, rel, NULL, attnum, false, InvalidOid);
++	res = toaster_attopts_get(&cxt, optname);
++	toaster_attopts_free(&cxt);
++
++	return res;
++}
++
++Oid
++get_toaster_by_name(Relation pg_toaster_rel, const char *tsrname,
++					Oid *tsrhandler, ItemPointer tid)
++{
++	SysScanDesc scan;
++	HeapTuple	tup;
++	Oid			tsroid = InvalidOid;
++
++	scan = systable_beginscan(pg_toaster_rel, InvalidOid, false, NULL, 0, NULL);
++
++	while (HeapTupleIsValid(tup = systable_getnext(scan)))
++	{
++		Form_pg_toaster tsr = (Form_pg_toaster) GETSTRUCT(tup);
++
++		if (!namestrcmp(&tsr->tsrname, tsrname))
++		{
++			tsroid = tsr->oid;
++
++			if (tsrhandler)
++				*tsrhandler = get_toaster_handler_oid(text_to_cstring(&tsr->tsrhandler));
++
++			if (tid)
++				ItemPointerCopy(&tup->t_self, tid);
++
++			break;
++		}
++	}
++
++	systable_endscan(scan);
++
++	return tsroid;
++}
++
++bool
++toaster_oid_is_used(Relation pg_toaster_rel, Oid tsroid)
++{
++	SysScanDesc	scan;
++	HeapTuple	tup;
++	bool			tsroid_is_used = false;
++
++	scan = systable_beginscan(pg_toaster_rel, InvalidOid, false, NULL, 0, NULL);
++
++	while (HeapTupleIsValid(tup = systable_getnext(scan)))
++	{
++		Form_pg_toaster tsr = (Form_pg_toaster) GETSTRUCT(tup);
++		if(tsr->oid == tsroid)
++		{
++			tsroid_is_used = true;
++			break;
++		}
++	}
++
++	systable_endscan(scan);
++
++	return tsroid_is_used;
++}
++
++void check_pg_toaster_table(Relation rel)
++{
++	TupleDesc tdesc = RelationGetDescr(rel);
++	if(tdesc->natts < Natts_pg_toaster)
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
++				 errmsg("relation \"%s\" has invalid number of columns",
++						RelationGetRelationName(rel)),
++				 errhint("Please perform ALTER EXTENSION toastapi UPDATE")));
++
++	for(int i = 1; i <= Natts_pg_toaster; i++)
++	{
++		Form_pg_attribute att = TupleDescAttr(tdesc, i - 1);
++		if((i == Anum_pg_toaster_oid && att->atttypid != OIDOID)
++			|| (i == Anum_pg_toaster_tsrname && att->atttypid != NAMEOID)
++			|| (i == Anum_pg_toaster_tsrhandler && att->atttypid != TEXTOID))
++			ereport(ERROR,
++					(errcode(ERRCODE_INVALID_COLUMN_DEFINITION),
++					 errmsg("column \"%s\" of relation \"%s\" has invalid type",
++							NameStr(att->attname), RelationGetRelationName(rel))),
++					 errhint("Please perform ALTER EXTENSION toastapi UPDATE"));
++	}
++}
++
++char *
++get_toaster_name(Oid tsroid)
++{
++	SysScanDesc scan;
++	HeapTuple	tup;
++	char	   *tsrname = NULL;
++	Relation	pg_toaster_rel =
++		get_rel_from_relname(cstring_to_text(PG_TOASTER_NAME), AccessShareLock, ACL_SELECT);
++
++	check_pg_toaster_table(pg_toaster_rel);
++	scan = systable_beginscan(pg_toaster_rel, InvalidOid, false, NULL, 0, NULL);
++
++	while (HeapTupleIsValid(tup = systable_getnext(scan)))
++	{
++		Form_pg_toaster tsr = (Form_pg_toaster) GETSTRUCT(tup);
++
++		if (tsr->oid == tsroid)
++		{
++			tsrname = pstrdup(NameStr(tsr->tsrname));
++			break;
++		}
++	}
++
++	systable_endscan(scan);
++	table_close(pg_toaster_rel, AccessShareLock);
++
++	return tsrname;
++}
++
++bool
++toaster_is_used(Oid tsroid)
++{
++	Relation	attrel;
++	SysScanDesc scan;
++	HeapTuple	tup;
++	char		tsroid_str[12];	/* sign, 10 digits and '\0' */
++	bool		found = false;
++
++	(void) pg_ltoa(tsroid, tsroid_str);
++
++	attrel = table_open(AttributeRelationId, RowExclusiveLock);
++	scan = systable_beginscan(attrel, InvalidOid, false,
++							  NULL, 0, NULL);
++
++	while (HeapTupleIsValid(tup = systable_getnext(scan)))
++	{
++		bool		isnull;
++		ListCell   *cell;
++		List	   *o_list;
++		Datum		o_datum;
++
++		o_datum = SysCacheGetAttr(ATTNAME, tup, Anum_pg_attribute_attoptions,
++								  &isnull);
++		o_list = untransformRelOptions(o_datum);
++
++		foreach(cell, o_list)
++		{
++			DefElem    *def = (DefElem *) lfirst(cell);
++			char	   *str = defGetString(def);
++
++			if (!strcmp(def->defname, ATT_TOASTER_NAME) &&
++				str &&
++				!strcmp(tsroid_str, str))
++			{
++				found = true;
++				break;
++			}
++		}
++	}
++
++	systable_endscan(scan);
++	table_close(attrel, RowExclusiveLock);
++
++	return found;
++}
++
++/* Insert tuple into pg_toaster */
++void
++toaster_create(Relation rel, const char *tsrname, const char *tsrhandlername, Oid tsroid, Oid tsrhandler)
++{
++	Datum		values[Natts_pg_toaster];
++	bool		nulls[Natts_pg_toaster];
++	NameData	tsrnmdata;
++	HeapTuple	tup;
++	char *pro_desc = NULL;
++
++	pro_desc = get_toaster_handler_identity(tsrhandler);
++
++	if(!pro_desc)
++		ereport(ERROR,
++				(errcode(ERRCODE_UNDEFINED_FUNCTION),
++				 errmsg("handler function %d not found", tsrhandler)));
++
++	memset(values, 0, sizeof(values));
++	memset(nulls, false, sizeof(nulls));
++
++	namestrcpy(&tsrnmdata, tsrname);
++
++	values[Anum_pg_toaster_oid - 1] = ObjectIdGetDatum(tsroid);
++	values[Anum_pg_toaster_tsrname - 1] = NameGetDatum(&tsrnmdata);
++	values[Anum_pg_toaster_tsrhandler - 1] = CStringGetTextDatum(pro_desc);
++
++	tup = heap_form_tuple(RelationGetDescr(rel), values, nulls);
++
++	CatalogTupleInsert(rel, tup);
++	heap_freetuple(tup);
++}
+diff --git a/contrib/toastapi/toastapi_internals.h b/contrib/toastapi/toastapi_internals.h
+new file mode 100644
+index 00000000..c5f98d9c
+--- /dev/null
++++ b/contrib/toastapi/toastapi_internals.h
+@@ -0,0 +1,65 @@
++/*-------------------------------------------------------------------------
++ *
++ * toastapi_internals.h
++ *	  internal functions definitions used by Pluggable TOAST API
++ *
++ *
++ * Copyright (c) 2016-2023, Postgres Professional
++ *
++ * IDENTIFICATION
++ * contrib/toastapi/toastapi_internals.h
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#ifndef TOASTAPIINT_H
++#define TOASTAPIINT_H
++
++#include "postgres.h"
++#include "fmgr.h"
++#include "access/relation.h"
++#include "storage/itemptr.h"
++#include "utils/acl.h"
++
++extern Relation
++get_rel_from_relname(text *relname_text, LOCKMODE lockmode, AclMode aclmode);
++
++typedef struct ToastAttrContext
++{
++	Relation	rel;
++	Relation	attrel;
++	int			attrel_lockmode;
++	AttrNumber	attnum;
++	HeapTuple	atttup;
++	Datum		attoptions;
++} ToastAttrContext;
++
++Oid get_toaster_handler_oid(char *pro_name);
++char *get_toaster_handler_identity(Oid procoid);
++
++extern void check_pg_toaster_table(Relation rel);
++
++extern void toaster_create_dependency(Oid base_class_id, Oid base_object_id,
++	Oid depend_class_id, Oid depend_object_id, char dependency_type);
++
++extern void toaster_attopts_init(ToastAttrContext *cxt, Relation rel,
++								 const char *attname, bool for_update, Oid toasterid);
++extern char *toaster_attopts_get(ToastAttrContext *cxt, char *optname);
++extern void toaster_attopts_clear(ToastAttrContext *cxt, char *optname);
++extern void toaster_attopts_set(ToastAttrContext *cxt, char *optname, char *optval, int order);
++extern void toaster_attopts_update(ToastAttrContext *cxt);
++extern void toaster_attopts_free(ToastAttrContext *cxt);
++
++extern char *attopts_get_toaster_opts(Relation rel, int attnum, char *optname);
++
++extern Oid lookup_toaster_handler_func(List *handler_name);
++
++extern Oid get_toaster_by_name(Relation pg_toaster_rel, const char *tsrname,
++							   Oid *tsrhandler, ItemPointer tid);
++extern bool toaster_oid_is_used(Relation pg_toaster_rel, Oid tsroid);
++extern char *get_toaster_name(Oid tsroid);
++extern bool toaster_is_used(Oid tsroid);
++extern void toaster_create(Relation rel, const char *tsrname, const char *tsrhandlername,
++						   Oid tsroid, Oid tsrhandler);
++
++#endif							/* TOASTAPIINT_H */
+diff --git a/contrib/toastapi/toastapi_sqlfuncs.c b/contrib/toastapi/toastapi_sqlfuncs.c
+new file mode 100644
+index 00000000..30f288b6
+--- /dev/null
++++ b/contrib/toastapi/toastapi_sqlfuncs.c
+@@ -0,0 +1,287 @@
++/*-------------------------------------------------------------------------
++ *
++ * toastapi_sqlfuncs.c
++ *	  SQL interface for Pluggable TOAST API
++ *
++ *
++ * Copyright (c) 2016-2023, Postgres Professional
++ *
++ * IDENTIFICATION
++ * contrib/toastapi/toastapi_sqlfuncs.c
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#include "postgres.h"
++#include "varatt.h"
++
++#include "access/htup_details.h"
++#include "access/reloptions.h"
++#include "access/table.h"
++#include "access/transam.h"
++#include "catalog/indexing.h"
++#include "catalog/dependency.h"
++#include "catalog/pg_extension.h"
++#include "catalog/pg_proc.h"
++#include "commands/defrem.h"
++#include "commands/extension.h"
++#include "fmgr.h"
++#include "miscadmin.h"
++#include "utils/builtins.h"
++#include "utils/regproc.h"
++#include "utils/rel.h"
++#include "utils/syscache.h"
++
++#include "toastapi.h"
++#include "toastapi_internals.h"
++#include "toastapi_sqlfuncs.h"
++#include "pg_toaster.h"
++
++PG_FUNCTION_INFO_V1(add_toaster);
++
++Datum
++add_toaster(PG_FUNCTION_ARGS)
++{
++	Relation	tsrrel;
++	Oid			tsroid;
++	Oid			tsrhandleroid;
++	char	   *tsrname = text_to_cstring(PG_GETARG_TEXT_PP(0));
++	char	   *tsrhandler = text_to_cstring(PG_GETARG_TEXT_PP(1));
++	List	   *namelist;
++
++	/* Must be superuser */
++	if (!superuser())
++		ereport(ERROR,
++				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
++				 errmsg("permission denied to create toaster \"%s\"",
++						tsrname),
++				 errhint("Must be superuser to create a toaster.")));
++
++	namelist = stringToQualifiedNameList(tsrhandler, NULL);
++
++	/*
++	 * Get the handler function oid, verifying the toaster type while at it.
++	 */
++	tsrhandleroid = lookup_toaster_handler_func(namelist);
++
++	tsrrel = get_rel_from_relname(cstring_to_text(PG_TOASTER_NAME), RowExclusiveLock, ACL_INSERT);
++	check_pg_toaster_table(tsrrel);
++	tsroid = get_toaster_by_name(tsrrel, tsrname, NULL, NULL);
++
++	if (!OidIsValid(tsroid))
++	{
++		do
++		{
++			tsroid = GetNewObjectId();
++		} while(toaster_oid_is_used(tsrrel, tsroid));
++		toaster_create(tsrrel, tsrname, tsrhandler, tsroid, tsrhandleroid);
++	}
++
++	table_close(tsrrel, RowExclusiveLock);
++
++	PG_RETURN_OID(tsroid);
++}
++
++PG_FUNCTION_INFO_V1(set_toaster);
++
++Datum
++set_toaster(PG_FUNCTION_ARGS)
++{
++	ToastAttrContext cxt;
++	Relation	rel;
++	Relation	tsrrel;
++	char	   *tsrname = text_to_cstring(PG_GETARG_TEXT_PP(0));
++	text	   *relname = PG_GETARG_TEXT_PP(1);
++	char	   *attname = text_to_cstring(PG_GETARG_TEXT_PP(2));
++	Oid			tsroid;
++	Oid			tsrhandler;
++	char		str[12];
++	char		nstr[12];
++	int			len = 0;
++	int			attnum pg_attribute_unused();
++
++	if (!superuser())
++		ereport(ERROR,
++				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
++				 errmsg("permission denied to assign toaster \"%s\"",
++						tsrname),
++				 errhint("Must be superuser to assign a toaster.")));
++
++	/* Get relation oid by name */
++	rel = get_rel_from_relname(relname, ExclusiveLock, ACL_SELECT);
++
++	/* Get toaster id by name */
++	tsrrel = get_rel_from_relname(cstring_to_text(PG_TOASTER_NAME), AccessShareLock, ACL_SELECT);
++	check_pg_toaster_table(tsrrel);
++	tsroid = get_toaster_by_name(tsrrel, tsrname, &tsrhandler, NULL);
++	table_close(tsrrel, AccessShareLock);
++
++	if (!OidIsValid(tsroid))
++		ereport(ERROR,
++				(errcode(ERRCODE_UNDEFINED_OBJECT),
++				 errmsg("cannot find toaster with name \"%s\"", tsrname)));
++
++	if (!OidIsValid(tsrhandler))
++		ereport(ERROR,
++				(errcode(ERRCODE_UNDEFINED_OBJECT),
++				 errmsg("toaster \"%s\" does not have a handler", tsrname),
++				 errhint("Was extension containing toaster \"%s\" dropped?", tsrname)));
++
++	/* Find attribute and check whether toaster is applicable to it */
++	toaster_attopts_init(&cxt, rel, attname, true, tsroid);
++
++	/* Check toaster handler and routine */
++	(void) SearchTsrHandlerCache(tsrhandler);
++
++	/* Set toaster variables - oid, toast relation id, handler for fast access */
++	len = pg_ltoa(tsrhandler, str);
++	if (len <= 0)
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++				 errmsg("invalid handler OID \"%u\"",
++						tsrhandler)));
++
++	len = pg_ltoa(tsroid, nstr);
++	if (len <= 0)
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++				 errmsg("invalid toaster OID \"%u\"",
++						tsroid)));
++
++	toaster_attopts_set(&cxt, ATT_HANDLER_NAME, str, -1);
++	toaster_attopts_set(&cxt, ATT_TOASTER_NAME, nstr, -1);
++	toaster_attopts_update(&cxt);
++	toaster_attopts_free(&cxt);
++
++	table_close(rel, ExclusiveLock);
++
++	PG_RETURN_OID(tsroid);
++}
++
++PG_FUNCTION_INFO_V1(reset_toaster);
++
++Datum
++reset_toaster(PG_FUNCTION_ARGS)
++{
++	text	   *relname = PG_GETARG_TEXT_PP(0);
++	char	   *attname = text_to_cstring(PG_GETARG_TEXT_PP(1));
++	ToastAttrContext cxt;
++	Relation	rel;
++
++	if (!superuser())
++		ereport(ERROR,
++				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
++				 errmsg("permission denied to reset toaster for table \"%s\"",
++						text_to_cstring(relname)),
++				 errhint("Must be superuser to reset a toaster.")));
++
++	rel = get_rel_from_relname(relname, ExclusiveLock, ACL_UPDATE);
++
++	toaster_attopts_init(&cxt, rel, attname, true, InvalidOid);
++	toaster_attopts_clear(&cxt, ATT_TOASTER_NAME);
++	toaster_attopts_clear(&cxt, ATT_HANDLER_NAME);
++	toaster_attopts_update(&cxt);
++	toaster_attopts_free(&cxt);
++
++	table_close(rel, ExclusiveLock);
++
++	PG_RETURN_OID(InvalidOid);
++}
++
++PG_FUNCTION_INFO_V1(get_toaster);
++
++Datum get_toaster(PG_FUNCTION_ARGS)
++{
++	text	   *relname = PG_GETARG_TEXT_PP(0);
++	char	   *attname = text_to_cstring(PG_GETARG_TEXT_PP(1));
++	Relation	rel;
++	ToastAttrContext cxt;
++	Oid			tsroid = InvalidOid;
++	char	   *tsrname;
++	char 		*tsroid_str;
++
++	rel = get_rel_from_relname(relname, AccessShareLock, ACL_SELECT);
++
++	toaster_attopts_init(&cxt, rel, attname, false, InvalidOid);
++	tsroid_str = toaster_attopts_get(&cxt, ATT_TOASTER_NAME);
++	if(tsroid_str)
++		tsroid = atoi(tsroid_str);
++	toaster_attopts_free(&cxt);
++
++	table_close(rel, AccessShareLock);
++
++	if(!OidIsValid(tsroid))
++		PG_RETURN_NULL();
++
++	tsrname = get_toaster_name(tsroid);
++
++	elog(NOTICE,"%s", tsrname);
++	PG_RETURN_OID(tsroid);
++}
++
++PG_FUNCTION_INFO_V1(drop_toaster);
++
++Datum
++drop_toaster(PG_FUNCTION_ARGS)
++{
++	char	   *tsrname = text_to_cstring(PG_GETARG_TEXT_PP(0));
++	Relation	tsrrel;
++	ItemPointerData tid;
++	Oid			tsroid;
++
++	/* Must be superuser */
++	if (!superuser())
++		ereport(ERROR,
++				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
++				 errmsg("permission denied to drop toaster \"%s\"",
++						tsrname),
++				 errhint("Must be superuser to drop a toaster.")));
++
++	tsrrel = get_rel_from_relname(cstring_to_text(PG_TOASTER_NAME), RowExclusiveLock, ACL_DELETE);
++	check_pg_toaster_table(tsrrel);
++	tsroid = get_toaster_by_name(tsrrel, tsrname, NULL, &tid);
++
++	if (!OidIsValid(tsroid))
++	{
++		table_close(tsrrel, RowExclusiveLock);
++		ereport(ERROR,
++				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
++				 errmsg("cannot find toaster with name \"%s\"",
++						tsrname),
++				 errhint("Probably toaster does not exist.")));
++	}
++
++	if (toaster_is_used(tsroid))
++	{
++		table_close(tsrrel, RowExclusiveLock);
++		ereport(ERROR,
++				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
++				 errmsg("toaster \"%s\" is used and cannot be dropped",
++						tsrname),
++				 errhint("Reset toaster for all columns it is used for.")));
++	}
++
++
++	CatalogTupleDelete(tsrrel, &tid);
++
++	table_close(tsrrel, RowExclusiveLock);
++
++	PG_RETURN_OID(tsroid);
++}
++
++PG_FUNCTION_INFO_V1(get_toaster_id);
++
++Datum get_toaster_id(PG_FUNCTION_ARGS)
++{
++	char	   *tsrname = text_to_cstring(PG_GETARG_TEXT_PP(0));
++	Relation	tsrrel;
++	Oid			tsroid;
++
++	tsrrel = get_rel_from_relname(cstring_to_text(PG_TOASTER_NAME), AccessShareLock, ACL_SELECT);
++	check_pg_toaster_table(tsrrel);
++	tsroid = get_toaster_by_name(tsrrel, tsrname, NULL, NULL);
++
++	table_close(tsrrel, AccessShareLock);
++
++	PG_RETURN_OID(tsroid);
++}
+diff --git a/contrib/toastapi/toastapi_sqlfuncs.h b/contrib/toastapi/toastapi_sqlfuncs.h
+new file mode 100644
+index 00000000..c1069d1a
+--- /dev/null
++++ b/contrib/toastapi/toastapi_sqlfuncs.h
+@@ -0,0 +1,31 @@
++/*-------------------------------------------------------------------------
++ *
++ * toastapi_sqlfuncs.h
++ *	  SQL interface definitions for Pluggable TOAST API
++ *
++ *
++ * Copyright (c) 2016-2023, Postgres Professional
++ *
++ * IDENTIFICATION
++ * contrib/toastapi/toastapi_sqlfuncs.h
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#ifndef TOASTAPISQL_H
++#define TOASTAPISQL_H
++
++#include "postgres.h"
++#include "fmgr.h"
++
++extern PGDLLEXPORT Datum add_toaster(PG_FUNCTION_ARGS);
++
++extern PGDLLEXPORT Datum set_toaster(PG_FUNCTION_ARGS);
++
++extern PGDLLEXPORT Datum drop_toaster(PG_FUNCTION_ARGS);
++
++extern PGDLLEXPORT Datum get_toaster(PG_FUNCTION_ARGS);
++
++extern PGDLLEXPORT Datum get_toaster_id(PG_FUNCTION_ARGS);
++
++#endif
+diff --git a/contrib/toastapi/toaster_cache.c b/contrib/toastapi/toaster_cache.c
+new file mode 100644
+index 00000000..af9122ad
+--- /dev/null
++++ b/contrib/toastapi/toaster_cache.c
+@@ -0,0 +1,277 @@
++/*-------------------------------------------------------------------------
++ *
++ * toaster_cache.c
++ *	  Pluggable TOAST API internal cache implementation
++ *
++ *
++ * Copyright (c) 2016-2023, Postgres Professional
++ *
++ * IDENTIFICATION
++ * contrib/toastapi/toaster_cache.c
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#include "postgres.h"
++
++#include "access/genam.h"
++#include "access/htup_details.h"
++#include "access/table.h"
++#include "catalog/pg_am.h"
++#include "catalog/pg_type.h"
++#include "utils/builtins.h"
++#include "utils/catcache.h"
++#include "utils/fmgroids.h"
++#include "utils/lsyscache.h"
++#include "utils/rel.h"
++#include "utils/regproc.h"
++
++#include "toastapi.h"
++#include "toaster_cache.h"
++#include "toastapi_internals.h"
++#include "pg_toaster.h"
++
++static List	*ToasterCache = NIL;
++
++static TsrRoutine *
++SearchTsrCacheInternal(Oid toasterOid, bool isHandlerOid)
++{
++	ListCell		   *lc;
++	ToasterCacheEntry  *entry;
++	MemoryContext		ctx;
++
++	if (list_length(ToasterCache) > 0)
++	{
++		/* fast path */
++		entry = (ToasterCacheEntry*)linitial(ToasterCache);
++		if (entry->toasterOid == toasterOid)
++			return entry->routine;
++	}
++
++	/* didn't find in first position */
++	ctx = MemoryContextSwitchTo(CacheMemoryContext);
++
++	for_each_from(lc, ToasterCache, 0)
++	{
++		entry = (ToasterCacheEntry*)lfirst(lc);
++
++		if (entry->toasterOid == toasterOid)
++		{
++			goto out;
++		}
++	}
++
++	/* did not find entry, make a new one */
++	entry = palloc(sizeof(*entry));
++
++	entry->toasterOid = toasterOid;
++	entry->routine = isHandlerOid ? GetTsrRoutine(toasterOid) : GetTsrRoutineByOid(toasterOid, false);
++
++	ToasterCache = lappend(ToasterCache, entry);
++
++out:
++	MemoryContextSwitchTo(ctx);
++
++	return entry->routine;
++}
++
++/*
++ * SearchTsrCache - get cached toaster routine by toaster oid.
++ * Emits an error if toaster doesn't exist.
++ */
++TsrRoutine *
++SearchTsrCache(Oid toasterOid)
++{
++	return SearchTsrCacheInternal(toasterOid, false);
++}
++
++/*
++ * SearchTsrHandlerCache - get cached toaster routine by toaster handler oid.
++ * Emits an error if toaster doesn't exist.
++ */
++TsrRoutine*
++SearchTsrHandlerCache(Oid toastHandlerOid)
++{
++	return SearchTsrCacheInternal(toastHandlerOid, true);
++}
++
++static void
++reportMissingToastMethod(const char *method_name, Oid tsrhandler)
++{
++	ereport(ERROR,
++			(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++			 errmsg("mandatory function %s is not present in toaster routine returned by toast handler function %u",
++					"toast()", tsrhandler))); /* get_toaster_name(tsroid) */
++}
++
++/*
++ * GetRoutine - call the specified toaster handler routine to get
++ * its TsrRoutine struct, which will be palloc'd in the caller's context.
++ */
++TsrRoutine *
++GetTsrRoutine(Oid tsrhandler)
++{
++	TsrRoutine *routine;
++	FmgrInfo	flinfo;
++	Datum		result;
++
++	LOCAL_FCINFO(fcinfo_tsrhandler, 1);
++	fmgr_info(tsrhandler, &flinfo);
++
++	InitFunctionCallInfoData(*fcinfo_tsrhandler, &flinfo, 1, InvalidOid, NULL, NULL);
++	fcinfo_tsrhandler->args[0].isnull = true;
++	fcinfo_tsrhandler->args[0].value = (Datum) 0;
++
++	result = FunctionCallInvoke(fcinfo_tsrhandler);
++
++	if (fcinfo_tsrhandler->isnull)
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++				 errmsg("toaster handler function %u did not return a %s",
++						tsrhandler, "struct TsrRoutine")));
++
++	routine = (TsrRoutine *) DatumGetPointer(result);
++
++	if (routine == NULL || routine->tsr_magic != TSR_ROUTINE_MAGIC)
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
++				 errmsg("toaster handler function %u did not return a %s",
++						tsrhandler, "struct TsrRoutine")));
++
++	if (!routine->tsr_validate)
++		reportMissingToastMethod("tsr_validate()", tsrhandler);
++
++	if (!routine->tsr_toast)
++		reportMissingToastMethod("tsr_toast()", tsrhandler);
++
++	if (!routine->tsr_detoast)
++		reportMissingToastMethod("tsr_detoast()", tsrhandler);
++
++	return routine;
++}
++
++/*
++ * GetTsrRoutineByOid - look up the handler of the toaster
++ * with the given OID, and get its TsrRoutine struct.
++ *
++ * If the given OID isn't a valid toaster, returns NULL if
++ * noerror is true, else throws error.
++ */
++TsrRoutine *
++GetTsrRoutineByOid(Oid tsroid, bool noerror)
++{
++	Relation	rel;
++	Oid			idx_oid;
++	bool		idx_found = false;
++	List	   *indexlist;
++	ListCell   *lc;
++	ScanKeyData key[2];
++	SysScanDesc scan;
++	HeapTuple	tup;
++	int			nkeys = 0;
++	regproc		tsrhandler = InvalidOid;
++
++	rel = get_rel_from_relname(cstring_to_text(PG_TOASTER_NAME), AccessShareLock, ACL_SELECT);
++
++	/* Try to find oid index */
++	indexlist = RelationGetIndexList(rel);
++
++	foreach(lc, indexlist)
++	{
++		Relation	idx_rel;
++
++		idx_oid = lfirst_oid(lc);
++		idx_rel = index_open(idx_oid, AccessShareLock);
++
++		if (idx_rel->rd_index->indisvalid &&
++			IndexRelationGetNumberOfKeyAttributes(idx_rel) == 1 &&
++			idx_rel->rd_index->indkey.values[0] == Anum_pg_toaster_oid &&
++			idx_rel->rd_rel->relam == BTREE_AM_OID)
++			idx_found = true;
++
++		index_close(idx_rel, AccessShareLock);
++
++		if (idx_found)
++			break;
++	}
++
++	list_free(indexlist);
++
++	if (idx_found)
++	{
++		ScanKeyInit(&key[nkeys],
++					Anum_pg_toaster_oid,
++					BTEqualStrategyNumber, F_OIDEQ,
++					tsroid);
++		nkeys++;
++	}
++
++	/* Find toaster by oid */
++	scan = systable_beginscan(rel, idx_found ? idx_oid : InvalidOid,
++							  idx_found, NULL, nkeys, key);
++
++	while (HeapTupleIsValid(tup = systable_getnext(scan)))
++	{
++		Form_pg_toaster toaster = (Form_pg_toaster) GETSTRUCT(tup);
++
++		if (tsroid == toaster->oid)
++		{
++			tsrhandler = (regproc) get_toaster_handler_oid(text_to_cstring(&toaster->tsrhandler));
++			break;
++		}
++	}
++
++	systable_endscan(scan);
++	table_close(rel, AccessShareLock);
++
++	/*
++	 * Get the handler function oid, verifying the toaster type while at it.
++	 */
++	if (!RegProcedureIsValid(tsrhandler))
++	{
++		if (noerror)
++			return NULL;
++
++		ereport(ERROR,
++				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
++				 errmsg("toaster \"%u\" does not have a handler",
++						tsroid)));
++	}
++
++	/* And finally, call the handler function to get the API struct. */
++	return GetTsrRoutine(tsrhandler);
++}
++
++/*
++ * could toaster operates with given type and access method?
++ * If it can't then validate method should emit an error if false_ok = false
++ */
++bool
++validateToaster(Oid toasteroid, Oid typeoid,
++				char storage, char compression, Oid amoid, bool false_ok)
++{
++	TsrRoutine *tsrroutine;
++	bool		result;
++
++	if (!TypeIsToastable(typeoid))
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("data type %s can not be toasted",
++						format_type_be(typeoid))));
++
++	tsrroutine = GetTsrRoutineByOid(toasteroid, false_ok);
++
++	/* if false_ok == false then GetTsrRoutineByOid emits an error */
++	if (tsrroutine == NULL)
++		return false;
++
++	result = tsrroutine->tsr_validate(toasteroid, typeoid,
++									  storage, compression,
++									  amoid, false_ok);
++
++	pfree(tsrroutine);
++
++	Assert(result || false_ok);
++
++	return result;
++}
+diff --git a/contrib/toastapi/toaster_cache.h b/contrib/toastapi/toaster_cache.h
+new file mode 100644
+index 00000000..7c6d4c56
+--- /dev/null
++++ b/contrib/toastapi/toaster_cache.h
+@@ -0,0 +1,32 @@
++/*-------------------------------------------------------------------------
++ *
++ * toaster_cache.h
++ *	  Pluggable TOAST API internal cache struct definitions
++ *
++ *
++ * Copyright (c) 2016-2023, Postgres Professional
++ *
++ * IDENTIFICATION
++ * contrib/toastapi/toaster_cache.h
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#ifndef TOASTERCACHE_H
++#define TOASTERCACHE_H
++
++#include "toastapi.h"
++
++typedef struct ToasterCacheEntry
++{
++	Oid			toasterOid;
++	TsrRoutine *routine;
++} ToasterCacheEntry;
++
++typedef struct ToastrelCacheEntry
++{
++	Oid 		relid;
++	int16		attnum;
++} ToastrelCacheEntry;
++
++#endif
+\ No newline at end of file
+diff --git a/contrib/toastapi/varatt_custom.h b/contrib/toastapi/varatt_custom.h
+new file mode 100644
+index 00000000..177e9cc6
+--- /dev/null
++++ b/contrib/toastapi/varatt_custom.h
+@@ -0,0 +1,78 @@
++/*-------------------------------------------------------------------------
++ *
++ * varatt_custom.h
++ *	  Pluggable TOAST API CUSTOM Toast Pointer definition and macros
++ *
++ *
++ * Copyright (c) 2016-2023, Postgres Professional
++ *
++ * IDENTIFICATION
++ * contrib/toastapi/varatt_custom.h
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#ifndef VARATT_CUSTOM_H
++#define VARATT_CUSTOM_H
++
++#include "postgres.h"
++#include "varatt.h"
++
++typedef struct uint32align16
++{
++	uint16	hi;
++	uint16	lo;
++} uint32align16;
++
++#define set_uint32align16(p, v)	\
++	( \
++		(p)->hi = (v) >> 16, \
++		(p)->lo = (v) & 0xffff \
++	)
++
++#define get_uint32align16(p)	\
++	(((uint32)((p)->hi)) << 16 | ((uint32)((p)->lo)))
++
++/* varatt_custom uses 16bit aligment */
++typedef struct varatt_custom
++{
++	uint32align16	va_toasterdatalen;/* total size of toast pointer, < BLCKSZ */
++	uint32align16	va_rawsize;		/* Original data size (includes header) */
++	uint32align16	va_toasterid;	/* Toaster ID, actually Oid */
++	char		va_toasterdata[FLEXIBLE_ARRAY_MEMBER];	/* Custom toaster data */
++}			varatt_custom;
++
++/* Custom Toast pointer */
++#define VARATT_CUSTOM_GET_TOASTPOINTER(PTR) \
++	((varatt_custom *) VARDATA_EXTERNAL(PTR))
++
++#define VARATT_CUSTOM_GET_TOASTERID(PTR) \
++	(get_uint32align16(&VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_toasterid))
++
++#define VARATT_CUSTOM_SET_TOASTERID(PTR, V) \
++	(set_uint32align16(&VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_toasterid, (V)))
++
++#define VARATT_CUSTOM_GET_DATA_RAW_SIZE(PTR) \
++	(get_uint32align16(&VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_rawsize))
++
++#define VARATT_CUSTOM_SET_DATA_RAW_SIZE(PTR, V) \
++	(set_uint32align16(&VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_rawsize, (V)))
++
++#define VARATT_CUSTOM_GET_DATA_SIZE(PTR) \
++	(get_uint32align16(&VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_toasterdatalen))
++
++#define VARATT_CUSTOM_SET_DATA_SIZE(PTR, V) \
++	(set_uint32align16(&VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_toasterdatalen, (V)))
++
++#define VARATT_CUSTOM_GET_DATA(PTR) \
++	(VARATT_CUSTOM_GET_TOASTPOINTER(PTR)->va_toasterdata)
++
++#define VARATT_CUSTOM_SIZE(datalen) \
++	((Size) VARHDRSZ_EXTERNAL + offsetof(varatt_custom, va_toasterdata) + (datalen))
++
++#define VARATT_CUSTOM_MAX_DATA_SIZE \
++	(MaxAllocSize - VARATT_CUSTOM_SIZE(0))
++
++#define VARSIZE_CUSTOM(PTR)	VARATT_CUSTOM_SIZE(VARATT_CUSTOM_GET_DATA_SIZE(PTR))
++
++#endif
+-- 
+2.43.0
+

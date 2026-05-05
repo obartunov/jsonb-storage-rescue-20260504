@@ -1,0 +1,54 @@
+From f8d860b57425e7a87fb2d87d049641c3d677d392 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Tue, 23 Aug 2016 02:13:45 +0400
+Subject: [PATCH 034/127] Add JsonContainerAlloc() macro
+
+---
+ src/backend/utils/adt/json_generic.c | 2 +-
+ src/backend/utils/adt/jsonb_util.c   | 2 +-
+ src/include/utils/json_generic.h     | 3 +++
+ 3 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/backend/utils/adt/json_generic.c b/src/backend/utils/adt/json_generic.c
+index 64b10faabe..fda90c1ae2 100644
+--- a/src/backend/utils/adt/json_generic.c
++++ b/src/backend/utils/adt/json_generic.c
+@@ -248,7 +248,7 @@ JsonValueToContainer(const JsonValue *val)
+ 		return val->val.binary.data;
+ 	else
+ 	{
+-		JsonContainerData *jc = palloc(sizeof(JsonContainerData));
++		JsonContainerData *jc = JsonContainerAlloc();
+ 		jsonvInitContainer(jc, val);
+ 		return jc;
+ 	}
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 87c0373d28..466c53c653 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -639,7 +639,7 @@ fillJsonbValue(const JsonbContainer *container, int index,
+ 	{
+ 		Assert(JBE_ISCONTAINER(entry));
+ 		result->type = jbvBinary;
+-		result->val.binary.data = palloc(sizeof(JsonContainerData));
++		result->val.binary.data = JsonContainerAlloc();
+ 		jsonbInitContainer((JsonContainerData *) result->val.binary.data,
+ 				/* Remove alignment padding from data pointer and length */
+ 						   (JsonbContainer *)(base_addr + INTALIGN(offset)),
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index 6685751de9..9219231f24 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -226,6 +226,9 @@ extern Json *DatumGetJson(Datum val, JsonContainerOps *ops, Json *tmp);
+ extern void JsonFree(Json *json);
+ extern Json *JsonCopyTemporary(Json *tmp);
+ 
++#define JsonContainerAlloc() \
++	((JsonContainerData *) palloc(sizeof(JsonContainerData)))
++
+ extern JsonValue *JsonFindValueInContainer(JsonContainer *json, uint32 flags,
+ 										   JsonValue *key);
+ 
+-- 
+2.43.0
+

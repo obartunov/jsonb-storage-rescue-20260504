@@ -1,0 +1,47 @@
+From c958d6aa63698924579d39c41654b632a054d390 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Tue, 29 Nov 2016 21:32:35 +0300
+Subject: [PATCH 064/127] Fix memleaks in json encoding using temporary memory
+ context
+
+---
+ src/backend/utils/adt/jsonb_util.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index e42173b234..8d7dfa8f40 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -1742,12 +1742,29 @@ void *
+ JsonEncode(const JsonbValue *val, JsonValueEncoder encoder, void *cxt)
+ {
+ 	StringInfoData	buffer;
++#if 0
++	MemoryContext	tmpcxt,
++					oldcxt;
++#endif
+ 
+ 	/* Allocate an output buffer. It will be enlarged as needed */
+ 	initStringInfo(&buffer);
+ 
++#if 0
++	tmpcxt = AllocSetContextCreate(CurrentMemoryContext,
++								   "Json Encoding Context",
++								   ALLOCSET_DEFAULT_MINSIZE,
++								   ALLOCSET_DEFAULT_INITSIZE,
++								   ALLOCSET_DEFAULT_MAXSIZE);
++	oldcxt = MemoryContextSwitchTo(tmpcxt);
++#endif
++
+ 	(*encoder)(&buffer, val, cxt);
+ 
++#if 0
++	MemoryContextSwitchTo(oldcxt);
++	MemoryContextDelete(tmpcxt);
++#endif
+ 	/*
+ 	 * Note: the JEntry of the root is discarded. Therefore the root
+ 	 * JsonbContainer struct must contain enough information to tell what kind
+-- 
+2.43.0
+

@@ -1,0 +1,209 @@
+From f9bed846f304fee98b692baf9725aa9c9025f1ff Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Fri, 16 Sep 2016 21:20:25 +0400
+Subject: [PATCH 033/127] Add JsonValueCopy(), JsonCopy()
+
+---
+ src/backend/utils/adt/json_generic.c | 113 +++++++++++++++++++++++++--
+ src/backend/utils/adt/jsonb_util.c   |   1 +
+ src/include/utils/json_generic.h     |   6 ++
+ 3 files changed, 112 insertions(+), 8 deletions(-)
+
+diff --git a/src/backend/utils/adt/json_generic.c b/src/backend/utils/adt/json_generic.c
+index 099ad2a59f..64b10faabe 100644
+--- a/src/backend/utils/adt/json_generic.c
++++ b/src/backend/utils/adt/json_generic.c
+@@ -10,6 +10,7 @@
+ 
+ #include "postgres.h"
+ 
++#include "miscadmin.h"
+ #include "utils/builtins.h"
+ #include "utils/json_generic.h"
+ #include "utils/memutils.h"
+@@ -19,16 +20,88 @@ static JsonContainerOps jsonvContainerOps;
+ static Json *JsonExpand(Json *tmp, Datum value, bool freeValue,
+ 						JsonContainerOps *ops);
+ 
+-
+-#if 0
+-static JsonValue *
+-JsonValueCopy(JsonValue *val)
++JsonValue *
++JsonValueCopy(JsonValue *res, const JsonValue *val)
+ {
+-	JsonValue *copy = palloc(sizeof(JsonValue));
+-	memcpy(copy, val, sizeof(JsonValue));
+-	return copy;
++	check_stack_depth();
++
++	if (!res)
++		res = (JsonValue *) palloc(sizeof(JsonValue));
++
++	res->type = val->type;
++
++	switch (val->type)
++	{
++		case jbvNull:
++			break;
++
++		case jbvBool:
++			res->val.boolean = val->val.boolean;
++			break;
++
++		case jbvString:
++		{	/* copy string values in the current context */
++			char *buf = palloc(val->val.string.len + 1);
++			memcpy(buf, val->val.string.val, val->val.string.len);
++			buf[val->val.string.len] = 0;
++			res->val.string.val = buf;
++			res->val.string.len = val->val.string.len;
++			break;
++		}
++
++		case jbvNumeric:
++			/* same for numeric */
++			res->val.numeric =
++					DatumGetNumeric(DirectFunctionCall1(numeric_uplus,
++											NumericGetDatum(val->val.numeric)));
++			break;
++
++		case jbvArray:
++		{
++			int i;
++
++			res->val.array = val->val.array;
++			res->val.array.elems = (JsonValue *)
++							palloc(sizeof(JsonValue) * val->val.array.nElems);
++
++			for (i = 0; i < val->val.array.nElems; i++)
++				JsonValueCopy(&res->val.array.elems[i],
++							  &val->val.array.elems[i]);
++
++			break;
++		}
++
++		case jbvObject:
++		{
++			int i;
++
++			res->val.object = val->val.object;
++			res->val.object.pairs = (JsonPair *)
++							palloc(sizeof(JsonPair) * val->val.object.nPairs);
++
++			for (i = 0; i < val->val.object.nPairs; i++)
++			{
++				res->val.object.pairs[i].order = val->val.object.pairs[i].order;
++				JsonValueCopy(&res->val.object.pairs[i].key,
++							  &val->val.object.pairs[i].key);
++				JsonValueCopy(&res->val.object.pairs[i].value,
++							  &val->val.object.pairs[i].value);
++			}
++
++			break;
++		}
++
++		case jbvBinary:
++			res->val.binary = val->val.binary;
++			res->val.binary.data = JsonCopy(val->val.binary.data);
++			break;
++
++		default:
++			elog(ERROR, "unknown json value type %d", val->type);
++	}
++
++	return res;
+ }
+-#endif
+ 
+ static inline JsonValue *
+ jsonFindKeyInObjectInternal(JsonContainer *obj, const char *key, int len,
+@@ -549,6 +622,17 @@ jsonvGetArraySize(JsonContainer *arrc)
+ 	}
+ }
+ 
++static JsonContainer *
++jsonvCopy(JsonContainer *jc)
++{
++	JsonContainerData *res = JsonContainerAlloc();
++
++	*res = *jc;
++	res->data = JsonValueCopy(NULL, (JsonValue *) jc->data);
++
++	return res;
++}
++
+ static JsonContainerOps
+ jsonvContainerOps =
+ {
+@@ -559,6 +643,7 @@ jsonvContainerOps =
+ 	jsonvGetArrayElement,
+ 	jsonvGetArraySize,
+ 	JsonbToCStringRaw,
++	jsonvCopy,
+ };
+ 
+ JsonValue *
+@@ -679,6 +764,18 @@ JsonValueToJson(JsonValue *val)
+ 	}
+ }
+ 
++JsonContainer *
++JsonCopyFlat(JsonContainer *jc)
++{
++	JsonContainerData *res = JsonContainerAlloc();
++
++	*res = *jc;
++	res->data = palloc(jc->len);
++	memcpy(res->data, jc->data, jc->len);
++
++	return res;
++}
++
+ JsonValue *
+ JsonContainerExtractKeys(JsonContainer *jsc)
+ {
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index ea820b63a9..87c0373d28 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -2240,4 +2240,5 @@ jsonbContainerOps =
+ 	jsonbGetArrayElement,
+ 	NULL,
+ 	JsonbToCStringRaw,
++	JsonCopyFlat,
+ };
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index d452aea453..6685751de9 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -62,6 +62,7 @@ struct JsonContainerOps
+ 	uint32			(*getArraySize)(JsonContainer *array);
+ 	char		   *(*toString)(StringInfo out, JsonContainer *jc,
+ 								int estimated_len);
++	JsonContainer  *(*copy)(JsonContainer *jc);
+ };
+ 
+ typedef struct CompressedObject
+@@ -195,6 +196,9 @@ typedef struct Json
+ #define JsonGetArraySize(json) \
+ 		JsonOp0(getArraySize, json)
+ 
++#define JsonCopy(jscontainer) \
++		JsonOp0(copy, jscontainer)
++
+ static inline JsonIteratorToken
+ JsonIteratorNext(JsonIterator **it, JsonValue *val, bool skipNested)
+ {
+@@ -263,6 +267,8 @@ extern Json *JsonValueToJson(JsonValue *val);
+ extern JsonValue *JsonToJsonValue(Json *json, JsonValue *jv);
+ extern JsonValue *JsonValueUnpackBinary(const JsonValue *jbv);
+ extern JsonContainer *JsonValueToContainer(const JsonValue *val);
++extern JsonValue *JsonValueCopy(JsonValue *res, const JsonValue *val);
++extern JsonContainer *JsonCopyFlat(JsonContainer *flatContainer);
+ 
+ extern Jsonb *JsonbMakeEmptyArray(void);
+ extern Jsonb *JsonbMakeEmptyObject(void);
+-- 
+2.43.0
+

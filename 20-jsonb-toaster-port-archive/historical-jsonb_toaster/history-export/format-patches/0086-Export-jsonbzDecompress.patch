@@ -1,0 +1,47 @@
+From 95870c0d8d7eec70dc890ff94913a7dc2276aab6 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Tue, 11 Jan 2022 19:58:38 +0300
+Subject: [PATCH 086/127] Export jsonbzDecompress()
+
+---
+ src/backend/utils/adt/jsonb_util.c  | 3 +--
+ src/include/utils/jsonb_internals.h | 4 ++++
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 638508ac48..165043700a 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -151,7 +151,6 @@ static JsonbValue *fillCompressedJsonbValue(CompressedJsonb *cjb,
+ 											const JsonbContainerHeader *container,
+ 											int index, char *base_addr,
+ 											uint32 offset, JsonValue *result);
+-static JsonbContainerHeader *jsonbzDecompress(JsonContainer *jc);
+ 
+ bool jsonb_sort_field_values = true;		/* GUC */
+ bool jsonb_partial_decompression = true;	/* GUC */
+@@ -2631,7 +2630,7 @@ jsonbzInitContainer(JsonContainerData *jc, CompressedJsonb *cjb, int len)
+ 	jsonbInitContainerFromHeader(jc, jbc);
+ }
+ 
+-static JsonbContainerHeader *
++JsonbContainerHeader *
+ jsonbzDecompress(JsonContainer *jc)
+ {
+ 	CompressedJsonb *cjb = (CompressedJsonb *) &jc->_data;
+diff --git a/src/include/utils/jsonb_internals.h b/src/include/utils/jsonb_internals.h
+index 42f712280b..c585cfe754 100644
+--- a/src/include/utils/jsonb_internals.h
++++ b/src/include/utils/jsonb_internals.h
+@@ -173,4 +173,8 @@ typedef struct CompressedJsonb
+ 
+ #define jsonbzGetCompressedJsonb(jc) ((CompressedJsonb *) &(jc)->_data)
+ 
++typedef struct JsonContainerData JsonContainerData;
++typedef const JsonContainerData JsonContainer;
++extern JsonbContainerHeader *jsonbzDecompress(JsonContainer *jc);
++
+ #endif							/* __JSONB_INTERNALS_H__ */
+-- 
+2.43.0
+

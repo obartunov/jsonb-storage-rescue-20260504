@@ -1,0 +1,25 @@
+From 3fd88de7040398f897225e9b3ff6d821326ea71c Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Fri, 12 Aug 2016 03:40:07 +0400
+Subject: [PATCH 022/127] Fix PG_RETURN_JSONB() definition
+
+---
+ src/include/utils/jsonb.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/include/utils/jsonb.h b/src/include/utils/jsonb.h
+index 8e61673c1c..258441301c 100644
+--- a/src/include/utils/jsonb.h
++++ b/src/include/utils/jsonb.h
+@@ -73,7 +73,7 @@ typedef enum
+ #define JsonbPGetDatum(p)	PointerGetDatum(p)
+ #define PG_GETARG_JSONB_P(x)	DatumGetJsonbP(PG_GETARG_DATUM(x))
+ #define PG_GETARG_JSONB_P_COPY(x)	DatumGetJsonbPCopy(PG_GETARG_DATUM(x))
+-#define PG_RETURN_JSONB_P(x)	PG_RETURN_POINTER(x)
++#define PG_RETURN_JSONB_P(x)	PG_RETURN_DATUM(JsonbPGetDatum(x))
+ 
+ typedef struct JsonbPair JsonbPair;
+ typedef struct JsonbValue JsonbValue;
+-- 
+2.43.0
+

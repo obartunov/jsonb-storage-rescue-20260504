@@ -1,0 +1,40 @@
+From 8c8ced1ed7d2ddfc166816852ac3e109669a4f4e Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Thu, 14 Jan 2021 22:48:41 +0000
+Subject: [PATCH 067/127] Optimize jsonb returning, Json allocation
+
+---
+ src/backend/utils/adt/jsonb_util.c | 3 +++
+ src/include/utils/json_generic.h   | 2 +-
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 6e1b9f3fb5..220f292692 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -2715,6 +2715,9 @@ DatumGetJsonbPC(Datum datum, Json *tmp, bool copy)
+ 			datum = PointerGetDatum(pg_detoast_datum_copy(src));
+ 	}
+ 
++	if (!jsonb_partial_decompression)
++		return DatumGetJson(datum, &jsonbContainerOps, tmp);
++
+ 	CompressedDatumInit(&cd, datum);
+ 
+ 	if (!cd.compressed)
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index 51078d00a0..977eb36ea1 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -110,7 +110,7 @@ typedef JsonContainer JsonbContainer;
+ #else
+ #define PG_GETARG_JSONB_P(n)		DatumGetJsonbP(PG_GETARG_DATUM(n), alloca(sizeof(Json)), false) /* FIXME conditional alloca() */
+ #endif
+-#define PG_GETARG_JSONB_PC(n)		DatumGetJsonbPC(PG_GETARG_DATUM(n), alloca(sizeof(Json)), false) /* FIXME conditional alloca() */
++#define PG_GETARG_JSONB_PC(n)		DatumGetJsonbPC(PG_GETARG_DATUM(n), alloca(JsonAllocSize(16)) /* FIXME sizeof CompressedJsonb */, false)
+ #define PG_GETARG_JSONB_P_COPY(x)	DatumGetJsonbPCopy(PG_GETARG_DATUM(x))
+ 
+ #define PG_FREE_IF_COPY_JSONB(json, n) JsonFree(json)
+-- 
+2.43.0
+

@@ -1,0 +1,31 @@
+From ec3f4da729c6cfd586f72439fd54e300c119689c Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Fri, 27 May 2022 19:34:43 +0300
+Subject: [PATCH 013/127] fixup! Simplify and move to jsonb_utils.c
+ clone_parse_state()
+
+---
+ src/backend/utils/adt/jsonb.c | 7 ++-----
+ 1 file changed, 2 insertions(+), 5 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonb.c b/src/backend/utils/adt/jsonb.c
+index a35fdae615..3a758d6bcc 100644
+--- a/src/backend/utils/adt/jsonb.c
++++ b/src/backend/utils/adt/jsonb.c
+@@ -1466,11 +1466,8 @@ close_object:
+ 	PG_RETURN_POINTER(JsonbValueToJsonb(result.res));
+ }
+ 
+-/*
+- * jsonb_agg aggregate function
+- */
+-Datum
+-jsonb_agg_transfn(PG_FUNCTION_ARGS)
++static Datum
++jsonb_agg_transfn_worker(FunctionCallInfo fcinfo, bool absent_on_null)
+ {
+ 	MemoryContext oldcontext,
+ 				aggcontext;
+-- 
+2.43.0
+

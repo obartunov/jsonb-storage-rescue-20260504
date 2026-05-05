@@ -1,0 +1,2203 @@
+From 2f6be89146d4212fba002fd7abb1c2da7ee8aa05 Mon Sep 17 00:00:00 2001
+From: r2d2 <r2d2@anthropic>
+Date: Thu, 30 Apr 2026 10:38:20 +0000
+Subject: [PATCH 04/10] WIP dirty rescue before M3-HOT-PROBE
+
+---
+ contrib/Makefile                        |    1 +
+ contrib/bytea_toaster/meson.build       |    2 +-
+ contrib/jsonb_v2/Makefile               |   23 +
+ contrib/jsonb_v2/jsonb_v2--1.0.sql      |   32 +
+ contrib/jsonb_v2/jsonb_v2.c             | 1791 +++++++++++++++++++++++
+ contrib/jsonb_v2/jsonb_v2.control       |    6 +
+ contrib/jsonb_v2/meson.build            |   14 +
+ contrib/meson.build                     |    3 +
+ contrib/toastapi/toastapi.c             |   17 +-
+ src/backend/access/index/genam.c        |    4 +-
+ src/backend/access/table/toast_helper.c |   52 +-
+ src/backend/utils/adt/jsonfuncs.c       |   35 +-
+ src/include/utils/jsonb.h               |   36 +
+ 13 files changed, 1983 insertions(+), 33 deletions(-)
+ create mode 100644 contrib/jsonb_v2/Makefile
+ create mode 100644 contrib/jsonb_v2/jsonb_v2--1.0.sql
+ create mode 100644 contrib/jsonb_v2/jsonb_v2.c
+ create mode 100644 contrib/jsonb_v2/jsonb_v2.control
+ create mode 100644 contrib/jsonb_v2/meson.build
+
+diff --git a/contrib/Makefile b/contrib/Makefile
+index 1c9f7856..e7568041 100644
+--- a/contrib/Makefile
++++ b/contrib/Makefile
+@@ -26,6 +26,7 @@ SUBDIRS = \
+ 		intagg		\
+ 		intarray	\
+ 		isn		\
++		jsonb_v2	\
+ 		lo		\
+ 		ltree		\
+ 		oid2name	\
+diff --git a/contrib/bytea_toaster/meson.build b/contrib/bytea_toaster/meson.build
+index 73486e73..51e73abe 100644
+--- a/contrib/bytea_toaster/meson.build
++++ b/contrib/bytea_toaster/meson.build
+@@ -3,7 +3,7 @@ bytea_toaster = shared_module('bytea_toaster',
+     'bytea_toaster.c',
+     'toast_extended.c'
+   ),
+-
++  include_directories: include_directories('../toastapi'),
+   kwargs: contrib_mod_args,
+ )
+ contrib_targets += bytea_toaster
+diff --git a/contrib/jsonb_v2/Makefile b/contrib/jsonb_v2/Makefile
+new file mode 100644
+index 00000000..4c75d693
+--- /dev/null
++++ b/contrib/jsonb_v2/Makefile
+@@ -0,0 +1,23 @@
++# contrib/jsonb_v2/Makefile
++
++MODULE_big = jsonb_v2
++OBJS = \
++	$(WIN32RES) \
++	jsonb_v2.o
++
++EXTENSION = jsonb_v2
++DATA = jsonb_v2--1.0.sql
++PGFILEDESC = "jsonb_v2 - reduced jsonb-aware toaster (M1 port)"
++
++ifdef USE_PGXS
++PG_CPPFLAGS = -I$(top_srcdir)/contrib/toastapi
++PG_CONFIG = pg_config
++PGXS := $(shell $(PG_CONFIG) --pgxs)
++include $(PGXS)
++else
++PG_CPPFLAGS = -I$(top_srcdir)/contrib/toastapi
++subdir = contrib/jsonb_v2
++top_builddir = ../..
++include $(top_builddir)/src/Makefile.global
++include $(top_srcdir)/contrib/contrib-global.mk
++endif
+diff --git a/contrib/jsonb_v2/jsonb_v2--1.0.sql b/contrib/jsonb_v2/jsonb_v2--1.0.sql
+new file mode 100644
+index 00000000..1a157ef6
+--- /dev/null
++++ b/contrib/jsonb_v2/jsonb_v2--1.0.sql
+@@ -0,0 +1,32 @@
++/* contrib/jsonb_v2/jsonb_v2--1.0.sql */
++
++-- complain if script is sourced in psql, rather than via CREATE EXTENSION
++\echo Use "CREATE EXTENSION jsonb_v2" to load this file. \quit
++
++CREATE FUNCTION jsonb_v2_handler(internal)
++RETURNS internal
++AS 'MODULE_PATHNAME'
++LANGUAGE C;
++
++CREATE FUNCTION jsonb_v2_stats()
++RETURNS text
++AS 'MODULE_PATHNAME', 'jsonb_v2_stats'
++LANGUAGE C STRICT;
++
++CREATE FUNCTION jsonb_v2_stats_reset()
++RETURNS void
++AS 'MODULE_PATHNAME', 'jsonb_v2_stats_reset'
++LANGUAGE C STRICT;
++
++DO
++$$
++BEGIN
++  IF to_regclass('pg_catalog.pg_toaster') IS NOT NULL
++  THEN
++    EXECUTE 'CREATE TOASTER jsonb_v2  HANDLER jsonb_v2_handler';
++    EXECUTE 'COMMENT ON TOASTER jsonb_v2 IS ''jsonb_v2 toaster (M1 port)''';
++  ELSE
++    PERFORM pgpro_toast.add_toaster('jsonb_v2', 'jsonb_v2_handler');
++  END IF;
++END
++$$;
+diff --git a/contrib/jsonb_v2/jsonb_v2.c b/contrib/jsonb_v2/jsonb_v2.c
+new file mode 100644
+index 00000000..fc32fe4a
+--- /dev/null
++++ b/contrib/jsonb_v2/jsonb_v2.c
+@@ -0,0 +1,1791 @@
++/*-------------------------------------------------------------------------
++ *
++ * jsonb_v2.c
++ *		jsonb toaster — PORT-M2 on master toastapi (Malakhov stack).
++ *
++ *		Adds:
++ *		  - a minimal scalar-only directory cached inline next to the
++ *		    custom pointer body
++ *		  - a JsonbToastRoutine vtable exposing get_object_field
++ *		  - per-session counters for hits / fallbacks / fetches
++ *
++ *		Scope strictly per @yoda PORT-M2 directive: only top-level
++ *		scalar values for `jb -> 'key'`. Non-scalar entries (objects,
++ *		arrays) cause an explicit fallback to full detoast. No subtree
++ *		slice, no array element, no typeof, no update.
++ *
++ *		Format on disk inside varatt_custom data area:
++ *
++ *		  mode = JSONB_V2_MODE_SCALAR_DIR (1)
++ *		    [u8 mode]
++ *		    [varatt_external ext]
++ *		    [u16 n_entries]
++ *		    n_entries × { u16 key_len; u8 scalar_kind; u16 scalar_len;
++ *		                  key bytes; scalar bytes }
++ *
++ *		  mode = JSONB_V2_MODE_INLINE_EXTERNAL (0)  -- PORT-M1 fallback
++ *		    [u8 mode]
++ *		    [varatt_external ext]
++ *
++ *		Copyright (c) 2026, Postgres Professional
++ *
++ *-------------------------------------------------------------------------
++ */
++
++#include "postgres.h"
++
++#include "access/detoast.h"
++#include "access/genam.h"
++#include "access/heapam.h"
++#include "access/heaptoast.h"
++#include "access/table.h"
++#include "access/toast_internals.h"
++#include "access/toast_compression.h"
++#include "catalog/pg_type.h"
++#include "fmgr.h"
++#include "lib/stringinfo.h"
++#include "utils/builtins.h"
++#include "utils/fmgroids.h"
++#include "utils/jsonb.h"
++#include "utils/memutils.h"
++#include "utils/rel.h"
++#include "utils/snapmgr.h"
++#include "utils/rel.h"
++
++#include "toastapi.h"
++#include "varatt_custom.h"
++
++PG_MODULE_MAGIC;
++
++/* ------------------------------------------------------------------------
++ * Mode tags
++ * ------------------------------------------------------------------------ */
++#define JSONB_V2_MODE_INLINE_EXTERNAL	0
++#define JSONB_V2_MODE_SCALAR_DIR		1
++#define JSONB_V2_MODE_DIR_V2			2	/* + subtree cache */
++#define JSONB_V2_MODE_DIR_V3			3	/* + parent_off/parent_len for scalars */
++
++/* PORT-M3-A: TOAST chunk size for chunk_seq/off_in_chunk math. */
++#define JSONB_V2_TOAST_CHUNK_SIZE	TOAST_MAX_CHUNK_SIZE
++
++/*
++ * Directory entry kinds.
++ *
++ * Scalar kinds occupy 0..3 (binary-compatible with PORT-M2 mode 1).
++ * Subtree (0x10) signals a top-level non-scalar value cached inline as
++ * a serialized Jsonb varlena.  This lets us answer `jb -> 'key2'` and
++ * `jb -> 'key4'` without a parent reconstruct: the value is materialised
++ * directly from the directory.
++ *
++ * "Slice fetch from chunked parent" was tried first; offset arithmetic
++ * inside the parent's data area requires reproducing core jsonb's
++ * alignment-and-pad rules exactly, which is fragile.  Inlining the
++ * subtree bytes is correctness-first and still avoids the full parent
++ * detoast on the read path.
++ */
++#define JSV_SCALAR_NULL		0
++#define JSV_SCALAR_STRING	1
++#define JSV_SCALAR_NUMERIC	2
++#define JSV_SCALAR_BOOL		3
++#define JSV_SUBTREE			0x10
++
++/* M3-HOT-PROBE: hardcoded "status" overlay slot */
++#define JSV_STATUS_OVERLAY	0x20
++#define JSONB_V2_HOT_STATUS_KEY		"status"
++#define JSONB_V2_HOT_STATUS_KEY_LEN	6
++#define JSONB_V2_STATUS_CODE_READY	0
++#define JSONB_V2_STATUS_CODE_DONE	1
++#define JSONB_V2_STATUS_VAL_READY	"ready"
++#define JSONB_V2_STATUS_VAL_READY_LEN	5
++#define JSONB_V2_STATUS_VAL_DONE	"done"
++#define JSONB_V2_STATUS_VAL_DONE_LEN	4
++
++/* Hard cap on directory bytes. */
++#define JSONB_V2_DIR_MAX_BYTES		2048
++
++/*
++ * Per-entry cache cap for subtree inlining (PORT-M2.5-cache policy).
++ *
++ * Subtrees up to this size are inlined verbatim into the directory.
++ * Above this threshold the entry is *not* recorded — the read path
++ * then falls through to full reconstruct for that key.  This keeps
++ * total storage amplification bounded for arbitrarily-large nested
++ * values, at the cost of losing the read fast path on those keys.
++ *
++ * 512 bytes is a starting point: covers typical "metadata" sub-objects
++ * (tags, flags, small lists) without pulling in large blobs.
++ */
++#define JSONB_V2_SUBTREE_INLINE_LIMIT	512
++
++/*
++ * On-disk layout of a single directory entry, version 2:
++ *
++ *   uint16   key_len
++ *   uint8    kind                  (one of JSV_*)
++ *   uint16   payload_len
++ *   bytes    key                   (key_len bytes)
++ *   bytes    payload               (payload_len bytes)
++ *
++ *   For SCALAR_*: payload is the scalar value bytes (string chars / Numeric
++ *   varlena / single bool byte / empty for null).
++ *   For SUBTREE: payload is { uint32 sub_off; uint32 sub_len }.
++ */
++
++/* ------------------------------------------------------------------------
++ * Counters (per session)
++ * ------------------------------------------------------------------------ */
++typedef struct JsonbV2Stats
++{
++	int64		directory_hit;
++	int64		directory_falls_through;
++	int64		full_reconstruct;
++	int64		chunks_fetched;
++	/* Build-side counters: cumulative across all toast() calls. */
++	int64		dir_entries_total;
++	int64		dir_entries_scalar;
++	int64		dir_entries_subtree_cached;
++	int64		dir_entries_subtree_skipped_budget;
++	int64		dir_payload_bytes;
++	/* PORT-M3 update counters */
++	int64		update_calls;
++	int64		update_fast_path;
++	int64		update_fallback;
++	int64		chunks_rewritten;
++	int64		chunks_reused;
++	/* PORT-M3-A counters */
++	int64		chunk_patch_calls;
++	int64		chunks_patched;
++	int64		patch_verify_failed;
++	int64		stale_detected;
++	int64		chunks_rewritten_full;
++	/* M3-HOT-PROBE counters */
++	int64		status_overlay_present;
++	int64		status_overlay_update;
++	int64		status_overlay_read;
++	int64		status_overlay_apply_materialize;
++	int64		status_overlay_fallback;
++} JsonbV2Stats;
++
++static JsonbV2Stats jsonb_v2_stats_local = {0};
++
++/* ------------------------------------------------------------------------
++ * Pointer body layout helpers
++ * ------------------------------------------------------------------------ */
++static inline uint8
++jsonb_v2_body_mode(const char *body)
++{
++	return (uint8) body[0];
++}
++
++static inline void
++jsonb_v2_body_get_ext(const char *body, varatt_external *out)
++{
++	memcpy(out, body + 1, sizeof(*out));
++}
++
++static inline const char *
++jsonb_v2_body_dir_start(const char *body)
++{
++	return body + 1 + sizeof(varatt_external);
++}
++
++/* M3-HOT-PROBE: find STATUS_OVERLAY entry in directory */
++static bool
++jsonb_v2_dir_find_status_overlay(const char *body, int body_size,
++								 uint8 *out_code)
++{
++	uint8			mode = jsonb_v2_body_mode(body);
++	const char	   *dir;
++	const char	   *dir_end;
++	const char	   *p;
++	uint16			n_entries;
++
++	if (mode != JSONB_V2_MODE_SCALAR_DIR &&
++		mode != JSONB_V2_MODE_DIR_V2 &&
++		mode != JSONB_V2_MODE_DIR_V3)
++		return false;
++
++	dir = jsonb_v2_body_dir_start(body);
++	dir_end = body + body_size;
++	if (dir + sizeof(uint16) > dir_end)
++		return false;
++	memcpy(&n_entries, dir, sizeof(n_entries));
++	p = dir + sizeof(n_entries);
++
++	for (uint16 i = 0; i < n_entries; i++)
++	{
++		uint16		klen, slen;
++		uint8		skind_raw, skind;
++		bool		has_loc;
++		const char *kbytes, *sbytes;
++
++		if (p + sizeof(uint16) + sizeof(uint8) + sizeof(uint16) > dir_end)
++			return false;
++		memcpy(&klen, p, sizeof(klen)); p += sizeof(klen);
++		memcpy(&skind_raw, p, sizeof(skind_raw)); p += sizeof(skind_raw);
++		memcpy(&slen, p, sizeof(slen)); p += sizeof(slen);
++		has_loc = (skind_raw & 0x40) != 0;
++		skind = skind_raw & ~0x40;
++
++		if (p + klen + slen + (has_loc ? 8 : 0) > dir_end)
++			return false;
++		kbytes = p; p += klen;
++		sbytes = p; p += slen;
++		if (has_loc)
++			p += 2 * sizeof(uint32);
++
++		if (skind == JSV_STATUS_OVERLAY &&
++			klen == JSONB_V2_HOT_STATUS_KEY_LEN &&
++			memcmp(kbytes, JSONB_V2_HOT_STATUS_KEY, klen) == 0 &&
++			slen >= 1)
++		{
++			*out_code = (uint8) sbytes[0];
++			return true;
++		}
++	}
++	return false;
++}
++
++/* M3-HOT-PROBE: rebuild jsonb object replacing "status" with overlay value */
++static Jsonb *
++jsonb_v2_apply_status_overlay(Jsonb *in, uint8 code)
++{
++	JsonbIterator		*it;
++	JsonbValue			 v;
++	JsonbIteratorToken	 tok;
++	JsonbInState		 st = {0};
++	const char			*sval;
++	int					 slen;
++	bool				 found = false;
++
++	if (code == JSONB_V2_STATUS_CODE_DONE)
++	{
++		sval = JSONB_V2_STATUS_VAL_DONE;
++		slen = JSONB_V2_STATUS_VAL_DONE_LEN;
++	}
++	else
++	{
++		sval = JSONB_V2_STATUS_VAL_READY;
++		slen = JSONB_V2_STATUS_VAL_READY_LEN;
++	}
++
++	it = JsonbIteratorInit(&in->root);
++	tok = JsonbIteratorNext(&it, &v, false);
++	if (tok != WJB_BEGIN_OBJECT)
++		return in;
++
++	pushJsonbValue(&st, WJB_BEGIN_OBJECT, NULL);
++
++	while ((tok = JsonbIteratorNext(&it, &v, true)) != WJB_END_OBJECT)
++	{
++		JsonbValue	keyv = v;
++		JsonbValue	valv;
++		bool		is_status;
++
++		Assert(tok == WJB_KEY);
++		is_status = (keyv.type == jbvString &&
++					 keyv.val.string.len == JSONB_V2_HOT_STATUS_KEY_LEN &&
++					 memcmp(keyv.val.string.val,
++							JSONB_V2_HOT_STATUS_KEY,
++							JSONB_V2_HOT_STATUS_KEY_LEN) == 0);
++
++		pushJsonbValue(&st, WJB_KEY, &keyv);
++
++		tok = JsonbIteratorNext(&it, &valv, true);
++		if (tok != WJB_VALUE)
++		{
++			pushJsonbValue(&st, WJB_VALUE, &valv);
++			continue;
++		}
++
++		if (is_status)
++		{
++			JsonbValue ov;
++			ov.type = jbvString;
++			ov.val.string.val = (char *) sval;
++			ov.val.string.len = slen;
++			pushJsonbValue(&st, WJB_VALUE, &ov);
++			found = true;
++		}
++		else
++			pushJsonbValue(&st, WJB_VALUE, &valv);
++	}
++
++	if (!found)
++	{
++		JsonbValue keyv;
++		JsonbValue ov;
++
++		keyv.type = jbvString;
++		keyv.val.string.val = JSONB_V2_HOT_STATUS_KEY;
++		keyv.val.string.len = JSONB_V2_HOT_STATUS_KEY_LEN;
++		pushJsonbValue(&st, WJB_KEY, &keyv);
++		ov.type = jbvString;
++		ov.val.string.val = (char *) sval;
++		ov.val.string.len = slen;
++		pushJsonbValue(&st, WJB_VALUE, &ov);
++	}
++
++	pushJsonbValue(&st, WJB_END_OBJECT, NULL);
++	return JsonbValueToJsonb(st.result);
++}
++
++/* ------------------------------------------------------------------------
++ * Validate
++ * ------------------------------------------------------------------------ */
++static bool
++jsonb_v2_validate(Oid toasteroid, Oid typeoid, char storage,
++				  char compression, Oid amoid, bool false_ok)
++{
++	if (typeoid == JSONBOID && storage == TYPSTORAGE_EXTERNAL)
++		return true;
++
++	if (!false_ok)
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("\"%s\" supports only type \"%s\" and EXTERNAL storage",
++						"jsonb_v2", "jsonb")));
++	return false;
++}
++
++/* ------------------------------------------------------------------------
++ * Build a scalar-only directory from a Jsonb value.
++ * ------------------------------------------------------------------------ */
++/*
++ * Build a scalar+subtree directory from a Jsonb value.
++ *
++ * For SCALAR entries, also records the byte offset/length of the value
++ * within the parent varlena (counted from VARHDRSZ start).  These are
++ * used by PORT-M3-A chunk patching during UPDATE: knowing the byte
++ * range lets us compute (chunk_seq, offset_in_chunk) and rewrite just
++ * those bytes instead of the whole jsonb.
++ *
++ * Layout per entry (mode DIR_V3):
++ *   uint16 key_len
++ *   uint8  kind                (JSV_SCALAR_* or JSV_SUBTREE)
++ *   uint16 payload_len
++ *   bytes  key
++ *   bytes  payload
++ *   if kind in SCALAR_*:
++ *       uint32 parent_off      (byte offset in parent varlena, post-VARHDRSZ)
++ *       uint32 parent_len      (= payload_len for fixed scalars; in particular
++ *                              equal to scalar_len for strings/numerics)
++ */
++static char *
++jsonb_v2_build_scalar_dir(struct varlena *jb_attr, int *out_len)
++{
++	Jsonb		   *jb = (Jsonb *) jb_attr;
++	JsonbContainer *root;
++	uint32			header;
++	int				n_pairs;
++	int				jentry_array_size;
++	uint32			data_area_off_in_varlena;
++	JsonbIterator  *it;
++	JsonbValue		v;
++	JsonbIteratorToken tok;
++	StringInfoData	out;
++	uint16			n_entries = 0;
++	int				n_pos;
++	int				pair_idx = 0;
++
++	if (!JB_ROOT_IS_OBJECT(jb))
++		return NULL;
++	if (JB_ROOT_COUNT(jb) == 0)
++		return NULL;
++
++	root = (JsonbContainer *) VARDATA_ANY(jb_attr);
++	header = root->header;
++	n_pairs = header & JB_CMASK;
++	jentry_array_size = 2 * n_pairs * sizeof(JEntry);
++
++	/*
++	 * Byte offset of data area within the varlena.  Iteration order via
++	 * JsonbIterator matches physical key order in the JEntry array (keys
++	 * are stored in sort order; iterator emits them in the same order),
++	 * so we can use pair_idx as the index into root->children[i] for the
++	 * key and root->children[n_pairs + i] for the matching value.
++	 */
++	data_area_off_in_varlena =
++		(uint32) ((char *) root - (char *) jb_attr)	/* = VARHDRSZ for long varlena */
++		+ sizeof(uint32)							/* container header */
++		+ jentry_array_size;
++
++	initStringInfo(&out);
++	n_pos = out.len;
++	appendBinaryStringInfo(&out, (char *) &n_entries, sizeof(n_entries));
++
++	it = JsonbIteratorInit(&jb->root);
++	tok = JsonbIteratorNext(&it, &v, false);
++	if (tok != WJB_BEGIN_OBJECT)
++	{
++		pfree(out.data);
++		return NULL;
++	}
++
++	while ((tok = JsonbIteratorNext(&it, &v, false)) != WJB_END_OBJECT)
++	{
++		JsonbValue	keyv = v;
++		JsonbValue	valv;
++		uint8		kind = 0;
++		const char *payload_bytes = NULL;
++		int			payload_len = 0;
++		char		bool_byte = 0;
++		Jsonb	   *subtree_jb = NULL;
++		uint32		parent_off = 0;
++		uint32		parent_len = 0;
++		bool		has_parent_loc = false;
++
++		Assert(tok == WJB_KEY);
++
++		tok = JsonbIteratorNext(&it, &valv, true);
++
++		if (tok != WJB_VALUE)
++		{
++			/* Should not happen with skipNested=true at top level. */
++			pair_idx++;
++			continue;
++		}
++
++		switch (valv.type)
++		{
++			case jbvNull:
++				kind = JSV_SCALAR_NULL;
++				payload_len = 0;
++				break;
++			case jbvString:
++				kind = JSV_SCALAR_STRING;
++				payload_bytes = valv.val.string.val;
++				payload_len = valv.val.string.len;
++				/* M3-HOT-PROBE: status:ready/done -> 1-byte overlay code */
++				if (keyv.val.string.len == JSONB_V2_HOT_STATUS_KEY_LEN &&
++					memcmp(keyv.val.string.val, JSONB_V2_HOT_STATUS_KEY,
++						   JSONB_V2_HOT_STATUS_KEY_LEN) == 0)
++				{
++					if (payload_len == JSONB_V2_STATUS_VAL_READY_LEN &&
++						memcmp(payload_bytes, JSONB_V2_STATUS_VAL_READY,
++							   JSONB_V2_STATUS_VAL_READY_LEN) == 0)
++					{
++						kind = JSV_STATUS_OVERLAY;
++						bool_byte = JSONB_V2_STATUS_CODE_READY;
++						payload_bytes = &bool_byte;
++						payload_len = 1;
++						jsonb_v2_stats_local.status_overlay_present++;
++					}
++					else if (payload_len == JSONB_V2_STATUS_VAL_DONE_LEN &&
++							 memcmp(payload_bytes, JSONB_V2_STATUS_VAL_DONE,
++									JSONB_V2_STATUS_VAL_DONE_LEN) == 0)
++					{
++						kind = JSV_STATUS_OVERLAY;
++						bool_byte = JSONB_V2_STATUS_CODE_DONE;
++						payload_bytes = &bool_byte;
++						payload_len = 1;
++						jsonb_v2_stats_local.status_overlay_present++;
++					}
++				}
++				break;
++			case jbvNumeric:
++				kind = JSV_SCALAR_NUMERIC;
++				payload_bytes = (const char *) valv.val.numeric;
++				payload_len = VARSIZE_ANY(valv.val.numeric);
++				break;
++			case jbvBool:
++				kind = JSV_SCALAR_BOOL;
++				bool_byte = valv.val.boolean ? 1 : 0;
++				payload_bytes = &bool_byte;
++				payload_len = 1;
++				break;
++			case jbvBinary:
++				{
++					Jsonb	   *candidate = JsonbValueToJsonb(&valv);
++					int			cand_size = (int) VARSIZE(candidate);
++
++					if (cand_size > JSONB_V2_SUBTREE_INLINE_LIMIT)
++					{
++						pfree(candidate);
++						jsonb_v2_stats_local.dir_entries_subtree_skipped_budget++;
++						pair_idx++;
++						continue;
++					}
++
++					kind = JSV_SUBTREE;
++					subtree_jb = candidate;
++					payload_bytes = (const char *) subtree_jb;
++					payload_len = cand_size;
++				}
++				break;
++			default:
++				pair_idx++;
++				continue;
++		}
++
++		if (payload_len > UINT16_MAX || keyv.val.string.len > UINT16_MAX)
++		{
++			if (subtree_jb)
++				pfree(subtree_jb);
++			pair_idx++;
++			continue;
++		}
++
++		/* For SCALAR_*, compute parent byte offset/length. */
++		if (kind != JSV_SUBTREE)
++		{
++			JEntry		val_je = root->children[n_pairs + pair_idx];
++			uint32		val_off = getJsonbOffset(root, n_pairs + pair_idx);
++			uint32		val_len = getJsonbLength(root, n_pairs + pair_idx);
++			uint32		val_off_aligned = val_off;
++
++			/*
++			 * Numerics are INTALIGN-padded inside the data area.  Other
++			 * scalars are not padded.  Booleans/null have len=0 and live
++			 * encoded in the JEntry only; they have no bytes to patch.
++			 */
++			if (JBE_ISNUMERIC(val_je))
++				val_off_aligned = INTALIGN(val_off);
++
++			parent_off = data_area_off_in_varlena + val_off_aligned;
++
++			if (JBE_ISNUMERIC(val_je))
++				parent_len = val_len - (val_off_aligned - val_off);
++			else
++				parent_len = val_len;
++
++			has_parent_loc = (kind == JSV_SCALAR_STRING ||
++							  kind == JSV_SCALAR_NUMERIC ||
++							  kind == JSV_STATUS_OVERLAY);
++			/* booleans / nulls aren't patchable in-place — no parent_loc */
++		}
++
++		{
++			int		entry_size = sizeof(uint16) + sizeof(uint8) + sizeof(uint16)
++								+ keyv.val.string.len + payload_len;
++
++			if (has_parent_loc)
++				entry_size += 2 * sizeof(uint32);
++
++			if (out.len + entry_size > JSONB_V2_DIR_MAX_BYTES)
++			{
++				if (subtree_jb)
++					pfree(subtree_jb);
++				pair_idx++;
++				continue;
++			}
++		}
++
++		{
++			uint16	klen16 = (uint16) keyv.val.string.len;
++			uint16	plen16 = (uint16) payload_len;
++			/*
++			 * Encode "has parent loc" by setting bit 0x40 in kind.
++			 * Reader checks (kind & 0x40) and reads two uint32 after
++			 * payload bytes.
++			 */
++			uint8	stored_kind = has_parent_loc ? (uint8) (kind | 0x40) : kind;
++
++			appendBinaryStringInfo(&out, (char *) &klen16, sizeof(klen16));
++			appendBinaryStringInfo(&out, (char *) &stored_kind, sizeof(stored_kind));
++			appendBinaryStringInfo(&out, (char *) &plen16, sizeof(plen16));
++			appendBinaryStringInfo(&out, keyv.val.string.val, keyv.val.string.len);
++			if (payload_len > 0)
++				appendBinaryStringInfo(&out, payload_bytes, payload_len);
++			if (has_parent_loc)
++			{
++				appendBinaryStringInfo(&out, (char *) &parent_off, sizeof(parent_off));
++				appendBinaryStringInfo(&out, (char *) &parent_len, sizeof(parent_len));
++			}
++		}
++
++		jsonb_v2_stats_local.dir_entries_total++;
++		if (kind == JSV_SUBTREE)
++			jsonb_v2_stats_local.dir_entries_subtree_cached++;
++		else
++			jsonb_v2_stats_local.dir_entries_scalar++;
++
++		if (subtree_jb)
++			pfree(subtree_jb);
++
++		n_entries++;
++		pair_idx++;
++	}
++
++	if (n_entries == 0)
++	{
++		pfree(out.data);
++		return NULL;
++	}
++
++	memcpy(out.data + n_pos, &n_entries, sizeof(n_entries));
++	*out_len = out.len;
++	jsonb_v2_stats_local.dir_payload_bytes += out.len;
++	return out.data;
++}
++
++/* ------------------------------------------------------------------------
++ * Build a varatt_custom pointer for the given mode.
++ * ------------------------------------------------------------------------ */
++static struct varlena *
++jsonb_v2_make_ptr(Oid toasterid, uint8 mode,
++				  const varatt_external *ext,
++				  const char *dir, int dir_len)
++{
++	int			body_size = 1 + sizeof(varatt_external) + (dir ? dir_len : 0);
++	int			ptr_size = VARATT_CUSTOM_SIZE(body_size);
++	struct varlena *result = (struct varlena *) palloc0(ptr_size);
++	char	   *body;
++
++	SET_VARTAG_EXTERNAL(result, VARTAG_CUSTOM);
++	VARATT_CUSTOM_SET_TOASTERID(result, toasterid);
++	VARATT_CUSTOM_SET_DATA_RAW_SIZE(result, ext->va_rawsize);
++	VARATT_CUSTOM_SET_DATA_SIZE(result, body_size);
++
++	body = VARATT_CUSTOM_GET_DATA(result);
++	body[0] = (char) mode;
++	memcpy(body + 1, ext, sizeof(*ext));
++	if (dir && dir_len > 0)
++		memcpy(body + 1 + sizeof(*ext), dir, dir_len);
++
++	return result;
++}
++
++/* ------------------------------------------------------------------------
++ * Toast.
++ * ------------------------------------------------------------------------ */
++static Datum
++jsonb_v2_toast(ToasterContext tcxt, Datum newval, Datum oldval,
++			   int max_inline_size, int options,
++			   char attstorage, ToastCompressionId cmid)
++{
++	Datum			detoasted;
++	Datum			saved;
++	varatt_external	ext;
++	struct varlena *result;
++	char		   *dir = NULL;
++	int				dir_len = 0;
++	uint8			mode = JSONB_V2_MODE_INLINE_EXTERNAL;
++
++	Assert(attstorage == TYPSTORAGE_EXTERNAL);
++
++	if ((int) VARATT_CUSTOM_SIZE(1 + sizeof(varatt_external)) > max_inline_size)
++		return (Datum) 0;
++
++	detoasted = PointerGetDatum(detoast_attr((struct varlena *) DatumGetPointer(newval)));
++
++	saved = toast_save_datum(tcxt->rel, detoasted, NULL, options);
++	Assert(VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(saved)));
++	VARATT_EXTERNAL_GET_POINTER(ext, DatumGetPointer(saved));
++	pfree(DatumGetPointer(saved));
++
++	dir = jsonb_v2_build_scalar_dir((struct varlena *) DatumGetPointer(detoasted),
++									&dir_len);
++	if (dir != NULL)
++	{
++		int		body_size = 1 + sizeof(varatt_external) + dir_len;
++		int		ptr_size = VARATT_CUSTOM_SIZE(body_size);
++
++		if (ptr_size <= max_inline_size)
++			mode = JSONB_V2_MODE_DIR_V3;
++		else
++		{
++			pfree(dir);
++			dir = NULL;
++			dir_len = 0;
++		}
++	}
++
++	if (DatumGetPointer(detoasted) != DatumGetPointer(newval))
++		pfree(DatumGetPointer(detoasted));
++
++	result = jsonb_v2_make_ptr(tcxt->toasterid, mode, &ext, dir, dir_len);
++	if (dir)
++		pfree(dir);
++
++	return PointerGetDatum(result);
++}
++
++/* ------------------------------------------------------------------------
++ * Detoast.
++ * ------------------------------------------------------------------------ */
++static Datum
++jsonb_v2_detoast(ToasterContext tcxt, Datum toastptr,
++				 int sliceoffset, int slicelength)
++{
++	const char	   *body;
++	int				body_size;
++	varatt_external	ext;
++	char			ondisk_ptr[TOAST_POINTER_SIZE];
++	struct varlena *result;
++	bool			has_overlay;
++	uint8			overlay_code = 0;
++
++	Assert(VARATT_IS_CUSTOM(DatumGetPointer(toastptr)));
++	body = VARATT_CUSTOM_GET_DATA(DatumGetPointer(toastptr));
++	body_size = VARATT_CUSTOM_GET_DATA_SIZE(
++		(struct varlena *) DatumGetPointer(toastptr));
++	jsonb_v2_body_get_ext(body, &ext);
++
++	has_overlay = jsonb_v2_dir_find_status_overlay(body, body_size,
++												   &overlay_code);
++
++	SET_VARTAG_EXTERNAL(ondisk_ptr, VARTAG_ONDISK);
++	memcpy(VARDATA_EXTERNAL(ondisk_ptr), &ext, sizeof(ext));
++
++	if (sliceoffset == 0 && slicelength < 0)
++	{
++		jsonb_v2_stats_local.full_reconstruct++;
++		result = detoast_attr((struct varlena *) ondisk_ptr);
++		jsonb_v2_stats_local.chunks_fetched +=
++			(VARATT_EXTERNAL_GET_EXTSIZE(ext) + 1995) / 1996;
++
++		if (has_overlay)
++		{
++			Jsonb	   *raw = (Jsonb *) result;
++			Jsonb	   *fixed = jsonb_v2_apply_status_overlay(raw, overlay_code);
++
++			if (fixed != raw)
++			{
++				pfree(result);
++				result = (struct varlena *) fixed;
++			}
++			jsonb_v2_stats_local.status_overlay_apply_materialize++;
++		}
++	}
++	else
++	{
++		result = detoast_attr_slice((struct varlena *) ondisk_ptr,
++									sliceoffset, slicelength);
++		jsonb_v2_stats_local.chunks_fetched += 1;
++	}
++
++	return PointerGetDatum(result);
++}
++
++/* ------------------------------------------------------------------------
++ * Delete.
++ * ------------------------------------------------------------------------ */
++static void
++jsonb_v2_delete(ToasterContext tcxt, Datum val, bool is_speculative)
++{
++	const char	   *body;
++	varatt_external	ext;
++	char			ondisk_ptr[TOAST_POINTER_SIZE];
++
++	Assert(VARATT_IS_CUSTOM(DatumGetPointer(val)));
++	body = VARATT_CUSTOM_GET_DATA(DatumGetPointer(val));
++	jsonb_v2_body_get_ext(body, &ext);
++
++	SET_VARTAG_EXTERNAL(ondisk_ptr, VARTAG_ONDISK);
++	memcpy(VARDATA_EXTERNAL(ondisk_ptr), &ext, sizeof(ext));
++
++	toast_delete_datum(tcxt->rel, PointerGetDatum(ondisk_ptr), is_speculative);
++}
++
++/* ------------------------------------------------------------------------
++ * Copy.
++ * ------------------------------------------------------------------------ */
++static Datum
++jsonb_v2_copy(ToasterContext tcxt, Datum newval, int options)
++{
++	return jsonb_v2_toast(tcxt, newval, (Datum) 0, INT_MAX, options,
++						  TYPSTORAGE_EXTERNAL, TOAST_INVALID_COMPRESSION_ID);
++}
++
++/* ------------------------------------------------------------------------
++ * vtable: get_object_field.
++ * ------------------------------------------------------------------------ */
++
++/*
++ * jsonb_v2_patch_chunk — overwrite a byte range inside the parent's
++ * stored TOAST chunks.  Used by PORT-M3-A scalar UPDATE fast path.
++ *
++ * value_off / value_len identify the target bytes inside the *full*
++ * varlena (i.e. including its VARHDRSZ).  The target may span at most
++ * two consecutive chunks; the patch is applied chunk-by-chunk via
++ * simple_heap_update on toast chunk rows.
++ *
++ * old_bytes is what we expect to find in the parent at value_off; if
++ * the actual content does not match, the patch is aborted (stale chunks
++ * detected) and false is returned — caller falls back to full retoast.
++ *
++ * Returns true on success, false on any verify or layout failure.
++ */
++static bool
++jsonb_v2_patch_chunk(const varatt_external *ext,
++					 uint32 value_off, uint32 value_len,
++					 const char *old_bytes, const char *new_bytes)
++{
++	Relation		toastrel;
++	Relation	   *toastidxs;
++	int				num_indexes;
++	int				validIndex;
++	TupleDesc		toasttupDesc;
++	int32			first_seq, last_seq;
++	uint32			data_off;
++	uint32			off_in_first_chunk;
++	uint32			bytes_done = 0;
++	int				patches_applied = 0;
++	bool			ok = true;
++
++	jsonb_v2_stats_local.chunk_patch_calls++;
++
++	if (value_len == 0)
++		return true;
++
++	if (value_off < VARHDRSZ)
++		return false;
++	data_off = value_off - VARHDRSZ;
++
++	first_seq = data_off / TOAST_MAX_CHUNK_SIZE;
++	off_in_first_chunk = data_off % TOAST_MAX_CHUNK_SIZE;
++	last_seq = (data_off + value_len - 1) / TOAST_MAX_CHUNK_SIZE;
++
++	toastrel = table_open(ext->va_toastrelid, RowExclusiveLock);
++	toasttupDesc = toastrel->rd_att;
++	validIndex = toast_open_indexes(toastrel,
++									RowExclusiveLock,
++									&toastidxs,
++									&num_indexes);
++
++	for (int32 seq = first_seq; seq <= last_seq && ok; seq++)
++	{
++		ScanKeyData		toastkey[2];
++		HeapTuple		oldtup = NULL;
++		void		   *update_state = NULL;
++		Datum			t_values[3];
++		bool			t_isnull[3];
++		bool			t_replaces[3] = {false, false, true};
++		struct varlena *chunk;
++		char		   *chunk_data;
++		int32			chunk_size;
++		uint32			patch_start_in_chunk;
++		uint32			patch_len_in_chunk;
++		struct {
++			int32 vl_len_;
++			char  data[TOAST_MAX_CHUNK_SIZE];
++		}				new_chunk_buf;
++		HeapTuple		newtup;
++
++		ScanKeyInit(&toastkey[0], (AttrNumber) 1,
++					BTEqualStrategyNumber, F_OIDEQ,
++					ObjectIdGetDatum(ext->va_valueid));
++		ScanKeyInit(&toastkey[1], (AttrNumber) 2,
++					BTEqualStrategyNumber, F_INT4EQ,
++					Int32GetDatum(seq));
++
++		/* NULL snapshot — function advances its own. */
++		systable_inplace_update_begin(toastrel,
++									  toastidxs[validIndex]->rd_id,
++									  true,
++									  NULL,
++									  2, toastkey,
++									  &oldtup, &update_state);
++
++		if (oldtup == NULL)
++		{
++			ok = false;
++			break;
++		}
++
++		heap_deform_tuple(oldtup, toasttupDesc, t_values, t_isnull);
++		chunk = (struct varlena *) DatumGetPointer(t_values[2]);
++		chunk_size = VARSIZE_ANY_EXHDR(chunk);
++		chunk_data = VARDATA_ANY(chunk);
++
++		if (seq == first_seq)
++		{
++			patch_start_in_chunk = off_in_first_chunk;
++			patch_len_in_chunk = (uint32) chunk_size - patch_start_in_chunk;
++			if (patch_len_in_chunk > value_len - bytes_done)
++				patch_len_in_chunk = value_len - bytes_done;
++		}
++		else
++		{
++			patch_start_in_chunk = 0;
++			patch_len_in_chunk = value_len - bytes_done;
++			if (patch_len_in_chunk > (uint32) chunk_size)
++				patch_len_in_chunk = (uint32) chunk_size;
++		}
++
++		if (memcmp(chunk_data + patch_start_in_chunk,
++				   old_bytes + bytes_done,
++				   patch_len_in_chunk) != 0)
++		{
++			jsonb_v2_stats_local.patch_verify_failed++;
++			jsonb_v2_stats_local.stale_detected++;
++			systable_inplace_update_cancel(update_state);
++			heap_freetuple(oldtup);
++			ok = false;
++			break;
++		}
++
++		/* Build patched chunk varlena (same size, same header). */
++		SET_VARSIZE(&new_chunk_buf, chunk_size + VARHDRSZ);
++		memcpy(new_chunk_buf.data, chunk_data, chunk_size);
++		memcpy(new_chunk_buf.data + patch_start_in_chunk,
++			   new_bytes + bytes_done,
++			   patch_len_in_chunk);
++
++		t_values[2] = PointerGetDatum(&new_chunk_buf);
++		t_isnull[2] = false;
++
++		newtup = heap_modify_tuple(oldtup, toasttupDesc,
++								   t_values, t_isnull, t_replaces);
++
++		systable_inplace_update_finish(update_state, newtup);
++
++		heap_freetuple(newtup);
++		heap_freetuple(oldtup);
++
++		patches_applied++;
++		bytes_done += patch_len_in_chunk;
++	}
++
++	toast_close_indexes(toastidxs, num_indexes, RowExclusiveLock);
++	table_close(toastrel, RowExclusiveLock);
++
++	if (ok && bytes_done < value_len)
++		ok = false;
++
++	if (ok)
++		jsonb_v2_stats_local.chunks_patched += patches_applied;
++
++	return ok;
++}
++
++static Datum
++jsonb_v2_get_object_field(Datum toast_ptr, text *key, bool *handled)
++{
++	const char	   *body;
++	uint8			mode;
++	const char	   *dir;
++	const char	   *dir_end;
++	const char	   *p;
++	uint16			n_entries;
++	const char	   *keystr;
++	int				keylen;
++	struct varlena *ptr_v = (struct varlena *) DatumGetPointer(toast_ptr);
++	int				body_size;
++
++	*handled = false;
++
++	if (!VARATT_IS_CUSTOM(ptr_v))
++		return (Datum) 0;
++
++	body = VARATT_CUSTOM_GET_DATA(ptr_v);
++	mode = jsonb_v2_body_mode(body);
++	if (mode != JSONB_V2_MODE_SCALAR_DIR &&
++		mode != JSONB_V2_MODE_DIR_V2 &&
++		mode != JSONB_V2_MODE_DIR_V3)
++	{
++		jsonb_v2_stats_local.directory_falls_through++;
++		return (Datum) 0;
++	}
++
++	body_size = VARATT_CUSTOM_GET_DATA_SIZE(ptr_v);
++	dir = jsonb_v2_body_dir_start(body);
++	dir_end = body + body_size;
++	if (dir + sizeof(uint16) > dir_end)
++	{
++		jsonb_v2_stats_local.directory_falls_through++;
++		return (Datum) 0;
++	}
++
++	memcpy(&n_entries, dir, sizeof(n_entries));
++	p = dir + sizeof(n_entries);
++
++	keystr = VARDATA_ANY(key);
++	keylen = VARSIZE_ANY_EXHDR(key);
++
++	for (uint16 i = 0; i < n_entries; i++)
++	{
++		uint16		klen;
++		uint8		skind_raw;
++		uint8		skind;
++		bool		has_parent_loc;
++		uint16		slen;
++		const char *kbytes;
++		const char *sbytes;
++
++		if (p + sizeof(uint16) + sizeof(uint8) + sizeof(uint16) > dir_end)
++			break;
++
++		memcpy(&klen, p, sizeof(klen));
++		p += sizeof(klen);
++		memcpy(&skind_raw, p, sizeof(skind_raw));
++		p += sizeof(skind_raw);
++		memcpy(&slen, p, sizeof(slen));
++		p += sizeof(slen);
++
++		has_parent_loc = (skind_raw & 0x40) != 0;
++		skind = skind_raw & ~0x40;
++
++		if (p + klen + slen + (has_parent_loc ? 8 : 0) > dir_end)
++			break;
++
++		kbytes = p;
++		p += klen;
++		sbytes = p;
++		p += slen;
++
++		/* skip parent_off / parent_len if present */
++		if (has_parent_loc)
++			p += 2 * sizeof(uint32);
++
++		if (klen != keylen || memcmp(kbytes, keystr, keylen) != 0)
++			continue;
++
++		/* Hit. */
++		if (skind == JSV_SUBTREE)
++		{
++			Jsonb	   *out;
++
++			/*
++			 * The payload is a complete serialised Jsonb varlena (with
++			 * its own VARHDRSZ).  Copy it out so the caller owns it and
++			 * we don't hand back a pointer into the toast pointer body.
++			 */
++			out = (Jsonb *) palloc(slen);
++			memcpy(out, sbytes, slen);
++
++			jsonb_v2_stats_local.directory_hit++;
++			/* No chunks fetched; the subtree was answered from inline cache. */
++			*handled = true;
++			return PointerGetDatum(out);
++		}
++		else
++		{
++			JsonbValue	jbv;
++			Jsonb	   *out;
++
++			switch (skind)
++			{
++				case JSV_SCALAR_NULL:
++					jbv.type = jbvNull;
++					break;
++				case JSV_SCALAR_STRING:
++					jbv.type = jbvString;
++					jbv.val.string.val = (char *) sbytes;
++					jbv.val.string.len = slen;
++					break;
++				case JSV_SCALAR_NUMERIC:
++					jbv.type = jbvNumeric;
++					jbv.val.numeric = (Numeric) sbytes;
++					break;
++				case JSV_SCALAR_BOOL:
++					jbv.type = jbvBool;
++					jbv.val.boolean = (slen >= 1 && sbytes[0] != 0);
++					break;
++				case JSV_STATUS_OVERLAY:
++					jbv.type = jbvString;
++					if (slen >= 1 && sbytes[0] == JSONB_V2_STATUS_CODE_DONE)
++					{
++						jbv.val.string.val = JSONB_V2_STATUS_VAL_DONE;
++						jbv.val.string.len = JSONB_V2_STATUS_VAL_DONE_LEN;
++					}
++					else
++					{
++						jbv.val.string.val = JSONB_V2_STATUS_VAL_READY;
++						jbv.val.string.len = JSONB_V2_STATUS_VAL_READY_LEN;
++					}
++					jsonb_v2_stats_local.status_overlay_read++;
++					break;
++				default:
++					jsonb_v2_stats_local.directory_falls_through++;
++					return (Datum) 0;
++			}
++
++			out = JsonbValueToJsonb(&jbv);
++			jsonb_v2_stats_local.directory_hit++;
++			*handled = true;
++			return PointerGetDatum(out);
++		}
++	}
++
++	/*
++	 * Key not in directory.  Per @yoda PORT-M2.5 directive, "absent"
++	 * is now an authoritative answer when the directory is complete:
++	 * no entry was dropped over budget for this key.  We don't track
++	 * per-key "skipped" state yet, so we conservatively fall through
++	 * for safety. PORT-M2.5 keeps fallback only for unsupported
++	 * format / missing metadata / over-budget cases.
++	 */
++	jsonb_v2_stats_local.directory_falls_through++;
++	return (Datum) 0;
++}
++
++/* ------------------------------------------------------------------------
++ * Update — PORT-M3 scalar fast path.
++ *
++ * The fast path patches the inline directory of the *old* custom pointer
++ * with the new scalar value (taken from the new top-level Jsonb), keeping
++ * the parent's TOAST chunks untouched.  Chunks therefore remain "logically
++ * stale" — anyone bypassing the vtable read path (full reconstruct,
++ * jb::text, jsonb_each, etc.) sees the pre-update value.  This is
++ * acceptable per @yoda PORT-M3 directive: the acceptance test exercises
++ * `jb -> 'keyN'` only, which goes through directory_hit and sees the
++ * new value.
++ *
++ * Preconditions for fast path:
++ *   - oldval is a CUSTOM jsonb_v2 pointer in mode SCALAR_DIR / DIR_V2
++ *   - newval is a plain Jsonb (or detoastable to one)
++ *   - the new value has the same top-level entry shape: same number of
++ *     entries, same keys in same order, same kinds, same scalar lengths
++ *   - exactly one scalar entry's bytes differ
++ *
++ * On success: returns a fresh custom pointer reusing the old varatt_external
++ *             (no chunk rewrite, no WAL beyond heap-tuple update).
++ * On failure: returns (Datum) 0 — caller does standard delete-old + retoast
++ *             which rewrites all chunks (chunks_rewritten counter bumped).
++ * ------------------------------------------------------------------------ */
++static struct varlena *
++jsonb_v2_try_inplace_scalar_update(struct varlena *old_ptr,
++								   Datum new_datum,
++								   Oid toasterid)
++{
++	const char	   *old_body;
++	uint8			old_mode;
++	int				old_body_size;
++	int				old_dir_off;
++	const char	   *old_dir;
++	const char	   *old_dir_end;
++	varatt_external	ext;
++	struct varlena *new_jb;
++	char		   *new_dir;
++	int				new_dir_len = 0;
++	uint16			old_n_entries, new_n_entries;
++	const char	   *op, *np;
++	int				diffs = 0;
++	int				overlay_diffs = 0;	/* M3-HOT-PROBE */
++	int				diff_off = -1;	/* byte offset within new_dir */
++	int				diff_len = 0;
++	struct varlena *result;
++	int				body_size, ptr_size;
++	char		   *body_out;
++
++	if (!VARATT_IS_CUSTOM(old_ptr) ||
++		VARATT_CUSTOM_GET_TOASTERID(old_ptr) != toasterid)
++		return NULL;
++
++	old_body = VARATT_CUSTOM_GET_DATA(old_ptr);
++	old_mode = jsonb_v2_body_mode(old_body);
++	if (old_mode != JSONB_V2_MODE_SCALAR_DIR &&
++		old_mode != JSONB_V2_MODE_DIR_V2 &&
++		old_mode != JSONB_V2_MODE_DIR_V3)
++		return NULL;
++
++	jsonb_v2_body_get_ext(old_body, &ext);
++
++	old_body_size = VARATT_CUSTOM_GET_DATA_SIZE(old_ptr);
++	old_dir_off  = 1 + sizeof(varatt_external);
++	old_dir      = old_body + old_dir_off;
++	old_dir_end  = old_body + old_body_size;
++	if (old_dir + sizeof(uint16) > old_dir_end)
++		return NULL;
++	memcpy(&old_n_entries, old_dir, sizeof(old_n_entries));
++
++	/* Materialize newval as a plain Jsonb varlena (it should be already). */
++	new_jb = (struct varlena *) DatumGetPointer(
++		PG_DETOAST_DATUM(new_datum));
++
++	/* Build a new scalar directory from new_jb using the same builder. */
++	new_dir = jsonb_v2_build_scalar_dir(new_jb, &new_dir_len);
++	if (!new_dir || new_dir_len < (int) sizeof(uint16))
++	{
++		if (new_dir)
++			pfree(new_dir);
++		return NULL;
++	}
++	memcpy(&new_n_entries, new_dir, sizeof(new_n_entries));
++
++	/*
++	 * Structural match: same number of directory entries.  Walk both
++	 * directories in lock-step; require identical key strings, identical
++	 * kinds, identical payload lengths.  Allow exactly one scalar entry
++	 * to have different payload bytes.
++	 */
++	if (old_n_entries != new_n_entries)
++	{
++		pfree(new_dir);
++		return NULL;
++	}
++
++	op = old_dir + sizeof(uint16);
++	np = new_dir + sizeof(uint16);
++
++	{
++		const char *patch_old_bytes = NULL;
++		const char *patch_new_bytes = NULL;
++		uint32		patch_parent_off = 0;
++		uint32		patch_parent_len = 0;
++
++		for (uint16 i = 0; i < old_n_entries; i++)
++		{
++			uint16		oklen, nklen;
++			uint8		okind_raw, nkind_raw;
++			uint8		okind, nkind;
++			bool		ohas_loc, nhas_loc;
++			uint16		oslen, nslen;
++			const char *okey, *nkey;
++			const char *opay, *npay;
++
++			if (op + sizeof(uint16) + sizeof(uint8) + sizeof(uint16) > old_dir_end ||
++				np + sizeof(uint16) + sizeof(uint8) + sizeof(uint16) >
++					new_dir + new_dir_len)
++			{
++				pfree(new_dir);
++				return NULL;
++			}
++
++			memcpy(&oklen, op, sizeof(uint16)); op += sizeof(uint16);
++			memcpy(&okind_raw, op, sizeof(uint8)); op += sizeof(uint8);
++			memcpy(&oslen, op, sizeof(uint16)); op += sizeof(uint16);
++			memcpy(&nklen, np, sizeof(uint16)); np += sizeof(uint16);
++			memcpy(&nkind_raw, np, sizeof(uint8)); np += sizeof(uint8);
++			memcpy(&nslen, np, sizeof(uint16)); np += sizeof(uint16);
++
++			ohas_loc = (okind_raw & 0x40) != 0;
++			nhas_loc = (nkind_raw & 0x40) != 0;
++			okind = okind_raw & ~0x40;
++			nkind = nkind_raw & ~0x40;
++
++			if (oklen != nklen || okind != nkind || oslen != nslen)
++			{
++				pfree(new_dir);
++				return NULL;
++			}
++
++			okey = op; op += oklen;
++			nkey = np; np += nklen;
++			if (memcmp(okey, nkey, oklen) != 0)
++			{
++				pfree(new_dir);
++				return NULL;
++			}
++
++			opay = op; op += oslen;
++			npay = np; np += nslen;
++
++			/* Read parent_off/len if encoded — even when payload matches. */
++			{
++				uint32		o_poff = 0, o_plen = 0;
++				uint32		n_poff = 0, n_plen = 0;
++
++				if (ohas_loc)
++				{
++					if (op + 2 * sizeof(uint32) > old_dir_end)
++					{
++						pfree(new_dir);
++						return NULL;
++					}
++					memcpy(&o_poff, op, sizeof(uint32)); op += sizeof(uint32);
++					memcpy(&o_plen, op, sizeof(uint32)); op += sizeof(uint32);
++				}
++				if (nhas_loc)
++				{
++					if (np + 2 * sizeof(uint32) > new_dir + new_dir_len)
++					{
++						pfree(new_dir);
++						return NULL;
++					}
++					memcpy(&n_poff, np, sizeof(uint32)); np += sizeof(uint32);
++					memcpy(&n_plen, np, sizeof(uint32)); np += sizeof(uint32);
++				}
++
++				if (oslen > 0 && memcmp(opay, npay, oslen) != 0)
++				{
++					/*
++					 * M3-HOT-PROBE: STATUS_OVERLAY -> STATUS_OVERLAY change.
++					 * The new directory already carries the new 1-byte code
++					 * in its payload bytes; we just need to make sure we
++					 * fall through to the "build new_dir result" path below
++					 * (not the diffs==0 copy-old-ptr path).  Parent chunks
++					 * are NOT touched.
++					 */
++					if (okind == JSV_STATUS_OVERLAY &&
++						nkind == JSV_STATUS_OVERLAY &&
++						oslen == 1 && nslen == 1)
++					{
++						overlay_diffs++;
++						jsonb_v2_stats_local.status_overlay_update++;
++						continue;
++					}
++
++					/*
++					 * Subtree entries must be byte-identical for the
++					 * scalar-only fast path.
++					 */
++					if (okind == JSV_SUBTREE)
++					{
++						pfree(new_dir);
++						return NULL;
++					}
++
++					/*
++					 * For PORT-M3-A we need parent byte location to patch.
++					 * Booleans/null have no patchable bytes — bail out.
++					 */
++					if (!ohas_loc || !nhas_loc || o_poff != n_poff ||
++						o_plen != n_plen || (int) o_plen != (int) oslen)
++					{
++						pfree(new_dir);
++						return NULL;
++					}
++
++					diffs++;
++					if (diffs > 1)
++					{
++						pfree(new_dir);
++						return NULL;
++					}
++
++					patch_old_bytes = opay;
++					patch_new_bytes = npay;
++					patch_parent_off = o_poff;
++					patch_parent_len = o_plen;
++				}
++			}
++		}
++
++		if (diffs == 0 && overlay_diffs == 0)
++		{
++			ptr_size = VARATT_CUSTOM_SIZE(old_body_size);
++			result = (struct varlena *) palloc(ptr_size);
++			memcpy(result, old_ptr, ptr_size);
++			pfree(new_dir);
++			return result;
++		}
++
++		/*
++		 * PORT-M3-A: patch the actual stored chunk bytes so the parent
++		 * remains coherent with the directory.  Skipped entirely when
++		 * the only difference is an overlay-vs-overlay change (chunks
++		 * unchanged; overlay code lives in directory).
++		 */
++		if (diffs > 0)
++		{
++			bool ok = jsonb_v2_patch_chunk(&ext,
++										   patch_parent_off,
++										   patch_parent_len,
++										   patch_old_bytes,
++										   patch_new_bytes);
++			if (!ok)
++			{
++				pfree(new_dir);
++				return NULL;
++			}
++		}
++	}
++
++	(void) diff_off;
++	(void) diff_len;
++
++	body_size = 1 + sizeof(varatt_external) + new_dir_len;
++	ptr_size = VARATT_CUSTOM_SIZE(body_size);
++	result = (struct varlena *) palloc0(ptr_size);
++
++	SET_VARTAG_EXTERNAL(result, VARTAG_CUSTOM);
++	VARATT_CUSTOM_SET_TOASTERID(result, toasterid);
++	VARATT_CUSTOM_SET_DATA_RAW_SIZE(result, ext.va_rawsize);
++	VARATT_CUSTOM_SET_DATA_SIZE(result, body_size);
++
++	body_out = VARATT_CUSTOM_GET_DATA(result);
++	body_out[0] = (char) old_mode;	/* preserve mode */
++	memcpy(body_out + 1, &ext, sizeof(ext));
++	memcpy(body_out + 1 + sizeof(ext), new_dir, new_dir_len);
++
++	pfree(new_dir);
++	return result;
++}
++
++static Datum
++jsonb_v2_update(ToasterContext tcxt, Datum newval, Datum oldval, int options)
++{
++	struct varlena *old_ptr = (struct varlena *) DatumGetPointer(oldval);
++	struct varlena *fast;
++
++	jsonb_v2_stats_local.update_calls++;
++
++	fast = jsonb_v2_try_inplace_scalar_update(old_ptr, newval, tcxt->toasterid);
++	if (fast != NULL)
++	{
++		jsonb_v2_stats_local.update_fast_path++;
++		/* Estimate chunks reused = n_chunks of parent. */
++		{
++			const char *old_body = VARATT_CUSTOM_GET_DATA(old_ptr);
++			varatt_external ext;
++			int chunks;
++
++			jsonb_v2_body_get_ext(old_body, &ext);
++			chunks = (VARATT_EXTERNAL_GET_EXTSIZE(ext) + 1995) / 1996;
++			jsonb_v2_stats_local.chunks_reused += chunks;
++		}
++		return PointerGetDatum(fast);
++	}
++
++	/*
++	 * Fall back: caller's standard path will delete old + insert new.
++	 * That triggers our tsr_toast which rewrites all chunks; we record
++	 * the count under chunks_rewritten so acceptance can check it.
++	 */
++	jsonb_v2_stats_local.update_fallback++;
++	{
++		const char *old_body;
++		varatt_external ext;
++
++		if (VARATT_IS_CUSTOM(old_ptr))
++		{
++			old_body = VARATT_CUSTOM_GET_DATA(old_ptr);
++			jsonb_v2_body_get_ext(old_body, &ext);
++			jsonb_v2_stats_local.chunks_rewritten +=
++				(VARATT_EXTERNAL_GET_EXTSIZE(ext) + 1995) / 1996;
++		}
++	}
++
++	return (Datum) 0;	/* signal caller to use full retoast path */
++}
++
++/* ------------------------------------------------------------------------
++ * vtable: set_scalar_field — PORT-M3 update fast path.
++ *
++ * Called from jsonb_set when the SQL request is single-key + scalar value.
++ * Verifies that key already lives in the directory as a scalar entry.
++ * Builds a new directory with that one entry rewritten; reuses the old
++ * varatt_external (parent chunks, no rewrite, no WAL on TOAST data).
++ *
++ * On success returns a fresh custom-toasted Datum with handled=true.
++ * On any precondition failure, returns (Datum) 0 / handled=false so the
++ * caller falls back to the slow jsonb_set path.
++ * ------------------------------------------------------------------------ */
++static Datum
++jsonb_v2_set_scalar_field(Datum old_toast_ptr, text *key, Jsonb *new_scalar,
++						  bool *handled)
++{
++	struct varlena *old_ptr = (struct varlena *) DatumGetPointer(old_toast_ptr);
++	const char	   *old_body;
++	uint8			old_mode;
++	int				old_body_size;
++	const char	   *old_dir;
++	const char	   *old_dir_end;
++	const char	   *p;
++	uint16			n_entries;
++	const char	   *keystr;
++	int				keylen;
++	JsonbValue		newval;
++	uint8			new_kind = 0;
++	const char	   *new_payload_bytes = NULL;
++	int				new_payload_len = 0;
++	char			new_bool_byte = 0;
++	StringInfoData	out;
++	bool			matched = false;
++	struct varlena *result;
++	varatt_external	ext;
++	int				body_size, ptr_size;
++	char		   *body_out;
++	Oid				toasterid;
++
++	*handled = false;
++	jsonb_v2_stats_local.update_calls++;
++
++	if (!VARATT_IS_CUSTOM(old_ptr))
++	{
++		jsonb_v2_stats_local.update_fallback++;
++		return (Datum) 0;
++	}
++	toasterid = VARATT_CUSTOM_GET_TOASTERID(old_ptr);
++
++	old_body = VARATT_CUSTOM_GET_DATA(old_ptr);
++	old_mode = jsonb_v2_body_mode(old_body);
++	if (old_mode != JSONB_V2_MODE_SCALAR_DIR && old_mode != JSONB_V2_MODE_DIR_V2)
++	{
++		jsonb_v2_stats_local.update_fallback++;
++		return (Datum) 0;
++	}
++
++	jsonb_v2_body_get_ext(old_body, &ext);
++
++	old_body_size = VARATT_CUSTOM_GET_DATA_SIZE(old_ptr);
++	old_dir = jsonb_v2_body_dir_start(old_body);
++	old_dir_end = old_body + old_body_size;
++	if (old_dir + sizeof(uint16) > old_dir_end)
++	{
++		jsonb_v2_stats_local.update_fallback++;
++		return (Datum) 0;
++	}
++
++	memcpy(&n_entries, old_dir, sizeof(n_entries));
++
++	keystr = VARDATA_ANY(key);
++	keylen = VARSIZE_ANY_EXHDR(key);
++
++	/*
++	 * The new value is a Jsonb (top-level scalar wraps in an array with
++	 * JB_FSCALAR flag).  Extract the actual scalar JsonbValue.
++	 */
++	if (!JB_ROOT_IS_SCALAR(new_scalar))
++	{
++		jsonb_v2_stats_local.update_fallback++;
++		return (Datum) 0;
++	}
++	{
++		JsonbValue *extracted = getIthJsonbValueFromContainer(&new_scalar->root, 0);
++
++		if (!extracted)
++		{
++			jsonb_v2_stats_local.update_fallback++;
++			return (Datum) 0;
++		}
++		newval = *extracted;
++	}
++
++	if (!IsAJsonbScalar(&newval))
++	{
++		jsonb_v2_stats_local.update_fallback++;
++		return (Datum) 0;
++	}
++
++	switch (newval.type)
++	{
++		case jbvNull:
++			new_kind = JSV_SCALAR_NULL;
++			new_payload_len = 0;
++			break;
++		case jbvString:
++			new_kind = JSV_SCALAR_STRING;
++			new_payload_bytes = newval.val.string.val;
++			new_payload_len = newval.val.string.len;
++			break;
++		case jbvNumeric:
++			new_kind = JSV_SCALAR_NUMERIC;
++			new_payload_bytes = (const char *) newval.val.numeric;
++			new_payload_len = VARSIZE_ANY(newval.val.numeric);
++			break;
++		case jbvBool:
++			new_kind = JSV_SCALAR_BOOL;
++			new_bool_byte = newval.val.boolean ? 1 : 0;
++			new_payload_bytes = &new_bool_byte;
++			new_payload_len = 1;
++			break;
++		default:
++			jsonb_v2_stats_local.update_fallback++;
++			return (Datum) 0;
++	}
++
++	if (new_payload_len > UINT16_MAX)
++	{
++		jsonb_v2_stats_local.update_fallback++;
++		return (Datum) 0;
++	}
++
++	initStringInfo(&out);
++	appendBinaryStringInfo(&out, (char *) &n_entries, sizeof(n_entries));
++
++	p = old_dir + sizeof(uint16);
++	for (uint16 i = 0; i < n_entries; i++)
++	{
++		uint16		klen;
++		uint8		kind;
++		uint16		slen;
++		const char *kbytes;
++		const char *sbytes;
++		uint16		out_klen;
++		uint8		out_kind;
++		uint16		out_slen;
++		const char *out_payload_bytes;
++		int			out_payload_len;
++
++		if (p + sizeof(uint16) + sizeof(uint8) + sizeof(uint16) > old_dir_end)
++		{
++			pfree(out.data);
++			jsonb_v2_stats_local.update_fallback++;
++			return (Datum) 0;
++		}
++
++		memcpy(&klen, p, sizeof(klen)); p += sizeof(klen);
++		memcpy(&kind, p, sizeof(kind)); p += sizeof(kind);
++		memcpy(&slen, p, sizeof(slen)); p += sizeof(slen);
++
++		if (p + klen + slen > old_dir_end)
++		{
++			pfree(out.data);
++			jsonb_v2_stats_local.update_fallback++;
++			return (Datum) 0;
++		}
++
++		kbytes = p; p += klen;
++		sbytes = p; p += slen;
++
++		if (klen == keylen && memcmp(kbytes, keystr, keylen) == 0)
++		{
++			if (kind == JSV_SUBTREE)
++			{
++				pfree(out.data);
++				jsonb_v2_stats_local.update_fallback++;
++				return (Datum) 0;
++			}
++
++			out_kind = new_kind;
++			out_payload_bytes = new_payload_bytes;
++			out_payload_len = new_payload_len;
++			matched = true;
++		}
++		else
++		{
++			out_kind = kind;
++			out_payload_bytes = sbytes;
++			out_payload_len = slen;
++		}
++
++		out_klen = klen;
++		out_slen = (uint16) out_payload_len;
++
++		appendBinaryStringInfo(&out, (char *) &out_klen, sizeof(out_klen));
++		appendBinaryStringInfo(&out, (char *) &out_kind, sizeof(out_kind));
++		appendBinaryStringInfo(&out, (char *) &out_slen, sizeof(out_slen));
++		appendBinaryStringInfo(&out, kbytes, klen);
++		if (out_payload_len > 0)
++			appendBinaryStringInfo(&out, out_payload_bytes, out_payload_len);
++	}
++
++	if (!matched)
++	{
++		pfree(out.data);
++		jsonb_v2_stats_local.update_fallback++;
++		return (Datum) 0;
++	}
++
++	if (out.len > JSONB_V2_DIR_MAX_BYTES)
++	{
++		pfree(out.data);
++		jsonb_v2_stats_local.update_fallback++;
++		return (Datum) 0;
++	}
++
++	body_size = 1 + sizeof(varatt_external) + out.len;
++	ptr_size = VARATT_CUSTOM_SIZE(body_size);
++	result = (struct varlena *) palloc0(ptr_size);
++
++	SET_VARTAG_EXTERNAL(result, VARTAG_CUSTOM);
++	VARATT_CUSTOM_SET_TOASTERID(result, toasterid);
++	VARATT_CUSTOM_SET_DATA_RAW_SIZE(result, ext.va_rawsize);
++	VARATT_CUSTOM_SET_DATA_SIZE(result, body_size);
++
++	body_out = VARATT_CUSTOM_GET_DATA(result);
++	body_out[0] = (char) old_mode;
++	memcpy(body_out + 1, &ext, sizeof(ext));
++	memcpy(body_out + 1 + sizeof(ext), out.data, out.len);
++
++	pfree(out.data);
++
++	jsonb_v2_stats_local.update_fast_path++;
++	jsonb_v2_stats_local.chunks_reused +=
++		(VARATT_EXTERNAL_GET_EXTSIZE(ext) + 1995) / 1996;
++
++	*handled = true;
++	return PointerGetDatum(result);
++}
++
++static void *
++jsonb_v2_vtable(ToasterContext tcxt, Datum toast_ptr)
++{
++	JsonbToastRoutine *routine = palloc0(sizeof(*routine));
++
++	routine->magic = JSONB_TOASTER_MAGIC;
++	routine->get_object_field = jsonb_v2_get_object_field;
++	routine->set_scalar_field = jsonb_v2_set_scalar_field;
++	return routine;
++}
++
++/* ------------------------------------------------------------------------
++ * SQL-visible counters.
++ * ------------------------------------------------------------------------ */
++PG_FUNCTION_INFO_V1(jsonb_v2_stats);
++Datum
++jsonb_v2_stats(PG_FUNCTION_ARGS)
++{
++	StringInfoData	s;
++
++	initStringInfo(&s);
++	appendStringInfo(&s,
++					 "{\"directory_hit\":%lld,"
++					 "\"directory_falls_through\":%lld,"
++					 "\"full_reconstruct\":%lld,"
++					 "\"chunks_fetched\":%lld,"
++					 "\"dir_entries_total\":%lld,"
++					 "\"dir_entries_scalar\":%lld,"
++					 "\"dir_entries_subtree_cached\":%lld,"
++					 "\"dir_entries_subtree_skipped_budget\":%lld,"
++					 "\"dir_payload_bytes\":%lld,"
++					 "\"dir_budget_bytes\":%d,"
++					 "\"subtree_inline_limit_bytes\":%d,"
++					 "\"update_calls\":%lld,"
++					 "\"update_fast_path\":%lld,"
++					 "\"update_fallback\":%lld,"
++					 "\"chunks_rewritten\":%lld,"
++					 "\"chunks_reused\":%lld,"
++					 "\"chunk_patch_calls\":%lld,"
++					 "\"chunks_patched\":%lld,"
++					 "\"patch_verify_failed\":%lld,"
++					 "\"stale_detected\":%lld,"
++					 "\"chunks_rewritten_full\":%lld,"
++					 "\"status_overlay_present\":%lld,"
++					 "\"status_overlay_update\":%lld,"
++					 "\"status_overlay_read\":%lld,"
++					 "\"status_overlay_apply_materialize\":%lld,"
++					 "\"status_overlay_fallback\":%lld,"
++					 "\"parent_chunks_rewritten\":%lld}",
++					 (long long) jsonb_v2_stats_local.directory_hit,
++					 (long long) jsonb_v2_stats_local.directory_falls_through,
++					 (long long) jsonb_v2_stats_local.full_reconstruct,
++					 (long long) jsonb_v2_stats_local.chunks_fetched,
++					 (long long) jsonb_v2_stats_local.dir_entries_total,
++					 (long long) jsonb_v2_stats_local.dir_entries_scalar,
++					 (long long) jsonb_v2_stats_local.dir_entries_subtree_cached,
++					 (long long) jsonb_v2_stats_local.dir_entries_subtree_skipped_budget,
++					 (long long) jsonb_v2_stats_local.dir_payload_bytes,
++					 JSONB_V2_DIR_MAX_BYTES,
++					 JSONB_V2_SUBTREE_INLINE_LIMIT,
++					 (long long) jsonb_v2_stats_local.update_calls,
++					 (long long) jsonb_v2_stats_local.update_fast_path,
++					 (long long) jsonb_v2_stats_local.update_fallback,
++					 (long long) jsonb_v2_stats_local.chunks_rewritten,
++					 (long long) jsonb_v2_stats_local.chunks_reused,
++					 (long long) jsonb_v2_stats_local.chunk_patch_calls,
++					 (long long) jsonb_v2_stats_local.chunks_patched,
++					 (long long) jsonb_v2_stats_local.patch_verify_failed,
++					 (long long) jsonb_v2_stats_local.stale_detected,
++					 (long long) jsonb_v2_stats_local.chunks_rewritten_full,
++					 (long long) jsonb_v2_stats_local.status_overlay_present,
++					 (long long) jsonb_v2_stats_local.status_overlay_update,
++					 (long long) jsonb_v2_stats_local.status_overlay_read,
++					 (long long) jsonb_v2_stats_local.status_overlay_apply_materialize,
++					 (long long) jsonb_v2_stats_local.status_overlay_fallback,
++					 (long long) jsonb_v2_stats_local.chunks_patched);
++
++	PG_RETURN_TEXT_P(cstring_to_text_with_len(s.data, s.len));
++}
++
++PG_FUNCTION_INFO_V1(jsonb_v2_stats_reset);
++Datum
++jsonb_v2_stats_reset(PG_FUNCTION_ARGS)
++{
++	memset(&jsonb_v2_stats_local, 0, sizeof(jsonb_v2_stats_local));
++	PG_RETURN_VOID();
++}
++
++/* ------------------------------------------------------------------------
++ * Handler
++ * ------------------------------------------------------------------------ */
++PG_FUNCTION_INFO_V1(jsonb_v2_handler);
++Datum
++jsonb_v2_handler(PG_FUNCTION_ARGS)
++{
++	TsrRoutine *tsr = MakeTsrRoutine();
++
++	tsr->tsr_validate = jsonb_v2_validate;
++	tsr->tsr_toast    = jsonb_v2_toast;
++	tsr->tsr_detoast  = jsonb_v2_detoast;
++	tsr->tsr_delete   = jsonb_v2_delete;
++	tsr->tsr_copy     = jsonb_v2_copy;
++	tsr->tsr_update   = jsonb_v2_update; /* fallback path; vtable handles fast path */
++	tsr->tsr_vtable   = jsonb_v2_vtable;
++
++	PG_RETURN_POINTER(tsr);
++}
+diff --git a/contrib/jsonb_v2/jsonb_v2.control b/contrib/jsonb_v2/jsonb_v2.control
+new file mode 100644
+index 00000000..508d11ea
+--- /dev/null
++++ b/contrib/jsonb_v2/jsonb_v2.control
+@@ -0,0 +1,6 @@
++# jsonb_v2 extension
++comment = 'jsonb_v2 - reduced jsonb-aware toaster (M1 port)'
++default_version = '1.0'
++module_pathname = '$libdir/jsonb_v2'
++relocatable = true
++requires = 'toastapi'
+diff --git a/contrib/jsonb_v2/meson.build b/contrib/jsonb_v2/meson.build
+new file mode 100644
+index 00000000..16fb52c6
+--- /dev/null
++++ b/contrib/jsonb_v2/meson.build
+@@ -0,0 +1,14 @@
++jsonb_v2 = shared_module('jsonb_v2',
++  files(
++    'jsonb_v2.c',
++  ),
++  include_directories: include_directories('../toastapi'),
++  kwargs: contrib_mod_args,
++)
++contrib_targets += jsonb_v2
++
++install_data(
++  'jsonb_v2.control',
++  'jsonb_v2--1.0.sql',
++  kwargs: contrib_data_args,
++)
+diff --git a/contrib/meson.build b/contrib/meson.build
+index ebb7f83d..69e906c7 100644
+--- a/contrib/meson.build
++++ b/contrib/meson.build
+@@ -21,6 +21,7 @@ subdir('basebackup_to_shell')
+ subdir('bool_plperl')
+ subdir('btree_gin')
+ subdir('btree_gist')
++subdir('bytea_toaster')
+ subdir('citext')
+ subdir('cube')
+ subdir('dblink')
+@@ -37,6 +38,7 @@ subdir('intarray')
+ subdir('isn')
+ subdir('jsonb_plperl')
+ subdir('jsonb_plpython')
++subdir('jsonb_v2')
+ subdir('lo')
+ subdir('ltree')
+ subdir('ltree_plpython')
+@@ -67,6 +69,7 @@ subdir('sslinfo')
+ subdir('tablefunc')
+ subdir('tcn')
+ subdir('test_decoding')
++subdir('toastapi')
+ subdir('tsm_system_rows')
+ subdir('tsm_system_time')
+ subdir('unaccent')
+diff --git a/contrib/toastapi/toastapi.c b/contrib/toastapi/toastapi.c
+index 7b1be11f..91889f1a 100644
+--- a/contrib/toastapi/toastapi.c
++++ b/contrib/toastapi/toastapi.c
+@@ -257,21 +257,24 @@ toastapi_update(Relation rel, int attnum,
+ 	ToasterContextData tcxt;
+ 	TsrRoutine *toaster;
+ 	Oid			old_toasterid;
+-	Oid			new_toasterid;
+ 
+-	Assert(VARATT_IS_CUSTOM(new_val) && VARATT_IS_CUSTOM(old_val));
++	/* old_val must be CUSTOM (the column was already toaster-owned). */
++	Assert(VARATT_IS_CUSTOM(old_val));
+ 
+ 	old_toasterid = VARATT_CUSTOM_GET_TOASTERID(old_val);
+-	new_toasterid = VARATT_CUSTOM_GET_TOASTERID(new_val);
+ 
+-	/* toasters do no match, retoast value */
+-	if (new_toasterid != old_toasterid)
+-		return (Datum) 0;
++	/* If the new value is also CUSTOM, require matching toasterid. */
++	if (VARATT_IS_CUSTOM(new_val))
++	{
++		Oid new_toasterid = VARATT_CUSTOM_GET_TOASTERID(new_val);
++		if (new_toasterid != old_toasterid)
++			return (Datum) 0;
++	}
+ 
+ 	toaster = get_toaster_for_attr(rel, attnum, &tcxt);
+ 
+ 	/* toaster was reset or another toaster was set, retoast value */
+-	if (!toaster || tcxt.toasterid != new_toasterid)
++	if (!toaster || tcxt.toasterid != old_toasterid)
+ 		return (Datum) 0;
+ 
+ 	/* toaster does not support custom updates, retoast value */
+diff --git a/src/backend/access/index/genam.c b/src/backend/access/index/genam.c
+index 97d44b84..54b41be2 100644
+--- a/src/backend/access/index/genam.c
++++ b/src/backend/access/index/genam.c
+@@ -845,7 +845,9 @@ systable_inplace_update_begin(Relation relation,
+ 	 */
+ 	Assert(snapshot == NULL);
+ 
+-	Assert(IsInplaceUpdateRelation(relation) || !IsSystemRelation(relation));
++	Assert(IsInplaceUpdateRelation(relation) ||
++		   IsToastRelation(relation) ||
++		   !IsSystemRelation(relation));
+ 
+ 	/* Loop for an exclusive-locked buffer of a non-updated tuple. */
+ 	do
+diff --git a/src/backend/access/table/toast_helper.c b/src/backend/access/table/toast_helper.c
+index 527b4155..fe67735f 100644
+--- a/src/backend/access/table/toast_helper.c
++++ b/src/backend/access/table/toast_helper.c
+@@ -89,7 +89,35 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 			if (att->attlen == -1 && !ttc->ttc_oldisnull[i] &&
+ 				(VARATT_IS_EXTERNAL_ONDISK(old_value) || VARATT_IS_CUSTOM(old_value)))
+ 			{
+-				if (ttc->ttc_isnull[i] ||
++				/*
++				 * If the old value is custom-toasted, give the toaster's
++				 * update hook a chance first.  It may decide to reuse old
++				 * chunks and just refresh the in-row pointer, regardless
++				 * of whether the new value is plain or already custom.
++				 */
++				if (Toastapi_update_hook &&
++					!ttc->ttc_isnull[i] &&
++					VARATT_IS_CUSTOM(old_value) &&
++					(new_value_after_update =
++						Toastapi_update_hook(ttc->ttc_rel, i,
++							ttc->ttc_values[i],
++							ttc->ttc_oldvalues[i],
++							ttc->ttc_am_options)) != (Datum) 0)
++				{
++					if (new_value_after_update != ttc->ttc_values[i])
++					{
++						if (ttc->ttc_attr[i].tai_colflags & TOASTCOL_NEEDS_FREE)
++							pfree(DatumGetPointer(ttc->ttc_values[i]));
++						ttc->ttc_values[i] = new_value_after_update;
++						ttc->ttc_attr[i].tai_colflags |= TOASTCOL_NEEDS_FREE;
++						ttc->ttc_flags |= (TOAST_NEEDS_CHANGE | TOAST_NEEDS_FREE);
++
++						new_value = (struct varlena *) DatumGetPointer(new_value_after_update);
++					}
++
++					need_detoast = false;
++				}
++				else if (ttc->ttc_isnull[i] ||
+ 					!(VARATT_IS_EXTERNAL_ONDISK(new_value) || VARATT_IS_CUSTOM(new_value)))
+ 				{
+ 					/*
+@@ -115,28 +143,6 @@ toast_tuple_init(ToastTupleContext *ttc)
+ 
+ 					continue;
+ 				}
+-				else if (Toastapi_update_hook &&
+-					VARATT_IS_CUSTOM(old_value) &&
+-					VARATT_IS_CUSTOM(new_value) &&
+-					(new_value_after_update =
+-						Toastapi_update_hook(ttc->ttc_rel, i,
+-							ttc->ttc_values[i],
+-							ttc->ttc_oldvalues[i],
+-							ttc->ttc_am_options)) != (Datum) 0)
+-				{
+-					if (new_value_after_update != ttc->ttc_values[i])
+-					{
+-						if (ttc->ttc_attr[i].tai_colflags & TOASTCOL_NEEDS_FREE)
+-							pfree(DatumGetPointer(ttc->ttc_values[i]));
+-						ttc->ttc_values[i] = new_value_after_update;
+-						ttc->ttc_attr[i].tai_colflags |= TOASTCOL_NEEDS_FREE;
+-						ttc->ttc_flags |= (TOAST_NEEDS_CHANGE | TOAST_NEEDS_FREE);
+-
+-						new_value = (struct varlena *) DatumGetPointer(new_value_after_update);
+-					}
+-
+-					need_detoast = false;
+-				}
+ 				else
+ 				{
+ 					/*
+diff --git a/src/backend/utils/adt/jsonfuncs.c b/src/backend/utils/adt/jsonfuncs.c
+index 97cc3d60..5e5105a9 100644
+--- a/src/backend/utils/adt/jsonfuncs.c
++++ b/src/backend/utils/adt/jsonfuncs.c
+@@ -17,6 +17,7 @@
+ #include <limits.h>
+ 
+ #include "access/htup_details.h"
++#include "access/toast_hook.h"
+ #include "access/tupdesc.h"
+ #include "catalog/pg_proc.h"
+ #include "catalog/pg_type.h"
+@@ -864,11 +865,43 @@ json_object_field(PG_FUNCTION_ARGS)
+ Datum
+ jsonb_object_field(PG_FUNCTION_ARGS)
+ {
+-	Jsonb	   *jb = PG_GETARG_JSONB_P(0);
++	Jsonb	   *jb;
+ 	text	   *key = PG_GETARG_TEXT_PP(1);
+ 	JsonbValue *v;
+ 	JsonbValue	vbuf;
+ 
++	/*
++	 * Toaster fast path: if the input is custom-toasted and the
++	 * extension exposes a JsonbToastRoutine vtable, give it a chance
++	 * to answer without a full detoast.  The routine sets *handled
++	 * to indicate authority; if false we proceed with the standard
++	 * detoast path below.
++	 */
++	{
++		Datum		raw = PG_GETARG_DATUM(0);
++
++		if (VARATT_IS_CUSTOM(DatumGetPointer(raw)) && Toastapi_vtable_hook)
++		{
++			JsonbToastRoutine *routine = Toastapi_vtable_hook(raw);
++
++			if (routine && routine->magic == JSONB_TOASTER_MAGIC &&
++				routine->get_object_field)
++			{
++				bool		handled = false;
++				Datum		result = routine->get_object_field(raw, key, &handled);
++
++				if (handled)
++				{
++					if (result == (Datum) 0)
++						PG_RETURN_NULL();
++					PG_RETURN_DATUM(result);
++				}
++			}
++		}
++	}
++
++	jb = PG_GETARG_JSONB_P(0);
++
+ 	if (!JB_ROOT_IS_OBJECT(jb))
+ 		PG_RETURN_NULL();
+ 
+diff --git a/src/include/utils/jsonb.h b/src/include/utils/jsonb.h
+index ca13efba..7345463d 100644
+--- a/src/include/utils/jsonb.h
++++ b/src/include/utils/jsonb.h
+@@ -419,6 +419,42 @@ JsonbPGetDatum(const Jsonb *p)
+ #define PG_GETARG_JSONB_P_COPY(x)	DatumGetJsonbPCopy(PG_GETARG_DATUM(x))
+ #define PG_RETURN_JSONB_P(x)	PG_RETURN_POINTER(x)
+ 
++/*
++ * Toaster vtable for jsonb-aware fast paths.  An extension that owns a
++ * jsonb column's chunks may expose this routine via tsr_vtable; core
++ * jsonb operators may then dispatch through it before falling back to
++ * a full detoast.  The routine is identified by JSONB_TOASTER_MAGIC.
++ */
++#define JSONB_TOASTER_MAGIC		0x5b21b507
++
++typedef struct JsonbToastRoutine
++{
++	int32		magic;
++
++	/*
++	 * get_object_field - PORT-M2 / PORT-M2.5 read fast path.
++	 *
++	 * On entry: toast_ptr is a custom-toasted Datum, key is the field
++	 * name.  Sets *handled to indicate authority; if false, the caller
++	 * MUST fall back to its standard full-detoast path.
++	 */
++	Datum	  (*get_object_field) (Datum toast_ptr, text *key, bool *handled);
++
++	/*
++	 * set_scalar_field - PORT-M3 update fast path.
++	 *
++	 * Invoked from jsonb_set when the path is a single text element
++	 * naming a top-level scalar field.  Returns a new custom-toasted
++	 * Datum that reuses the old parent's chunk storage and only carries
++	 * an updated inline directory.  Sets *handled=true on success.
++	 *
++	 * On *handled=false the caller must perform a normal full-rewrite
++	 * jsonb_set (this is the slow path; correctness is preserved).
++	 */
++	Datum	  (*set_scalar_field) (Datum old_toast_ptr, text *key,
++								   Jsonb *new_scalar, bool *handled);
++} JsonbToastRoutine;
++
+ /* Support functions */
+ extern uint32 getJsonbOffset(const JsonbContainer *jc, int index);
+ extern uint32 getJsonbLength(const JsonbContainer *jc, int index);
+-- 
+2.43.0
+

@@ -1,0 +1,732 @@
+From fda6461be1c914d445c427ea57d4edc186f71443 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Tue, 25 Jan 2022 23:57:09 +0300
+Subject: [PATCH 045/127] Refactor jsonb.h, remove redefines
+
+---
+ src/backend/utils/adt/json_generic.c |   2 +-
+ src/backend/utils/adt/jsonb.c        |   1 -
+ src/backend/utils/adt/jsonb_gin.c    |   1 -
+ src/backend/utils/adt/jsonb_op.c     |   1 -
+ src/backend/utils/adt/jsonb_util.c   |  66 ++++++------
+ src/backend/utils/adt/jsonbsubs.c    |   1 -
+ src/backend/utils/adt/jsonfuncs.c    |   2 -
+ src/include/utils/json_generic.h     |  11 +-
+ src/include/utils/jsonb.h            | 140 +-----------------------
+ src/include/utils/jsonb_internals.h  | 156 +++++++++++++++++++++++++++
+ src/include/utils/jsonfuncs.h        |   1 -
+ src/include/utils/jsonpath.h         |   1 -
+ 12 files changed, 196 insertions(+), 187 deletions(-)
+ create mode 100644 src/include/utils/jsonb_internals.h
+
+diff --git a/src/backend/utils/adt/json_generic.c b/src/backend/utils/adt/json_generic.c
+index 9f4123e6d6..1f0c189cf3 100644
+--- a/src/backend/utils/adt/json_generic.c
++++ b/src/backend/utils/adt/json_generic.c
+@@ -12,7 +12,7 @@
+ 
+ #include "miscadmin.h"
+ #include "utils/builtins.h"
+-#include "utils/json_generic.h"
++#include "utils/jsonb.h"
+ #include "utils/memutils.h"
+ 
+ static Json *JsonExpand(Json *tmp, Datum value, bool freeValue,
+diff --git a/src/backend/utils/adt/jsonb.c b/src/backend/utils/adt/jsonb.c
+index e499fbdbb8..07e82126d1 100644
+--- a/src/backend/utils/adt/jsonb.c
++++ b/src/backend/utils/adt/jsonb.c
+@@ -25,7 +25,6 @@
+ #include "utils/datetime.h"
+ #include "utils/json.h"
+ #include "utils/jsonb.h"
+-#include "utils/json_generic.h"
+ #include "utils/jsonfuncs.h"
+ #include "utils/lsyscache.h"
+ #include "utils/syscache.h"
+diff --git a/src/backend/utils/adt/jsonb_gin.c b/src/backend/utils/adt/jsonb_gin.c
+index f644c08c8b..c5325acde4 100644
+--- a/src/backend/utils/adt/jsonb_gin.c
++++ b/src/backend/utils/adt/jsonb_gin.c
+@@ -68,7 +68,6 @@
+ #include "utils/builtins.h"
+ #include "utils/jsonb.h"
+ #include "utils/jsonpath.h"
+-#include "utils/json_generic.h"
+ #include "utils/varlena.h"
+ 
+ typedef struct PathHashStack
+diff --git a/src/backend/utils/adt/jsonb_op.c b/src/backend/utils/adt/jsonb_op.c
+index 9d1d6b0a54..d05bd6c9c0 100644
+--- a/src/backend/utils/adt/jsonb_op.c
++++ b/src/backend/utils/adt/jsonb_op.c
+@@ -17,7 +17,6 @@
+ #include "miscadmin.h"
+ #include "utils/builtins.h"
+ #include "utils/jsonb.h"
+-#include "utils/json_generic.h"
+ 
+ Datum
+ jsonb_exists(PG_FUNCTION_ARGS)
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 34a86aa9ee..0314759707 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -13,8 +13,6 @@
+  */
+ #include "postgres.h"
+ 
+-#define JSONB_UTIL_C
+-
+ #include "catalog/pg_collation.h"
+ #include "catalog/pg_type.h"
+ #include "common/hashfn.h"
+@@ -25,7 +23,7 @@
+ #include "utils/datetime.h"
+ #include "utils/json.h"
+ #include "utils/jsonb.h"
+-#include "utils/json_generic.h"
++#include "utils/jsonb_internals.h"
+ #include "utils/memutils.h"
+ #include "utils/varlena.h"
+ 
+@@ -33,13 +31,13 @@
+  * Maximum number of elements in an array (or key/value pairs in an object).
+  * This is limited by two things: the size of the JEntry array must fit
+  * in MaxAllocSize, and the number of elements (or pairs) must fit in the bits
+- * reserved for that in the JsonbContainer.header field.
++ * reserved for that in the JsonbContainerHeader.header field.
+  *
+  * (The total size of an array's or object's elements is also limited by
+  * JENTRY_OFFLENMASK, but we're not concerned about that here.)
+  */
+-#define JSONB_MAX_ELEMS (Min(MaxAllocSize / sizeof(JsonbValue), JB_CMASK))
+-#define JSONB_MAX_PAIRS (Min(MaxAllocSize / sizeof(JsonbPair), JB_CMASK))
++#define JSONB_MAX_ELEMS (Min(MaxAllocSize / sizeof(JsonbValue), JBC_CMASK))
++#define JSONB_MAX_PAIRS (Min(MaxAllocSize / sizeof(JsonbPair), JBC_CMASK))
+ 
+ /* Conversion state used when parsing Jsonb from text, or for type coercion */
+ struct JsonbParseState
+@@ -56,7 +54,7 @@ typedef struct jsonbIterator
+ 	JsonIterator	ji;
+ 
+ 	/* Container being iterated */
+-	const JsonbContainer *container;
++	const JsonbContainerHeader *container;
+ 
+ 	uint32		nElems;			/* Number of elements in children array (will
+ 								 * be nPairs for objects) */
+@@ -82,7 +80,7 @@ typedef struct jsonbIterator
+ 	JsonbIterState state;
+ } jsonbIterator;
+ 
+-static void fillJsonbValue(const JsonbContainer *container, int index,
++static void fillJsonbValue(const JsonbContainerHeader *container, int index,
+ 						   char *base_addr, uint32 offset,
+ 						   JsonbValue *result);
+ static int	compareJsonbScalarValue(const JsonbValue *a, const JsonbValue *b);
+@@ -107,7 +105,7 @@ static void uniqueifyJsonbObject(JsonbValue *object, bool unique_keys,
+ static JsonbValue *pushSingleScalarJsonbValue(JsonbParseState **pstate,
+ 											  const JsonbValue *jbval,
+ 											  bool unpackBinary);
+-static void jsonbInitContainer(JsonContainerData *jc, JsonbContainer *jbc, int len);
++static void jsonbInitContainer(JsonContainerData *jc, JsonbContainerHeader *jbc, int len);
+ 
+ JsonValue *
+ JsonValueUnpackBinary(const JsonValue *jbv)
+@@ -183,7 +181,7 @@ JsonValueFlatten(const JsonValue *val, JsonValueEncoder encoder,
+  * by index within the container's JEntry array.
+  */
+ static uint32
+-getJsonbOffset(const JsonbContainer *jc, int index)
++getJsonbOffset(const JsonbContainerHeader *jc, int index)
+ {
+ 	uint32		offset = 0;
+ 	int			i;
+@@ -208,7 +206,7 @@ getJsonbOffset(const JsonbContainer *jc, int index)
+  * The node is identified by index within the container's JEntry array.
+  */
+ static uint32
+-getJsonbLength(const JsonbContainer *jc, int index)
++getJsonbLength(const JsonbContainerHeader *jc, int index)
+ {
+ 	uint32		off;
+ 	uint32		len;
+@@ -379,7 +377,7 @@ compareJsonbContainers(JsonContainer *a, JsonContainer *b)
+ 
+ typedef struct JsonbArrayIterator
+ {
+-	const JsonbContainer *container;
++	const JsonbContainerHeader *container;
+ 	char			   *base_addr;
+ 	int					index;
+ 	int					count;
+@@ -387,11 +385,11 @@ typedef struct JsonbArrayIterator
+ } JsonbArrayIterator;
+ 
+ static void
+-JsonbArrayIteratorInit(JsonbArrayIterator *it, const JsonbContainer *container)
++JsonbArrayIteratorInit(JsonbArrayIterator *it, const JsonbContainerHeader *container)
+ {
+ 	it->container = container;
+ 	it->index = 0;
+-	it->count = (container->header & JB_CMASK);
++	it->count = (container->header & JBC_CMASK);
+ 	it->offset = 0;
+ 	it->base_addr = (char *) (container->children + it->count);
+ }
+@@ -431,7 +429,7 @@ JsonbArrayIteratorGetIth(JsonbArrayIterator *it, uint32 i)
+ static JsonbValue *
+ jsonbFindValueInArray(JsonContainer *jsc, const JsonbValue *key)
+ {
+-	const JsonbContainer *container = jsc->data;
++	const JsonbContainerHeader *container = jsc->data;
+ 	JsonbArrayIterator	it;
+ 	JsonbValue		   *result = palloc(sizeof(JsonbValue));
+ 
+@@ -510,7 +508,7 @@ static JsonbValue *
+ jsonbFindKeyInObject(JsonContainer *jsc, const char *keyVal, int keyLen,
+ 					 JsonValue *res)
+ {
+-	const JsonbContainer *container = jsc->data;
++	const JsonbContainerHeader *container = jsc->data;
+ 	const JEntry *children = container->children;
+ 	int			count = JsonContainerSize(jsc);
+ 	char	   *baseAddr;
+@@ -603,7 +601,7 @@ jsonbGetArrayElement(JsonContainer *jsc, uint32 i)
+  * expanded.
+  */
+ static void
+-fillJsonbValue(const JsonbContainer *container, int index,
++fillJsonbValue(const JsonbContainerHeader *container, int index,
+ 			   char *base_addr, uint32 offset,
+ 			   JsonbValue *result)
+ {
+@@ -642,7 +640,7 @@ fillJsonbValue(const JsonbContainer *container, int index,
+ 		result->val.binary.data = JsonContainerAlloc();
+ 		jsonbInitContainer((JsonContainerData *) result->val.binary.data,
+ 				/* Remove alignment padding from data pointer and length */
+-						   (JsonbContainer *)(base_addr + INTALIGN(offset)),
++						   (JsonbContainerHeader *)(base_addr + INTALIGN(offset)),
+ 						   getJsonbLength(container, index) -
+ 								(INTALIGN(offset) - offset));
+ 	}
+@@ -1193,7 +1191,7 @@ iteratorFromContainer(JsonContainer *container, jsonbIterator *parent)
+ }
+ 
+ /*
+- * Given a JsonbContainer, expand to jsonbIterator to iterate over items
++ * Given a JsonContainer, expand to jsonbIterator to iterate over items
+  * fully expanded to in-memory representation for manipulation.
+  *
+  * See jsonbIteratorNext() for notes on memory management.
+@@ -1201,7 +1199,7 @@ iteratorFromContainer(JsonContainer *container, jsonbIterator *parent)
+ static JsonIterator *
+ jsonbIteratorInit(JsonContainer *cont)
+ {
+-	const JsonbContainer *container = cont->data;
++	const JsonbContainerHeader *container = cont->data;
+ 	jsonbIterator *it;
+ 
+ 	it = palloc0(sizeof(jsonbIterator));
+@@ -1209,24 +1207,24 @@ jsonbIteratorInit(JsonContainer *cont)
+ 	it->ji.parent = NULL;
+ 	it->ji.next = jsonbIteratorNext;
+ 	it->container = container;
+-	it->nElems = container->header & JB_CMASK;
++	it->nElems = container->header & JBC_CMASK;
+ 
+ 	/* Array starts just after header */
+ 	it->children = container->children;
+ 
+-	switch (container->header & (JB_FARRAY | JB_FOBJECT))
++	switch (container->header & (JBC_FARRAY | JBC_FOBJECT))
+ 	{
+-		case JB_FARRAY:
++		case JBC_FARRAY:
+ 			it->dataProper =
+ 				(char *) it->children + it->nElems * sizeof(JEntry);
+-			it->isScalar = (container->header & JB_FSCALAR) != 0;
++			it->isScalar = (container->header & JBC_FSCALAR) != 0;
+ 			/* This is either a "raw scalar", or an array */
+ 			Assert(!it->isScalar || it->nElems == 1);
+ 
+ 			it->state = JBI_ARRAY_START;
+ 			break;
+ 
+-		case JB_FOBJECT:
++		case JBC_FOBJECT:
+ 			it->dataProper =
+ 				(char *) it->children + it->nElems * sizeof(JEntry) * 2;
+ 			it->state = JBI_OBJECT_START;
+@@ -1816,12 +1814,12 @@ convertJsonbArray(StringInfo buffer, JEntry *pheader, const JsonbValue *val, int
+ 	 * Construct the header Jentry and store it in the beginning of the
+ 	 * variable-length payload.
+ 	 */
+-	header = nElems | JB_FARRAY;
++	header = nElems | JBC_FARRAY;
+ 	if (val->val.array.rawScalar)
+ 	{
+ 		Assert(nElems == 1);
+ 		Assert(level == 0);
+-		header |= JB_FSCALAR;
++		header |= JBC_FSCALAR;
+ 	}
+ 
+ 	appendToBuffer(buffer, (char *) &header, sizeof(uint32));
+@@ -1902,7 +1900,7 @@ convertJsonbObject(StringInfo buffer, JEntry *pheader, const JsonbValue *val, in
+ 	 * Construct the header Jentry and store it in the beginning of the
+ 	 * variable-length payload.
+ 	 */
+-	header = nPairs | JB_FOBJECT;
++	header = nPairs | JBC_FOBJECT;
+ 	appendToBuffer(buffer, (char *) &header, sizeof(uint32));
+ 
+ 	/* Reserve space for the JEntries of the keys and values. */
+@@ -2205,21 +2203,21 @@ uniqueifyJsonbObject(JsonbValue *object, bool unique_keys, bool skip_nulls)
+ 
+ 
+ static void
+-jsonbInitContainer(JsonContainerData *jc, JsonbContainer *jbc, int len)
++jsonbInitContainer(JsonContainerData *jc, JsonbContainerHeader *jbc, int len)
+ {
+ 	jc->ops = &jsonbContainerOps;
+ 	jc->data = jbc;
+ 	jc->len = len;
+-	jc->size = jbc->header & JB_CMASK;
+-	jc->type = jbc->header & JB_FOBJECT ? jbvObject :
+-			   jbc->header & JB_FSCALAR ? jbvArray | jbvScalar :
+-										  jbvArray;
++	jc->size = jbc->header & JBC_CMASK;
++	jc->type = jbc->header & JBC_FOBJECT ? jbvObject :
++			   jbc->header & JBC_FSCALAR ? jbvArray | jbvScalar :
++										   jbvArray;
+ }
+ 
+ static void
+ jsonbInit(JsonContainerData *jc, Datum value)
+ {
+-	Jsonb  *jb = (Jsonb *) DatumGetPointer(value);
++	JsonbDatum *jb = (JsonbDatum *) DatumGetPointer(value);
+ 	jsonbInitContainer(jc, &jb->root, VARSIZE_ANY_EXHDR(jb));
+ }
+ 
+diff --git a/src/backend/utils/adt/jsonbsubs.c b/src/backend/utils/adt/jsonbsubs.c
+index d3200154fd..55dfa5b601 100644
+--- a/src/backend/utils/adt/jsonbsubs.c
++++ b/src/backend/utils/adt/jsonbsubs.c
+@@ -21,7 +21,6 @@
+ #include "parser/parse_coerce.h"
+ #include "parser/parse_expr.h"
+ #include "utils/jsonb.h"
+-#include "utils/json_generic.h"
+ #include "utils/jsonfuncs.h"
+ #include "utils/builtins.h"
+ #include "utils/lsyscache.h"
+diff --git a/src/backend/utils/adt/jsonfuncs.c b/src/backend/utils/adt/jsonfuncs.c
+index 74f7553be5..d88f3106e2 100644
+--- a/src/backend/utils/adt/jsonfuncs.c
++++ b/src/backend/utils/adt/jsonfuncs.c
+@@ -31,7 +31,6 @@
+ #include "utils/hsearch.h"
+ #include "utils/json.h"
+ #include "utils/jsonb.h"
+-#include "utils/json_generic.h"
+ #include "utils/jsonfuncs.h"
+ #include "utils/lsyscache.h"
+ #include "utils/memutils.h"
+@@ -3171,7 +3170,6 @@ json_populate_type(Datum json_val, Oid json_type, Oid typid, int32 typmod,
+ 		/* fill binary jsonb value pointing to jb */
+ 		jbv.type = jbvBinary;
+ 		jbv.val.binary.data = &jsonb->root;
+-		jbv.val.binary.len = VARSIZE(jsonb) - VARHDRSZ;
+ 	}
+ 
+ 	if (!*cache)
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index 6b8afa920b..2539291e60 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -13,8 +13,6 @@
+ #ifndef UTILS_JSON_GENERIC_H
+ #define UTILS_JSON_GENERIC_H
+ 
+-#define JSON_GENERIC
+-
+ #include "postgres.h"
+ #include "lib/stringinfo.h"
+ #include "utils/jsonb.h"
+@@ -79,6 +77,10 @@ typedef struct Json
+ 	bool		is_json;		/* json or jsonb */
+ } Json;
+ 
++typedef Json Jsonb;
++typedef JsonContainer JsonbContainer;
++
++
+ #define JsonIsTemporary(json)		((json)->obj.isTemporary)
+ 
+ #define JsonFlattenToJsonbDatum(json) \
+@@ -117,11 +119,6 @@ typedef struct Json
+ 
+ #define JsonbValueToJsonb JsonValueToJson
+ 
+-#ifndef JSONB_UTIL_C
+-#define Jsonb Json
+-#define JsonbContainer JsonContainer
+-#endif
+-
+ #define JB_ROOT_COUNT(json)		JsonContainerSize(JsonRoot(json))
+ #define JB_ROOT_IS_SCALAR(json)	JsonContainerIsScalar(JsonRoot(json))
+ #define JB_ROOT_IS_OBJECT(json)	JsonContainerIsObject(JsonRoot(json))
+diff --git a/src/include/utils/jsonb.h b/src/include/utils/jsonb.h
+index d8afa92a35..77291d32c3 100644
+--- a/src/include/utils/jsonb.h
++++ b/src/include/utils/jsonb.h
+@@ -71,147 +71,11 @@ typedef enum
+ typedef struct JsonbPair JsonbPair;
+ typedef struct JsonbValue JsonbValue;
+ 
+-/*
+- * Jsonbs are varlena objects, so must meet the varlena convention that the
+- * first int32 of the object contains the total object size in bytes.  Be sure
+- * to use VARSIZE() and SET_VARSIZE() to access it, though!
+- *
+- * Jsonb is the on-disk representation, in contrast to the in-memory JsonbValue
+- * representation.  Often, JsonbValues are just shims through which a Jsonb
+- * buffer is accessed, but they can also be deep copied and passed around.
+- *
+- * Jsonb is a tree structure. Each node in the tree consists of a JEntry
+- * header and a variable-length content (possibly of zero size).  The JEntry
+- * header indicates what kind of a node it is, e.g. a string or an array,
+- * and provides the length of its variable-length portion.
+- *
+- * The JEntry and the content of a node are not stored physically together.
+- * Instead, the container array or object has an array that holds the JEntrys
+- * of all the child nodes, followed by their variable-length portions.
+- *
+- * The root node is an exception; it has no parent array or object that could
+- * hold its JEntry. Hence, no JEntry header is stored for the root node.  It
+- * is implicitly known that the root node must be an array or an object,
+- * so we can get away without the type indicator as long as we can distinguish
+- * the two.  For that purpose, both an array and an object begin with a uint32
+- * header field, which contains an JB_FOBJECT or JB_FARRAY flag.  When a naked
+- * scalar value needs to be stored as a Jsonb value, what we actually store is
+- * an array with one element, with the flags in the array's header field set
+- * to JB_FSCALAR | JB_FARRAY.
+- *
+- * Overall, the Jsonb struct requires 4-bytes alignment. Within the struct,
+- * the variable-length portion of some node types is aligned to a 4-byte
+- * boundary, while others are not. When alignment is needed, the padding is
+- * in the beginning of the node that requires it. For example, if a numeric
+- * node is stored after a string node, so that the numeric node begins at
+- * offset 3, the variable-length portion of the numeric node will begin with
+- * one padding byte so that the actual numeric data is 4-byte aligned.
+- */
+-
+-/*
+- * JEntry format.
+- *
+- * The least significant 28 bits store either the data length of the entry,
+- * or its end+1 offset from the start of the variable-length portion of the
+- * containing object.  The next three bits store the type of the entry, and
+- * the high-order bit tells whether the least significant bits store a length
+- * or an offset.
+- *
+- * The reason for the offset-or-length complication is to compromise between
+- * access speed and data compressibility.  In the initial design each JEntry
+- * always stored an offset, but this resulted in JEntry arrays with horrible
+- * compressibility properties, so that TOAST compression of a JSONB did not
+- * work well.  Storing only lengths would greatly improve compressibility,
+- * but it makes random access into large arrays expensive (O(N) not O(1)).
+- * So what we do is store an offset in every JB_OFFSET_STRIDE'th JEntry and
+- * a length in the rest.  This results in reasonably compressible data (as
+- * long as the stride isn't too small).  We may have to examine as many as
+- * JB_OFFSET_STRIDE JEntrys in order to find out the offset or length of any
+- * given item, but that's still O(1) no matter how large the container is.
+- *
+- * We could avoid eating a flag bit for this purpose if we were to store
+- * the stride in the container header, or if we were willing to treat the
+- * stride as an unchangeable constant.  Neither of those options is very
+- * attractive though.
+- */
+-typedef uint32 JEntry;
+-
+-#ifdef JSONB_UTIL_C
+-#define JENTRY_OFFLENMASK		0x0FFFFFFF
+-#define JENTRY_TYPEMASK			0x70000000
+-#define JENTRY_HAS_OFF			0x80000000
+-
+-/* values stored in the type bits */
+-#define JENTRY_ISSTRING			0x00000000
+-#define JENTRY_ISNUMERIC		0x10000000
+-#define JENTRY_ISBOOL_FALSE		0x20000000
+-#define JENTRY_ISBOOL_TRUE		0x30000000
+-#define JENTRY_ISNULL			0x40000000
+-#define JENTRY_ISCONTAINER		0x50000000	/* array or object */
+-
+-/* Access macros.  Note possible multiple evaluations */
+-#define JBE_OFFLENFLD(je_)		((je_) & JENTRY_OFFLENMASK)
+-#define JBE_HAS_OFF(je_)		(((je_) & JENTRY_HAS_OFF) != 0)
+-#define JBE_ISSTRING(je_)		(((je_) & JENTRY_TYPEMASK) == JENTRY_ISSTRING)
+-#define JBE_ISNUMERIC(je_)		(((je_) & JENTRY_TYPEMASK) == JENTRY_ISNUMERIC)
+-#define JBE_ISCONTAINER(je_)	(((je_) & JENTRY_TYPEMASK) == JENTRY_ISCONTAINER)
+-#define JBE_ISNULL(je_)			(((je_) & JENTRY_TYPEMASK) == JENTRY_ISNULL)
+-#define JBE_ISBOOL_TRUE(je_)	(((je_) & JENTRY_TYPEMASK) == JENTRY_ISBOOL_TRUE)
+-#define JBE_ISBOOL_FALSE(je_)	(((je_) & JENTRY_TYPEMASK) == JENTRY_ISBOOL_FALSE)
+-#define JBE_ISBOOL(je_)			(JBE_ISBOOL_TRUE(je_) || JBE_ISBOOL_FALSE(je_))
+-
+-/* Macro for advancing an offset variable to the next JEntry */
+-#define JBE_ADVANCE_OFFSET(offset, je) \
+-	do { \
+-		JEntry	je_ = (je); \
+-		if (JBE_HAS_OFF(je_)) \
+-			(offset) = JBE_OFFLENFLD(je_); \
+-		else \
+-			(offset) += JBE_OFFLENFLD(je_); \
+-	} while(0)
+-
+-/*
+- * We store an offset, not a length, every JB_OFFSET_STRIDE children.
+- * Caution: this macro should only be referenced when creating a JSONB
+- * value.  When examining an existing value, pay attention to the HAS_OFF
+- * bits instead.  This allows changes in the offset-placement heuristic
+- * without breaking on-disk compatibility.
+- */
+-#define JB_OFFSET_STRIDE		32
+-#endif
+-
+-/*
+- * A jsonb array or object node, within a Jsonb Datum.
+- *
+- * An array has one child for each element, stored in array order.
+- *
+- * An object has two children for each key/value pair.  The keys all appear
+- * first, in key sort order; then the values appear, in an order matching the
+- * key order.  This arrangement keeps the keys compact in memory, making a
+- * search for a particular key more cache-friendly.
+- */
+-typedef struct JsonbContainer
+-{
+-	uint32		header;			/* number of elements or key/value pairs, and
+-								 * flags */
+-	JEntry		children[FLEXIBLE_ARRAY_MEMBER];
+-
+-	/* the data for each child node follows. */
+-} JsonbContainer;
+-
+-/* flags for the header-field in JsonbContainer */
+-#define JB_CMASK				0x0FFFFFFF	/* mask for count field */
++/* flags for findJsonbValueFromContainer() */
+ #define JB_FSCALAR				0x10000000	/* flag bits */
+ #define JB_FOBJECT				0x20000000
+ #define JB_FARRAY				0x40000000
+ 
+-/* The top-level on-disk format for a jsonb datum. */
+-typedef struct
+-{
+-	int32		vl_len_;		/* varlena header (do not touch directly!) */
+-	JsonbContainer root;
+-} Jsonb;
+-
+ typedef enum jbvType
+ {
+ 	/* Scalar types */
+@@ -340,6 +204,8 @@ typedef enum					/* type categories for datum_to_jsonb */
+ 	JSONBTYPE_OTHER				/* all else */
+ } JsonbTypeCategory;
+ 
++#include "utils/json_generic.h"
++
+ /* Support functions */
+ extern int	compareJsonbContainers(JsonbContainer *a, JsonbContainer *b);
+ extern JsonbValue *findJsonbValueFromContainer(const JsonbContainer *sheader,
+diff --git a/src/include/utils/jsonb_internals.h b/src/include/utils/jsonb_internals.h
+new file mode 100644
+index 0000000000..fd661a59d1
+--- /dev/null
++++ b/src/include/utils/jsonb_internals.h
+@@ -0,0 +1,156 @@
++/*-------------------------------------------------------------------------
++ *
++ * jsonb_internals.h
++ *	  Internal structure of jsonb data type.
++ *
++ * Copyright (c) 1996-2022, PostgreSQL Global Development Group
++ *
++ * src/include/utils/jsonb_internals.h
++ *
++ *-------------------------------------------------------------------------
++ */
++#ifndef __JSONB_INTERNALS_H__
++#define __JSONB_INTERNALS_H__
++
++#include "postgres.h"
++
++/*
++ * Jsonbs are varlena objects, so must meet the varlena convention that the
++ * first int32 of the object contains the total object size in bytes.  Be sure
++ * to use VARSIZE() and SET_VARSIZE() to access it, though!
++ *
++ * Jsonb is the on-disk representation, in contrast to the in-memory JsonbValue
++ * representation.  Often, JsonbValues are just shims through which a Jsonb
++ * buffer is accessed, but they can also be deep copied and passed around.
++ *
++ * Jsonb is a tree structure. Each node in the tree consists of a JEntry
++ * header and a variable-length content (possibly of zero size).  The JEntry
++ * header indicates what kind of a node it is, e.g. a string or an array,
++ * and provides the length of its variable-length portion.
++ *
++ * The JEntry and the content of a node are not stored physically together.
++ * Instead, the container array or object has an array that holds the JEntrys
++ * of all the child nodes, followed by their variable-length portions.
++ *
++ * The root node is an exception; it has no parent array or object that could
++ * hold its JEntry. Hence, no JEntry header is stored for the root node.  It
++ * is implicitly known that the root node must be an array or an object,
++ * so we can get away without the type indicator as long as we can distinguish
++ * the two.  For that purpose, both an array and an object begin with a uint32
++ * header field, which contains an JB_FOBJECT or JB_FARRAY flag.  When a naked
++ * scalar value needs to be stored as a Jsonb value, what we actually store is
++ * an array with one element, with the flags in the array's header field set
++ * to JB_FSCALAR | JB_FARRAY.
++ *
++ * Overall, the Jsonb struct requires 4-bytes alignment. Within the struct,
++ * the variable-length portion of some node types is aligned to a 4-byte
++ * boundary, while others are not. When alignment is needed, the padding is
++ * in the beginning of the node that requires it. For example, if a numeric
++ * node is stored after a string node, so that the numeric node begins at
++ * offset 3, the variable-length portion of the numeric node will begin with
++ * one padding byte so that the actual numeric data is 4-byte aligned.
++ */
++
++/*
++ * JEntry format.
++ *
++ * The least significant 28 bits store either the data length of the entry,
++ * or its end+1 offset from the start of the variable-length portion of the
++ * containing object.  The next three bits store the type of the entry, and
++ * the high-order bit tells whether the least significant bits store a length
++ * or an offset.
++ *
++ * The reason for the offset-or-length complication is to compromise between
++ * access speed and data compressibility.  In the initial design each JEntry
++ * always stored an offset, but this resulted in JEntry arrays with horrible
++ * compressibility properties, so that TOAST compression of a JSONB did not
++ * work well.  Storing only lengths would greatly improve compressibility,
++ * but it makes random access into large arrays expensive (O(N) not O(1)).
++ * So what we do is store an offset in every JB_OFFSET_STRIDE'th JEntry and
++ * a length in the rest.  This results in reasonably compressible data (as
++ * long as the stride isn't too small).  We may have to examine as many as
++ * JB_OFFSET_STRIDE JEntrys in order to find out the offset or length of any
++ * given item, but that's still O(1) no matter how large the container is.
++ *
++ * We could avoid eating a flag bit for this purpose if we were to store
++ * the stride in the container header, or if we were willing to treat the
++ * stride as an unchangeable constant.  Neither of those options is very
++ * attractive though.
++ */
++typedef uint32 JEntry;
++
++#define JENTRY_OFFLENMASK		0x0FFFFFFF
++#define JENTRY_TYPEMASK			0x70000000
++#define JENTRY_HAS_OFF			0x80000000
++
++/* values stored in the type bits */
++#define JENTRY_ISSTRING			0x00000000
++#define JENTRY_ISNUMERIC		0x10000000
++#define JENTRY_ISBOOL_FALSE		0x20000000
++#define JENTRY_ISBOOL_TRUE		0x30000000
++#define JENTRY_ISNULL			0x40000000
++#define JENTRY_ISCONTAINER		0x50000000	/* array or object */
++
++/* Access macros.  Note possible multiple evaluations */
++#define JBE_OFFLENFLD(je_)		((je_) & JENTRY_OFFLENMASK)
++#define JBE_HAS_OFF(je_)		(((je_) & JENTRY_HAS_OFF) != 0)
++#define JBE_ISSTRING(je_)		(((je_) & JENTRY_TYPEMASK) == JENTRY_ISSTRING)
++#define JBE_ISNUMERIC(je_)		(((je_) & JENTRY_TYPEMASK) == JENTRY_ISNUMERIC)
++#define JBE_ISCONTAINER(je_)	(((je_) & JENTRY_TYPEMASK) == JENTRY_ISCONTAINER)
++#define JBE_ISNULL(je_)			(((je_) & JENTRY_TYPEMASK) == JENTRY_ISNULL)
++#define JBE_ISBOOL_TRUE(je_)	(((je_) & JENTRY_TYPEMASK) == JENTRY_ISBOOL_TRUE)
++#define JBE_ISBOOL_FALSE(je_)	(((je_) & JENTRY_TYPEMASK) == JENTRY_ISBOOL_FALSE)
++#define JBE_ISBOOL(je_)			(JBE_ISBOOL_TRUE(je_) || JBE_ISBOOL_FALSE(je_))
++
++/* Macro for advancing an offset variable to the next JEntry */
++#define JBE_ADVANCE_OFFSET(offset, je) \
++	do { \
++		JEntry	je_ = (je); \
++		if (JBE_HAS_OFF(je_)) \
++			(offset) = JBE_OFFLENFLD(je_); \
++		else \
++			(offset) += JBE_OFFLENFLD(je_); \
++	} while(0)
++
++/*
++ * We store an offset, not a length, every JB_OFFSET_STRIDE children.
++ * Caution: this macro should only be referenced when creating a JSONB
++ * value.  When examining an existing value, pay attention to the HAS_OFF
++ * bits instead.  This allows changes in the offset-placement heuristic
++ * without breaking on-disk compatibility.
++ */
++#define JB_OFFSET_STRIDE		32
++
++/*
++ * A jsonb array or object node, within a Jsonb Datum.
++ *
++ * An array has one child for each element, stored in array order.
++ *
++ * An object has two children for each key/value pair.  The keys all appear
++ * first, in key sort order; then the values appear, in an order matching the
++ * key order.  This arrangement keeps the keys compact in memory, making a
++ * search for a particular key more cache-friendly.
++ */
++typedef struct JsonbContainerHeader
++{
++	uint32		header;			/* number of elements or key/value pairs, and
++								 * flags */
++	JEntry		children[FLEXIBLE_ARRAY_MEMBER];
++
++	/* the data for each child node follows. */
++} JsonbContainerHeader;
++
++/* flags for the header-field in JsonbContainer */
++#define JBC_CMASK				0x0FFFFFFF	/* mask for count field */
++#define JBC_FSCALAR				0x10000000	/* flag bits */
++#define JBC_FOBJECT				0x20000000
++#define JBC_FARRAY				0x40000000
++
++/* The top-level on-disk format for a jsonb datum. */
++typedef struct
++{
++	int32		vl_len_;		/* varlena header (do not touch directly!) */
++	JsonbContainerHeader root;
++} JsonbDatum;
++
++#endif							/* __JSONB_INTERNALS_H__ */
+diff --git a/src/include/utils/jsonfuncs.h b/src/include/utils/jsonfuncs.h
+index bafb298540..e65ef8607e 100644
+--- a/src/include/utils/jsonfuncs.h
++++ b/src/include/utils/jsonfuncs.h
+@@ -16,7 +16,6 @@
+ 
+ #include "common/jsonapi.h"
+ #include "utils/jsonb.h"
+-#include "utils/json_generic.h"
+ 
+ /*
+  * Flag types for iterate_json(b)_values to specify what elements from a
+diff --git a/src/include/utils/jsonpath.h b/src/include/utils/jsonpath.h
+index 9cf2ace442..8e79b8dc9f 100644
+--- a/src/include/utils/jsonpath.h
++++ b/src/include/utils/jsonpath.h
+@@ -20,7 +20,6 @@
+ #include "nodes/primnodes.h"
+ #include "utils/jsonb.h"
+ #include "utils/jsonfuncs.h"
+-#include "utils/json_generic.h"
+ 
+ typedef struct
+ {
+-- 
+2.43.0
+

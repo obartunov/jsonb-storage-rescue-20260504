@@ -1,0 +1,92 @@
+From fbf9adaf2e028b25127663c8caebfd938d937c68 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Fri, 12 Aug 2016 02:52:20 +0400
+Subject: [PATCH 019/127] Move checkStringLen() to convertJsonbScalar()
+
+---
+ src/backend/utils/adt/jsonb.c      | 19 +++----------------
+ src/backend/utils/adt/jsonb_util.c | 10 +++++++++-
+ 2 files changed, 12 insertions(+), 17 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonb.c b/src/backend/utils/adt/jsonb.c
+index a4130c477c..60b7a152db 100644
+--- a/src/backend/utils/adt/jsonb.c
++++ b/src/backend/utils/adt/jsonb.c
+@@ -47,7 +47,6 @@ typedef struct JsonbAggState
+ } JsonbAggState;
+ 
+ static inline Datum jsonb_from_cstring(char *json, int len, bool unique_keys);
+-static size_t checkStringLen(size_t len);
+ static void jsonb_in_object_start(void *pstate);
+ static void jsonb_in_object_end(void *pstate);
+ static void jsonb_in_array_start(void *pstate);
+@@ -266,18 +265,6 @@ jsonb_from_cstring(char *json, int len, bool unique_keys)
+ 	PG_RETURN_JSONB_P(JsonbValueToJsonb(state.res));
+ }
+ 
+-static size_t
+-checkStringLen(size_t len)
+-{
+-	if (len > JENTRY_OFFLENMASK)
+-		ereport(ERROR,
+-				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+-				 errmsg("string too long to represent as jsonb string"),
+-				 errdetail("Due to an implementation restriction, jsonb strings cannot exceed %d bytes.",
+-						   JENTRY_OFFLENMASK)));
+-
+-	return len;
+-}
+ 
+ static void
+ jsonb_in_object_start(void *pstate)
+@@ -320,7 +307,7 @@ jsonb_in_object_field_start(void *pstate, char *fname, bool isnull)
+ 
+ 	Assert(fname != NULL);
+ 	v.type = jbvString;
+-	v.val.string.len = checkStringLen(strlen(fname));
++	v.val.string.len = strlen(fname);
+ 	v.val.string.val = fname;
+ 
+ 	_state->res = pushJsonbValue(&_state->parseState, WJB_KEY, &v);
+@@ -370,7 +357,7 @@ jsonb_in_scalar(void *pstate, char *token, JsonTokenType tokentype)
+ 		case JSON_TOKEN_STRING:
+ 			Assert(token != NULL);
+ 			v.type = jbvString;
+-			v.val.string.len = checkStringLen(strlen(token));
++			v.val.string.len = strlen(token);
+ 			v.val.string.val = token;
+ 			break;
+ 		case JSON_TOKEN_NUMBER:
+@@ -860,7 +847,7 @@ datum_to_jsonb(Datum val, bool is_null, JsonbInState *result,
+ 			default:
+ 				outputstr = OidOutputFunctionCall(outfuncoid, val);
+ 				jb.type = jbvString;
+-				jb.val.string.len = checkStringLen(strlen(outputstr));
++				jb.val.string.len = strlen(outputstr);
+ 				jb.val.string.val = outputstr;
+ 				break;
+ 		}
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index 8efb0429a5..0f578205d7 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -1939,7 +1939,15 @@ convertJsonbScalar(StringInfo buffer, JEntry *jentry, const JsonbValue *scalarVa
+ 			break;
+ 
+ 		case jbvString:
+-			appendToBuffer(buffer, scalarVal->val.string.val, scalarVal->val.string.len);
++			if (scalarVal->val.string.len > JENTRY_OFFLENMASK)
++					ereport(ERROR,
++							(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
++							 errmsg("string too long to represent as jsonb string"),
++							 errdetail("Due to an implementation restriction, jsonb strings cannot exceed %d bytes.",
++									   JENTRY_OFFLENMASK)));
++
++			appendToBuffer(buffer, scalarVal->val.string.val,
++							scalarVal->val.string.len);
+ 
+ 			*jentry = scalarVal->val.string.len;
+ 			break;
+-- 
+2.43.0
+

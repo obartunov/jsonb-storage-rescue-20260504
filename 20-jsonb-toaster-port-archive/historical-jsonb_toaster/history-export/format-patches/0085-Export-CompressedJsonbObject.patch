@@ -1,0 +1,55 @@
+From ca05c71cf8c93ec58c837f497fdd3021373b9f30 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Tue, 11 Jan 2022 19:50:54 +0300
+Subject: [PATCH 085/127] Export CompressedJsonbObject
+
+---
+ src/backend/utils/adt/jsonb_util.c  | 10 ----------
+ src/include/utils/jsonb_internals.h | 12 ++++++++++++
+ 2 files changed, 12 insertions(+), 10 deletions(-)
+
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index c571d80fd8..638508ac48 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -64,16 +64,6 @@ typedef struct CompressedDatum
+ 	int			decompressed_len;
+ } CompressedDatum;
+ 
+-typedef struct CompressedJsonb
+-{
+-#ifndef JSONB_DETOAST_ITERATOR
+-	CompressedDatum *datum;
+-#else
+-	DetoastIterator iter;
+-#endif
+-	int			offset;
+-} CompressedJsonb;
+-
+ typedef struct JsonbKVMap
+ {
+ 	union
+diff --git a/src/include/utils/jsonb_internals.h b/src/include/utils/jsonb_internals.h
+index 33e24cda92..42f712280b 100644
+--- a/src/include/utils/jsonb_internals.h
++++ b/src/include/utils/jsonb_internals.h
+@@ -161,4 +161,16 @@ typedef struct
+ 	JsonbContainerHeader root;
+ } JsonbDatum;
+ 
++typedef struct CompressedJsonb
++{
++#ifdef NO_JSONB_DETOAST_ITERATOR
++	CompressedDatum *datum;
++#else
++	DetoastIterator iter;
++#endif
++	int			offset;
++} CompressedJsonb;
++
++#define jsonbzGetCompressedJsonb(jc) ((CompressedJsonb *) &(jc)->_data)
++
+ #endif							/* __JSONB_INTERNALS_H__ */
+-- 
+2.43.0
+

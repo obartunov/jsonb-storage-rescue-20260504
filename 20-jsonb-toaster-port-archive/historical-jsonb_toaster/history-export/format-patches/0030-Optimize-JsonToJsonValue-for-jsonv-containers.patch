@@ -1,0 +1,45 @@
+From 8ea2d2b30aa288808e2a7a2f6de6ff5f37bc0d19 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Wed, 7 Sep 2016 12:29:31 +0300
+Subject: [PATCH 030/127] Optimize JsonToJsonValue() for jsonv containers
+
+---
+ src/backend/utils/adt/json_generic.c | 3 +++
+ src/backend/utils/adt/jsonb.c        | 4 ++--
+ 2 files changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/backend/utils/adt/json_generic.c b/src/backend/utils/adt/json_generic.c
+index 85d973caf6..e40292a352 100644
+--- a/src/backend/utils/adt/json_generic.c
++++ b/src/backend/utils/adt/json_generic.c
+@@ -562,6 +562,9 @@ jsonvContainerOps =
+ JsonValue *
+ JsonToJsonValue(Json *json, JsonValue *jv)
+ {
++	if (JsonRoot(json)->ops == &jsonvContainerOps)
++		return (JsonValue *) JsonRoot(json)->data;
++
+ 	if (!jv)
+ 		jv = palloc(sizeof(JsonValue));
+ 
+diff --git a/src/backend/utils/adt/jsonb.c b/src/backend/utils/adt/jsonb.c
+index 249b683b48..121ef14702 100644
+--- a/src/backend/utils/adt/jsonb.c
++++ b/src/backend/utils/adt/jsonb.c
+@@ -862,11 +862,11 @@ datum_to_jsonb(Datum val, bool is_null, JsonbInState *result,
+ 					{
+ 						JsonbIteratorToken type;
+ 
+-						JsonToJsonValue(jsonb, &jb);
+ 
+ 						if (result->parseState)
+ 						{
+-							pushScalarJsonbValue(&result->parseState, &jb,
++							pushScalarJsonbValue(&result->parseState,
++												 JsonToJsonValue(jsonb, &jb),
+ 												 false, false);
+ 							return;
+ 						}
+-- 
+2.43.0
+

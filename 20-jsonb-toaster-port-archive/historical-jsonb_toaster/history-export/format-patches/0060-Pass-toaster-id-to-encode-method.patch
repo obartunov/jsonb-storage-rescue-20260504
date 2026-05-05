@@ -1,0 +1,55 @@
+From 14d48214f69dfa628ff832b2e1409eccf7b44930 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Wed, 23 Feb 2022 00:54:30 +0300
+Subject: [PATCH 060/127] Pass toaster id to encode method
+
+---
+ src/backend/utils/adt/json_generic.c | 4 +++-
+ src/backend/utils/adt/jsonb_util.c   | 2 +-
+ src/include/utils/json_generic.h     | 2 +-
+ 3 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/src/backend/utils/adt/json_generic.c b/src/backend/utils/adt/json_generic.c
+index bca1d809ff..e896f1d80a 100644
+--- a/src/backend/utils/adt/json_generic.c
++++ b/src/backend/utils/adt/json_generic.c
+@@ -166,7 +166,9 @@ JsonbValueToOrigJsonbDatum(JsonValue *val, Json *orig_json)
+ 	if (val->type != jbvBinary &&
+ 		JsonRoot(orig_json)->ops->encode)
+ 	{
+-		void	   *res = JsonRoot(orig_json)->ops->encode(val, &jsonbContainerOps);
++		void	   *res =
++			JsonRoot(orig_json)->ops->encode(val, &jsonbContainerOps,
++											 JsonRoot(orig_json)->toasterid);
+ 
+ 		if (res)
+ 			return PointerGetDatum(res);
+diff --git a/src/backend/utils/adt/jsonb_util.c b/src/backend/utils/adt/jsonb_util.c
+index e3da45b4af..e42173b234 100644
+--- a/src/backend/utils/adt/jsonb_util.c
++++ b/src/backend/utils/adt/jsonb_util.c
+@@ -126,7 +126,7 @@ JsonContainerFlatten(JsonContainer *jc, JsonValueEncoder encoder,
+ 		void	   *res;
+ 
+ 		JsonValueInitBinary(&bin, jc);
+-		res = jc->ops->encode(&bin, ops);
++		res = jc->ops->encode(&bin, ops, jc->toasterid);
+ 
+ 		if (res)
+ 			return res;
+diff --git a/src/include/utils/json_generic.h b/src/include/utils/json_generic.h
+index 709a9fd1dc..062101b351 100644
+--- a/src/include/utils/json_generic.h
++++ b/src/include/utils/json_generic.h
+@@ -64,7 +64,7 @@ struct JsonContainerOps
+ 								int estimated_len);
+ 	JsonContainer  *(*copy)(JsonContainer *jc);
+ 	void			(*free)(JsonContainer *jc);
+-	void		   *(*encode)(JsonValue *jc, JsonContainerOps *ops);
++	void		   *(*encode)(JsonValue *jc, JsonContainerOps *ops, Oid toasterid);
+ };
+ 
+ typedef struct CompressedObject
+-- 
+2.43.0
+

@@ -1,0 +1,439 @@
+From e97d33a0be77739678a1ce6c42991d2f7dedc9c8 Mon Sep 17 00:00:00 2001
+From: "r2d2 (Claude)" <r2d2@anthropic.local>
+Date: Thu, 30 Apr 2026 16:05:44 +0000
+Subject: [PATCH 06/10] jsonb_v2: add M3-HOT basic regression test
+
+Adds an installcheck-style regression test that verifies the
+externally visible side effects of the M3-HOT status-overlay update
+path without consulting backend-local statistics counters.
+
+Test layer is correctness + storage-behaviour, not performance.
+
+Required preconditions:
+
+- cluster already running with shared_preload_libraries='toastapi'
+  (pg_regress's temp-instance cannot configure preload, so make check
+  is not supported; only make installcheck against an existing
+  cluster)
+- toastapi and jsonb_v2 extensions installed in pg_config --pkglibdir
+
+Run with:
+
+  make -C contrib/jsonb_v2 USE_PGXS=1 installcheck \
+       PGUSER=<user> PGHOST=<host> PGPORT=<port>
+
+Test contents (100 rows, ~6 KB payload each, UPDATE first 50 rows
+ready -> done):
+
+  - identical INSERT into master and v2 tables
+  - md5(payload::text) equal before and after UPDATE
+  - 50 rows in done, 50 rows in ready in both tables
+  - v2 TOAST size delta zero (chunks not rewritten)
+  - master TOAST grew (chunks rewritten)
+  - master toast delta > v2 toast delta (strict)
+
+Files:
+  contrib/jsonb_v2/sql/m3hot_basic.sql           (155 LOC)
+  contrib/jsonb_v2/expected/m3hot_basic.out      (160 LOC)
+  contrib/jsonb_v2/Makefile                      (+REGRESS line)
+  contrib/jsonb_v2/meson.build                   (+tests block)
+  contrib/jsonb_v2/.gitignore                    (transient results/)
+
+Note: meson test --setup running does not pick up runningcheck flag
+correctly for this case (still tries to spin temp_install).  Use
+make installcheck only.
+
+No jsonb_v2.c logic changes.
+---
+ contrib/jsonb_v2/.gitignore               |   6 +
+ contrib/jsonb_v2/Makefile                 |   6 +
+ contrib/jsonb_v2/expected/m3hot_basic.out | 160 ++++++++++++++++++++++
+ contrib/jsonb_v2/meson.build              |  19 +++
+ contrib/jsonb_v2/sql/m3hot_basic.sql      | 151 ++++++++++++++++++++
+ 5 files changed, 342 insertions(+)
+ create mode 100644 contrib/jsonb_v2/.gitignore
+ create mode 100644 contrib/jsonb_v2/expected/m3hot_basic.out
+ create mode 100644 contrib/jsonb_v2/sql/m3hot_basic.sql
+
+diff --git a/contrib/jsonb_v2/.gitignore b/contrib/jsonb_v2/.gitignore
+new file mode 100644
+index 00000000..8a072600
+--- /dev/null
++++ b/contrib/jsonb_v2/.gitignore
+@@ -0,0 +1,6 @@
++# pg_regress transient output
++/results/
++/log/
++/tmp_check/
++/regression.diffs
++/regression.out
+diff --git a/contrib/jsonb_v2/Makefile b/contrib/jsonb_v2/Makefile
+index 4c75d693..aac69bb4 100644
+--- a/contrib/jsonb_v2/Makefile
++++ b/contrib/jsonb_v2/Makefile
+@@ -9,6 +9,12 @@ EXTENSION = jsonb_v2
+ DATA = jsonb_v2--1.0.sql
+ PGFILEDESC = "jsonb_v2 - reduced jsonb-aware toaster (M1 port)"
+ 
++# Regression: requires shared_preload_libraries=toastapi already
++# configured on the cluster.  Run as `make installcheck`, not
++# `make check`.
++REGRESS = m3hot_basic
++# NO_INSTALLCHECK is left unset so pgxs.mk provides the installcheck target
++
+ ifdef USE_PGXS
+ PG_CPPFLAGS = -I$(top_srcdir)/contrib/toastapi
+ PG_CONFIG = pg_config
+diff --git a/contrib/jsonb_v2/expected/m3hot_basic.out b/contrib/jsonb_v2/expected/m3hot_basic.out
+new file mode 100644
+index 00000000..9fcb7c63
+--- /dev/null
++++ b/contrib/jsonb_v2/expected/m3hot_basic.out
+@@ -0,0 +1,160 @@
++-- contrib/jsonb_v2/sql/m3hot_basic.sql
++--
++-- Regression test for PORT-M3-HOT (status overlay probe).
++--
++-- Verifies correctness and storage behaviour of the hot-slot UPDATE
++-- path WITHOUT relying on backend-local statistics counters, which
++-- live in process-private memory and would not survive psql's per-
++-- statement implicit cleanup or be visible across separate sessions.
++--
++-- Strategy: instead of asking jsonb_v2 to confess what it did, we
++-- observe the externally visible side effects:
++--
++--   1. textual representation correctness (via md5 of payload::text)
++--   2. TOAST storage delta after UPDATE
++--      - master grows visibly (chunks rewritten)
++--      - v2 stays flat or near-flat (chunks not touched)
++--   3. row count invariants (updated rows changed status, others did
++--      not)
++--
++-- The test assumes shared_preload_libraries = 'toastapi'.  Run with:
++--   meson test --suite setup --suite jsonb_v2_m3hot
++-- or
++--   make installcheck PROVE_TESTS="m3hot_basic"
++SET client_min_messages = WARNING;
++CREATE EXTENSION IF NOT EXISTS toastapi;
++CREATE EXTENSION IF NOT EXISTS jsonb_v2;
++-- ---------------------------------------------------------------
++-- Schema: master and v2 tables share the exact same logical column
++-- ---------------------------------------------------------------
++DROP TABLE IF EXISTS m3hot_master;
++DROP TABLE IF EXISTS m3hot_v2;
++CREATE TABLE m3hot_master (id int PRIMARY KEY, payload jsonb);
++CREATE TABLE m3hot_v2     (id int PRIMARY KEY, payload jsonb);
++ALTER TABLE m3hot_master ALTER payload SET STORAGE EXTERNAL;
++ALTER TABLE m3hot_v2     ALTER payload SET STORAGE EXTERNAL;
++-- v2 column gets the jsonb_v2 toaster
++SELECT pgpro_toast.set_toaster('jsonb_v2', 'm3hot_v2', 'payload') > 0
++   AS toaster_attached;
++ toaster_attached 
++------------------
++ t
++(1 row)
++
++-- ---------------------------------------------------------------
++-- Data: 100 rows of deterministic ~6 KB payload with a hot status.
++-- Same insert into both tables — bytes are identical at this point.
++-- ---------------------------------------------------------------
++INSERT INTO m3hot_master
++SELECT g,
++       jsonb_build_object(
++         'status', 'ready',
++         'kind',   'order',
++         'version', 1,
++         'blob', (SELECT string_agg(md5((g*101 + s)::text), '')
++                    FROM generate_series(1, 200) s))
++FROM generate_series(1, 100) g;
++INSERT INTO m3hot_v2 SELECT * FROM m3hot_master;
++-- ---------------------------------------------------------------
++-- Establish baseline snapshots BEFORE update.
++-- ---------------------------------------------------------------
++CREATE TEMP TABLE m3hot_baseline AS
++SELECT
++  pg_total_relation_size('m3hot_master')                            AS master_total_before,
++  (SELECT pg_relation_size(reltoastrelid::regclass)
++     FROM pg_class WHERE oid = 'm3hot_master'::regclass)            AS master_toast_before,
++  pg_total_relation_size('m3hot_v2')                                AS v2_total_before,
++  (SELECT pg_relation_size(reltoastrelid::regclass)
++     FROM pg_class WHERE oid = 'm3hot_v2'::regclass)                AS v2_toast_before,
++  (SELECT md5(string_agg(payload::text, '|' ORDER BY id))
++     FROM m3hot_master)                                             AS master_md5_before,
++  (SELECT md5(string_agg(payload::text, '|' ORDER BY id))
++     FROM m3hot_v2)                                                 AS v2_md5_before;
++-- Sanity: bytes-equivalent before update.
++SELECT master_md5_before = v2_md5_before AS payload_text_identical
++  FROM m3hot_baseline;
++ payload_text_identical 
++------------------------
++ t
++(1 row)
++
++-- ---------------------------------------------------------------
++-- The actual probe: UPDATE first 50 rows ready -> done.
++-- For master this rewrites TOAST chunks. For v2 (M3-HOT) this only
++-- patches the directory.
++-- ---------------------------------------------------------------
++UPDATE m3hot_master
++   SET payload = jsonb_set(payload, '{status}', to_jsonb('done'::text), false)
++ WHERE id <= 50;
++UPDATE m3hot_v2
++   SET payload = jsonb_set(payload, '{status}', to_jsonb('done'::text), false)
++ WHERE id <= 50;
++-- ---------------------------------------------------------------
++-- Check 1: row counts — exact predicate.
++-- ---------------------------------------------------------------
++SELECT
++  (SELECT count(*) FROM m3hot_master WHERE payload->>'status' = 'done')  AS m_done,
++  (SELECT count(*) FROM m3hot_master WHERE payload->>'status' = 'ready') AS m_ready,
++  (SELECT count(*) FROM m3hot_v2     WHERE payload->>'status' = 'done')  AS v2_done,
++  (SELECT count(*) FROM m3hot_v2     WHERE payload->>'status' = 'ready') AS v2_ready;
++ m_done | m_ready | v2_done | v2_ready 
++--------+---------+---------+----------
++     50 |      50 |      50 |       50
++(1 row)
++
++-- Check 2: text equivalence master vs v2 — rows must remain byte-
++-- identical at the JSON level after the update.  This is the strong
++-- correctness statement: the externally visible payload is the same
++-- whether you stored it in master jsonb or via jsonb_v2 + overlay.
++SELECT
++  (SELECT md5(string_agg(payload::text, '|' ORDER BY id)) FROM m3hot_master)
++  =
++  (SELECT md5(string_agg(payload::text, '|' ORDER BY id)) FROM m3hot_v2)
++  AS payload_text_equal_after_update;
++ payload_text_equal_after_update 
++---------------------------------
++ t
++(1 row)
++
++-- Check 3: storage behaviour.  Master must grow because chunks were
++-- rewritten and old chunks become dead-but-present.  v2 must stay
++-- flat (no chunk operations).
++--
++-- We ANALYZE first so pg_total_relation_size sees up-to-date heap
++-- stats; the toast figures are immediate.
++ANALYZE m3hot_master;
++ANALYZE m3hot_v2;
++WITH after AS (
++  SELECT
++    (SELECT pg_total_relation_size('m3hot_master'))              AS m_total_after,
++    (SELECT pg_relation_size(reltoastrelid::regclass)
++       FROM pg_class WHERE oid = 'm3hot_master'::regclass)       AS m_toast_after,
++    (SELECT pg_total_relation_size('m3hot_v2'))                  AS v2_total_after,
++    (SELECT pg_relation_size(reltoastrelid::regclass)
++       FROM pg_class WHERE oid = 'm3hot_v2'::regclass)           AS v2_toast_after
++)
++SELECT
++  -- v2 toast must be unchanged: chunks not rewritten.
++  (after.v2_toast_after - m3hot_baseline.v2_toast_before) = 0
++    AS v2_toast_delta_zero,
++  -- master toast must have grown by at least 200 KB on a 50-row
++  -- 6 KB-payload update (chunks rewritten but heap retains old
++  -- pointers until vacuum).  Threshold is conservative.
++  (after.m_toast_after - m3hot_baseline.master_toast_before) > 200 * 1024
++    AS master_toast_grew,
++  -- And master's growth must strictly exceed v2's growth.
++  (after.m_toast_after - m3hot_baseline.master_toast_before)
++  >
++  (after.v2_toast_after - m3hot_baseline.v2_toast_before)
++    AS master_grew_more_than_v2
++FROM after, m3hot_baseline;
++ v2_toast_delta_zero | master_toast_grew | master_grew_more_than_v2 
++---------------------+-------------------+--------------------------
++ t                   | t                 | t
++(1 row)
++
++-- ---------------------------------------------------------------
++-- Cleanup.
++-- ---------------------------------------------------------------
++DROP TABLE m3hot_master;
++DROP TABLE m3hot_v2;
+diff --git a/contrib/jsonb_v2/meson.build b/contrib/jsonb_v2/meson.build
+index 16fb52c6..1e22cb3b 100644
+--- a/contrib/jsonb_v2/meson.build
++++ b/contrib/jsonb_v2/meson.build
+@@ -12,3 +12,22 @@ install_data(
+   'jsonb_v2--1.0.sql',
+   kwargs: contrib_data_args,
+ )
++
++# Regression test for PORT-M3-HOT (status overlay probe).
++#
++# This test exercises jsonb_v2 + toastapi.  toastapi requires
++# shared_preload_libraries='toastapi', which pg_regress's temp_install
++# cannot configure on its own.  The test therefore runs only against a
++# pre-configured (running) cluster, i.e. through `make installcheck`
++# or `meson test --setup running`.
++tests += {
++  'name': 'jsonb_v2',
++  'sd': meson.current_source_dir(),
++  'bd': meson.current_build_dir(),
++  'regress': {
++    'sql': [
++      'm3hot_basic',
++    ],
++    'runningcheck': true,
++  },
++}
+diff --git a/contrib/jsonb_v2/sql/m3hot_basic.sql b/contrib/jsonb_v2/sql/m3hot_basic.sql
+new file mode 100644
+index 00000000..0d2d072a
+--- /dev/null
++++ b/contrib/jsonb_v2/sql/m3hot_basic.sql
+@@ -0,0 +1,151 @@
++-- contrib/jsonb_v2/sql/m3hot_basic.sql
++--
++-- Regression test for PORT-M3-HOT (status overlay probe).
++--
++-- Verifies correctness and storage behaviour of the hot-slot UPDATE
++-- path WITHOUT relying on backend-local statistics counters, which
++-- live in process-private memory and would not survive psql's per-
++-- statement implicit cleanup or be visible across separate sessions.
++--
++-- Strategy: instead of asking jsonb_v2 to confess what it did, we
++-- observe the externally visible side effects:
++--
++--   1. textual representation correctness (via md5 of payload::text)
++--   2. TOAST storage delta after UPDATE
++--      - master grows visibly (chunks rewritten)
++--      - v2 stays flat or near-flat (chunks not touched)
++--   3. row count invariants (updated rows changed status, others did
++--      not)
++--
++-- The test assumes shared_preload_libraries = 'toastapi'.  Run with:
++--   meson test --suite setup --suite jsonb_v2_m3hot
++-- or
++--   make installcheck PROVE_TESTS="m3hot_basic"
++SET client_min_messages = WARNING;
++
++CREATE EXTENSION IF NOT EXISTS toastapi;
++CREATE EXTENSION IF NOT EXISTS jsonb_v2;
++
++-- ---------------------------------------------------------------
++-- Schema: master and v2 tables share the exact same logical column
++-- ---------------------------------------------------------------
++DROP TABLE IF EXISTS m3hot_master;
++DROP TABLE IF EXISTS m3hot_v2;
++
++CREATE TABLE m3hot_master (id int PRIMARY KEY, payload jsonb);
++CREATE TABLE m3hot_v2     (id int PRIMARY KEY, payload jsonb);
++
++ALTER TABLE m3hot_master ALTER payload SET STORAGE EXTERNAL;
++ALTER TABLE m3hot_v2     ALTER payload SET STORAGE EXTERNAL;
++
++-- v2 column gets the jsonb_v2 toaster
++SELECT pgpro_toast.set_toaster('jsonb_v2', 'm3hot_v2', 'payload') > 0
++   AS toaster_attached;
++
++-- ---------------------------------------------------------------
++-- Data: 100 rows of deterministic ~6 KB payload with a hot status.
++-- Same insert into both tables — bytes are identical at this point.
++-- ---------------------------------------------------------------
++INSERT INTO m3hot_master
++SELECT g,
++       jsonb_build_object(
++         'status', 'ready',
++         'kind',   'order',
++         'version', 1,
++         'blob', (SELECT string_agg(md5((g*101 + s)::text), '')
++                    FROM generate_series(1, 200) s))
++FROM generate_series(1, 100) g;
++
++INSERT INTO m3hot_v2 SELECT * FROM m3hot_master;
++
++-- ---------------------------------------------------------------
++-- Establish baseline snapshots BEFORE update.
++-- ---------------------------------------------------------------
++CREATE TEMP TABLE m3hot_baseline AS
++SELECT
++  pg_total_relation_size('m3hot_master')                            AS master_total_before,
++  (SELECT pg_relation_size(reltoastrelid::regclass)
++     FROM pg_class WHERE oid = 'm3hot_master'::regclass)            AS master_toast_before,
++  pg_total_relation_size('m3hot_v2')                                AS v2_total_before,
++  (SELECT pg_relation_size(reltoastrelid::regclass)
++     FROM pg_class WHERE oid = 'm3hot_v2'::regclass)                AS v2_toast_before,
++  (SELECT md5(string_agg(payload::text, '|' ORDER BY id))
++     FROM m3hot_master)                                             AS master_md5_before,
++  (SELECT md5(string_agg(payload::text, '|' ORDER BY id))
++     FROM m3hot_v2)                                                 AS v2_md5_before;
++
++-- Sanity: bytes-equivalent before update.
++SELECT master_md5_before = v2_md5_before AS payload_text_identical
++  FROM m3hot_baseline;
++
++-- ---------------------------------------------------------------
++-- The actual probe: UPDATE first 50 rows ready -> done.
++-- For master this rewrites TOAST chunks. For v2 (M3-HOT) this only
++-- patches the directory.
++-- ---------------------------------------------------------------
++UPDATE m3hot_master
++   SET payload = jsonb_set(payload, '{status}', to_jsonb('done'::text), false)
++ WHERE id <= 50;
++
++UPDATE m3hot_v2
++   SET payload = jsonb_set(payload, '{status}', to_jsonb('done'::text), false)
++ WHERE id <= 50;
++
++-- ---------------------------------------------------------------
++-- Check 1: row counts — exact predicate.
++-- ---------------------------------------------------------------
++SELECT
++  (SELECT count(*) FROM m3hot_master WHERE payload->>'status' = 'done')  AS m_done,
++  (SELECT count(*) FROM m3hot_master WHERE payload->>'status' = 'ready') AS m_ready,
++  (SELECT count(*) FROM m3hot_v2     WHERE payload->>'status' = 'done')  AS v2_done,
++  (SELECT count(*) FROM m3hot_v2     WHERE payload->>'status' = 'ready') AS v2_ready;
++
++-- Check 2: text equivalence master vs v2 — rows must remain byte-
++-- identical at the JSON level after the update.  This is the strong
++-- correctness statement: the externally visible payload is the same
++-- whether you stored it in master jsonb or via jsonb_v2 + overlay.
++SELECT
++  (SELECT md5(string_agg(payload::text, '|' ORDER BY id)) FROM m3hot_master)
++  =
++  (SELECT md5(string_agg(payload::text, '|' ORDER BY id)) FROM m3hot_v2)
++  AS payload_text_equal_after_update;
++
++-- Check 3: storage behaviour.  Master must grow because chunks were
++-- rewritten and old chunks become dead-but-present.  v2 must stay
++-- flat (no chunk operations).
++--
++-- We ANALYZE first so pg_total_relation_size sees up-to-date heap
++-- stats; the toast figures are immediate.
++ANALYZE m3hot_master;
++ANALYZE m3hot_v2;
++
++WITH after AS (
++  SELECT
++    (SELECT pg_total_relation_size('m3hot_master'))              AS m_total_after,
++    (SELECT pg_relation_size(reltoastrelid::regclass)
++       FROM pg_class WHERE oid = 'm3hot_master'::regclass)       AS m_toast_after,
++    (SELECT pg_total_relation_size('m3hot_v2'))                  AS v2_total_after,
++    (SELECT pg_relation_size(reltoastrelid::regclass)
++       FROM pg_class WHERE oid = 'm3hot_v2'::regclass)           AS v2_toast_after
++)
++SELECT
++  -- v2 toast must be unchanged: chunks not rewritten.
++  (after.v2_toast_after - m3hot_baseline.v2_toast_before) = 0
++    AS v2_toast_delta_zero,
++  -- master toast must have grown by at least 200 KB on a 50-row
++  -- 6 KB-payload update (chunks rewritten but heap retains old
++  -- pointers until vacuum).  Threshold is conservative.
++  (after.m_toast_after - m3hot_baseline.master_toast_before) > 200 * 1024
++    AS master_toast_grew,
++  -- And master's growth must strictly exceed v2's growth.
++  (after.m_toast_after - m3hot_baseline.master_toast_before)
++  >
++  (after.v2_toast_after - m3hot_baseline.v2_toast_before)
++    AS master_grew_more_than_v2
++FROM after, m3hot_baseline;
++
++-- ---------------------------------------------------------------
++-- Cleanup.
++-- ---------------------------------------------------------------
++DROP TABLE m3hot_master;
++DROP TABLE m3hot_v2;
+-- 
+2.43.0
+

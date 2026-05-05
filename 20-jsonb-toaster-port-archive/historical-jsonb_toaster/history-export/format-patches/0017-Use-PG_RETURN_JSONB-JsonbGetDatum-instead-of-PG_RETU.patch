@@ -1,0 +1,165 @@
+From e30954c110dad97b3fab27f24394a2857291d435 Mon Sep 17 00:00:00 2001
+From: Nikita Glukhov <n.gluhov@postgrespro.ru>
+Date: Mon, 8 Aug 2016 18:09:13 +0400
+Subject: [PATCH 017/127] Use PG_RETURN_JSONB()/JsonbGetDatum() instead of
+ PG_RETURN_JSONB()/PointerGetDatum()
+
+---
+ contrib/hstore/hstore_io.c              |  4 ++--
+ contrib/jsonb_plpython/jsonb_plpython.c |  2 +-
+ src/backend/utils/adt/jsonb.c           | 16 ++++++++--------
+ src/backend/utils/adt/jsonfuncs.c       |  8 ++++----
+ 4 files changed, 15 insertions(+), 15 deletions(-)
+
+diff --git a/contrib/hstore/hstore_io.c b/contrib/hstore/hstore_io.c
+index fb72bb6cfe..5c53a4c59d 100644
+--- a/contrib/hstore/hstore_io.c
++++ b/contrib/hstore/hstore_io.c
+@@ -1413,7 +1413,7 @@ hstore_to_jsonb(PG_FUNCTION_ARGS)
+ 
+ 	res = pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+ 
+-	PG_RETURN_POINTER(JsonbValueToJsonb(res));
++	PG_RETURN_JSONB_P(JsonbValueToJsonb(res));
+ }
+ 
+ PG_FUNCTION_INFO_V1(hstore_to_jsonb_loose);
+@@ -1489,5 +1489,5 @@ hstore_to_jsonb_loose(PG_FUNCTION_ARGS)
+ 
+ 	res = pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+ 
+-	PG_RETURN_POINTER(JsonbValueToJsonb(res));
++	PG_RETURN_JSONB_P(JsonbValueToJsonb(res));
+ }
+diff --git a/contrib/jsonb_plpython/jsonb_plpython.c b/contrib/jsonb_plpython/jsonb_plpython.c
+index a625727c5e..049ac48a32 100644
+--- a/contrib/jsonb_plpython/jsonb_plpython.c
++++ b/contrib/jsonb_plpython/jsonb_plpython.c
+@@ -461,7 +461,7 @@ plpython_to_jsonb(PG_FUNCTION_ARGS)
+ 
+ 	obj = (PyObject *) PG_GETARG_POINTER(0);
+ 	out = PLyObject_ToJsonbValue(obj, &jsonb_state, true);
+-	PG_RETURN_POINTER(JsonbValueToJsonb(out));
++	PG_RETURN_JSONB_P(JsonbValueToJsonb(out));
+ }
+ 
+ /*
+diff --git a/src/backend/utils/adt/jsonb.c b/src/backend/utils/adt/jsonb.c
+index 3a758d6bcc..a4130c477c 100644
+--- a/src/backend/utils/adt/jsonb.c
++++ b/src/backend/utils/adt/jsonb.c
+@@ -263,7 +263,7 @@ jsonb_from_cstring(char *json, int len, bool unique_keys)
+ 	pg_parse_json_or_ereport(lex, &sem);
+ 
+ 	/* after parsing, the item member has the composed jsonb structure */
+-	PG_RETURN_POINTER(JsonbValueToJsonb(state.res));
++	PG_RETURN_JSONB_P(JsonbValueToJsonb(state.res));
+ }
+ 
+ static size_t
+@@ -1122,7 +1122,7 @@ to_jsonb(PG_FUNCTION_ARGS)
+ 	jsonb_categorize_type(val_type,
+ 						  &tcategory, &outfuncoid);
+ 
+-	PG_RETURN_DATUM(to_jsonb_worker(val, tcategory, outfuncoid));
++	PG_RETURN_JSONB_P(to_jsonb_worker(val, tcategory, outfuncoid));
+ }
+ 
+ Datum
+@@ -1208,7 +1208,7 @@ jsonb_build_object_noargs(PG_FUNCTION_ARGS)
+ 	(void) pushJsonbValue(&result.parseState, WJB_BEGIN_OBJECT, NULL);
+ 	result.res = pushJsonbValue(&result.parseState, WJB_END_OBJECT, NULL);
+ 
+-	PG_RETURN_POINTER(JsonbValueToJsonb(result.res));
++	PG_RETURN_JSONB_P(JsonbValueToJsonb(result.res));
+ }
+ 
+ Datum
+@@ -1269,7 +1269,7 @@ jsonb_build_array_noargs(PG_FUNCTION_ARGS)
+ 	(void) pushJsonbValue(&result.parseState, WJB_BEGIN_ARRAY, NULL);
+ 	result.res = pushJsonbValue(&result.parseState, WJB_END_ARRAY, NULL);
+ 
+-	PG_RETURN_POINTER(JsonbValueToJsonb(result.res));
++	PG_RETURN_JSONB_P(JsonbValueToJsonb(result.res));
+ }
+ 
+ 
+@@ -1371,7 +1371,7 @@ jsonb_object(PG_FUNCTION_ARGS)
+ close_object:
+ 	result.res = pushJsonbValue(&result.parseState, WJB_END_OBJECT, NULL);
+ 
+-	PG_RETURN_POINTER(JsonbValueToJsonb(result.res));
++	PG_RETURN_JSONB_P(JsonbValueToJsonb(result.res));
+ }
+ 
+ /*
+@@ -1463,7 +1463,7 @@ jsonb_object_two_arg(PG_FUNCTION_ARGS)
+ close_object:
+ 	result.res = pushJsonbValue(&result.parseState, WJB_END_OBJECT, NULL);
+ 
+-	PG_RETURN_POINTER(JsonbValueToJsonb(result.res));
++	PG_RETURN_JSONB_P(JsonbValueToJsonb(result.res));
+ }
+ 
+ static Datum
+@@ -1634,7 +1634,7 @@ jsonb_agg_finalfn(PG_FUNCTION_ARGS)
+ 
+ 	out = JsonbValueToJsonb(result.res);
+ 
+-	PG_RETURN_POINTER(out);
++	PG_RETURN_JSONB_P(out);
+ }
+ 
+ static Datum
+@@ -1925,7 +1925,7 @@ jsonb_object_agg_finalfn(PG_FUNCTION_ARGS)
+ 
+ 	out = JsonbValueToJsonb(result.res);
+ 
+-	PG_RETURN_POINTER(out);
++	PG_RETURN_JSONB_P(out);
+ }
+ 
+ 
+diff --git a/src/backend/utils/adt/jsonfuncs.c b/src/backend/utils/adt/jsonfuncs.c
+index d2c0a63c30..21be6fdf13 100644
+--- a/src/backend/utils/adt/jsonfuncs.c
++++ b/src/backend/utils/adt/jsonfuncs.c
+@@ -1969,7 +1969,7 @@ each_worker_jsonb(FunctionCallInfo fcinfo, const char *funcname, bool as_text)
+ 				/* Not in text mode, just return the Jsonb */
+ 				Jsonb	   *val = JsonbValueToJsonb(&v);
+ 
+-				values[1] = PointerGetDatum(val);
++				values[1] = JsonbPGetDatum(val);
+ 			}
+ 
+ 			tuplestore_putvalues(rsi->setResult, rsi->setDesc, values, nulls);
+@@ -2201,7 +2201,7 @@ elements_worker_jsonb(FunctionCallInfo fcinfo, const char *funcname,
+ 				/* Not in text mode, just return the Jsonb */
+ 				Jsonb	   *val = JsonbValueToJsonb(&v);
+ 
+-				values[0] = PointerGetDatum(val);
++				values[0] = JsonbPGetDatum(val);
+ 			}
+ 
+ 			tuplestore_putvalues(rsi->setResult, rsi->setDesc, values, nulls);
+@@ -4185,7 +4185,7 @@ jsonb_strip_nulls(PG_FUNCTION_ARGS)
+ 	bool		last_was_key = false;
+ 
+ 	if (JB_ROOT_IS_SCALAR(jb))
+-		PG_RETURN_POINTER(jb);
++		PG_RETURN_JSONB_P(jb);
+ 
+ 	it = JsonbIteratorInit(&jb->root);
+ 
+@@ -4222,7 +4222,7 @@ jsonb_strip_nulls(PG_FUNCTION_ARGS)
+ 
+ 	Assert(res != NULL);
+ 
+-	PG_RETURN_POINTER(JsonbValueToJsonb(res));
++	PG_RETURN_JSONB_P(JsonbValueToJsonb(res));
+ }
+ 
+ /*
+-- 
+2.43.0
+
